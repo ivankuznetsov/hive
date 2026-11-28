@@ -1,0 +1,56 @@
+{
+  "answers": [
+    {
+      "name": "check_1",
+      "probability": 0.0,
+      "type": "predicate"
+    },
+    {
+      "name": "check_2",
+      "probability": 0.21,
+      "type": "predicate"
+    },
+    {
+      "name": "check_3",
+      "probability": 0.0,
+      "type": "predicate"
+    },
+    {
+      "name": "check_4",
+      "probability": 0.0,
+      "type": "predicate"
+    },
+    {
+      "name": "check_5",
+      "probability": 0.0,
+      "type": "predicate"
+    },
+    {
+      "name": "check_6",
+      "probability": 1.0,
+      "type": "predicate"
+    },
+    {
+      "name": "check_7",
+      "probability": 0.0,
+      "type": "predicate"
+    }
+  ],
+  "model": "gpt-6-luna",
+  "usage": {
+    "input_tokens": 9374,
+    "input_tokens_details": {
+      "cache_write_tokens": 7729,
+      "cached_tokens": 0,
+      "cache_write_tokens_details": {
+        "ttl_30m_tokens": 7729,
+        "ttl_12h_tokens": 0
+      }
+    },
+    "output_tokens": 0,
+    "output_tokens_details": {
+      "reasoning_tokens": 0
+    },
+    "total_tokens": 9374
+  }
+}

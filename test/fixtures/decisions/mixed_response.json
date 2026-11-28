@@ -1,0 +1,9 @@
+{
+  "answers":[
+    {"type":"predicate","name":null,"probability":0.7},
+    {"type":"choice","name":"route","choice":true,"confidence":0.3,"probabilities":[{"value":"true","probability":0.3},{"value":true,"probability":0.3}]},
+    {"type":"score","name":"severity","score":1.4,"confidence":0.7,"probabilities":[{"value":2,"label":"high","probability":0.7},{"value":0,"label":"low","probability":0.3}]}
+  ],
+  "model":"gpt-6-luna",
+  "usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":10,"cache_write_tokens":20},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":100}
+}

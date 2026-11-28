@@ -728,6 +728,13 @@ class HiveStagesCleanExitTest < Minitest::Test
       refute parsed.key?(:paths)
     end
 
+    # Literal spaces, tabs, and newlines are preserved verbatim in paths
+    literal_path = "  spaced\tname\nline.txt"
+    literal = Hive::Stages::CleanExit.parse_porcelain_v1_z("M  #{literal_path}\0")
+    assert_equal :ok, literal[:status]
+    assert_equal [ literal_path ], literal[:paths]
+    assert_equal [ { xy: "M ", path: literal_path } ], literal[:entries]
+
     # Invalid UTF-8 path discards the entire path list
     invalid = Hive::Stages::CleanExit.parse_porcelain_v1_z("?? ok.txt\0?? bad\xFF.txt\0".b)
     assert_equal :git_failed, invalid[:status]

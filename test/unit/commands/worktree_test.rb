@@ -1014,6 +1014,16 @@ class HiveCommandsWorktreeTest < Minitest::Test
       end
     end
     assert_equal [], cmd.send(:parse_dirty_submodules_v2_z, "", {})
+    assert_equal [ " spaced sub" ], cmd.send(
+      :parse_dirty_submodules_v2_z,
+      "1 .M S.M. 160000 160000 160000 a b  spaced sub\0",
+      { " spaced sub" => true }
+    )
+    assert_equal [ "vendor/sub" ], cmd.send(
+      :parse_dirty_submodules_v2_z,
+      "u UU S..U 160000 160000 160000 160000 a b c vendor/sub\0",
+      { "vendor/sub" => true }
+    )
   end
 
   def test_cleaned_submodule_recovers_through_normal_status_and_commit_without_migration

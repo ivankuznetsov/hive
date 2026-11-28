@@ -1,6 +1,9 @@
 require "hive/config"
 require "hive/decision_client/answers"
 require "hive/decision_client/request"
+require "hive/decision_client/receipt_store"
+require "securerandom"
+require "time"
 require "hive/decision_client/status"
 require "hive/decision_client/transport"
 
@@ -13,24 +16,34 @@ module Hive
     Outcome = Struct.new(:outcome, :error_class, :http_status, :actual_model, :answers, :raw_usage, keyword_init: true)
     private_constant :Outcome
 
-    def initialize(config:, environment: ENV, transport: nil, clock: CLOCK, logger: nil)
+    # Replay binds the corpus at construction. A live client can attribute
+    # each call separately. receipt_root overrides the selected project root.
+    def initialize(config:, environment: ENV, transport: nil, clock: CLOCK, logger: nil,
+                   replay: false, project_slug: nil, receipt_root: nil)
       @settings = config.fetch("decision_model", Config::DEFAULTS.fetch("decision_model"))
       @environment = environment
       @clock = clock
       @transport = transport || Transport.new(clock:)
       @logger = logger || ->(entry) { warn JSON.generate(entry) }
+      @receipt_root = receipt_root
+      @project_slug = project_slug
+      @snapshot = replay_snapshot if replay
     end
 
-    def call(state:, questions:, images: [], project_slug: nil, task_slug: nil, stage: nil)
-      return reject_call("disabled") unless @settings["enabled"] == true
-      key = @environment["OPENAI_API_KEY"]
-      return reject_call("invalid_key") unless Status.key_state(key) == :present
+    def call(state:, questions:, images: [], project_slug: @project_slug, task_slug: nil, stage: nil)
+      unless @snapshot
+        return reject_call("disabled") unless @settings["enabled"] == true
+        key = @environment["OPENAI_API_KEY"]
+        return reject_call("invalid_key") unless Status.key_state(key) == :present
+      end
       request = Request.new(model: @settings.fetch("model"), state:, questions:, images:,
                             max_input_bytes: @settings.fetch("max_input_bytes"))
-      outcome = dispatch(request, key)
-      log("dispatch", outcome: outcome.outcome, error_class: outcome.error_class, http_status: outcome.http_status)
-      return unless outcome.outcome == "answered"
-      result(request, outcome.actual_model, outcome.answers, nil)
+      return replay_result(request) if @snapshot
+
+      attribution = project_slug.nil? ? {} : { "project_slug" => project_slug, "task_slug" => task_slug, "stage" => stage }.compact
+      return reject_call("invalid_request") unless [ task_slug, stage ].compact.all? { |s| s.is_a?(String) && s.valid_encoding? }
+      store = prepare_store(project_slug, request.digest)
+      live_result(request, key, store, attribution) if store
     rescue Request::TooLarge => error
       reject_call("request_too_large", request_bytes: error.request_bytes, max_input_bytes: @settings["max_input_bytes"])
     rescue Request::Invalid
@@ -38,6 +51,52 @@ module Hive
     end
 
     private
+
+    def receipt_store(project_slug)
+      ReceiptStore.new(project_slug:, receipt_root: @receipt_root, logger: method(:log))
+    end
+
+    def prepare_store(project_slug, digest)
+      store = receipt_store(project_slug)
+      store.preflight!(digest)
+      store
+    rescue StandardError
+      reject_call("store_unavailable")
+    end
+
+    def replay_snapshot
+      receipt_store(@project_slug).snapshot
+    rescue StandardError
+      log("replay_store_unavailable")
+      {}.freeze
+    end
+
+    def replay_result(request)
+      receipt = @snapshot[request.digest]
+      return reject_call("replay_miss") unless receipt
+      return reject_call("replay_corrupt") if receipt == :corrupt
+      Receipt.match!(receipt, request.questions)
+      return reject_call("replay_failure_receipt") unless receipt["outcome"] == "answered"
+      result(request, receipt.fetch("actual_model"), receipt.fetch("answers"), receipt.fetch("usage"))
+    rescue Receipt::Invalid, Answers::Invalid
+      reject_call("replay_corrupt")
+    end
+
+    def live_result(request, key, store, attribution)
+      attempt_id = SecureRandom.uuid
+      start = @clock.call
+      outcome = dispatch(request, key)
+      elapsed_ms = ((@clock.call - start) * 1000).round
+      receipt = Receipt.build(request:, attempt_id:, timestamp: Time.now.utc.iso8601(6),
+                              requested_model: @settings.fetch("model"), outcome:, elapsed_ms:,
+                              attribution:, usage: nil, cost: nil)
+      store.publish(receipt)
+      log("dispatch", outcome: outcome.outcome, error_class: outcome.error_class, http_status: outcome.http_status, elapsed_ms:)
+      return unless outcome.outcome == "answered"
+      result(request, outcome.actual_model, outcome.answers, nil)
+    rescue StandardError
+      reject_call("receipt_write_failed")
+    end
 
     def dispatch(request, key)
       document = @transport.call(body: request.body, key:, timeout_sec: @settings.fetch("timeout_sec"))

@@ -18,6 +18,21 @@ module Hive
       hive_home_override || File.join(base_home("XDG_STATE_HOME", ".local/state"), "hive")
     end
 
+    # Hex encodes raw basename bytes. Distinct leaf and continuation prefixes
+    # make roots prefix-free even when one project name prefixes another.
+    def decision_receipts_root(project_slug = nil, root = state_home)
+      base = File.join(root, "decision-receipts", "v1")
+      return File.join(base, "unattributed") if project_slug.nil?
+      unless project_slug.is_a?(String) && !project_slug.empty? && !project_slug.b.include?("\0") &&
+             project_slug.dup.force_encoding(Encoding::UTF_8).valid_encoding?
+        raise ArgumentError, "invalid decision receipt project name"
+      end
+
+      chunks = project_slug.unpack1("H*").scan(/.{1,240}/)
+      leaf = "hex-#{chunks.pop}"
+      File.join(base, "projects", *chunks.map { |chunk| "part-#{chunk}" }, leaf)
+    end
+
     def runtime_control_plane_path(root = state_home)
       File.join(root, "runtime-control-plane.sqlite3")
     end

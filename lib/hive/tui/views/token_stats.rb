@@ -1,5 +1,6 @@
 require "lipgloss"
 require "hive/usage_db"
+require "hive/terminal_text"
 require "hive/tui/styles"
 require "hive/tui/views/format"
 require "hive/tui/views/usage_footer"
@@ -34,8 +35,9 @@ module Hive
 
         def table(aggregate, inner_width)
           rows = [ HEADER ]
-          AGENTS.each do |agent|
-            rows << row_for(agent.to_s, aggregate.fetch(:agents, {}).fetch(agent, zero_buckets))
+          observed = aggregate.fetch(:agents, {})
+          (AGENTS + (observed.keys - AGENTS).sort_by(&:to_s)).each do |agent|
+            rows << row_for(Hive::TerminalText.escape(agent), observed.fetch(agent) { zero_buckets })
           end
           # Patrol is a cross-cutting attribution row: the same tokens
           # also remain counted in the per-agent rows and TOTAL.
@@ -51,15 +53,13 @@ module Hive
 
         def column_widths(rows, inner_width)
           natural = HEADER.each_index.map do |idx|
-            rows.map { |row| row[idx].to_s.length }.max || 1
+            rows.map { |row| Format.display_width(row[idx]) }.max || 1
           end
           separators = HEADER.size - 1
           overflow = natural.sum + separators - inner_width
           return natural if overflow <= 0
 
           natural.each_index.reverse_each do |idx|
-            next if idx.zero?
-
             shrink = [ overflow, natural[idx] - 6 ].min
             next if shrink <= 0
 
@@ -72,8 +72,7 @@ module Hive
 
         def render_row(row, widths)
           row.each_with_index.map do |cell, idx|
-            text = Format.truncate(cell.to_s, widths[idx])
-            idx.zero? ? text.ljust(widths[idx]) : text.rjust(widths[idx])
+            idx.zero? ? Format.ljust_cells(cell, widths[idx]) : Format.rjust_cells(cell, widths[idx])
           end.join(" ")
         end
 

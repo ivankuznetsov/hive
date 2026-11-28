@@ -116,6 +116,33 @@ class DecisionClientReceiptTest < Minitest::Test
     end
   end
 
+  def test_replay_validates_numeric_usage_and_cost_projection
+    receipt = build_receipt
+    counts = {
+      "input" => 100, "output" => 0, "cached" => 10, "cache_read" => 10, "cache_write" => 5,
+      "reasoning" => 0, "total_tokens" => 100, "classification" => "complete"
+    }
+    cost = { "coverage" => "complete", "subtotal_usd" => "0.01023", "observed_subtotal_usd" => nil }
+    assert_equal Time.iso8601(TIME), validate(receipt.merge("usage" => counts, "cost" => cost))
+    [ counts.except("cached"), counts.merge("extra" => 1), counts.merge("input" => "100"), counts.merge("output" => 1),
+      counts.merge("cache_read" => 11), counts.merge("cache_write" => 100), counts.merge("reasoning" => 1),
+      counts.merge("classification" => "partial") ].each do |bad_counts|
+      assert_raises(Receipt::Invalid) { validate(receipt.merge("usage" => bad_counts, "cost" => cost)) }
+    end
+    [ cost.merge("coverage" => "invalid"), cost.merge("subtotal_usd" => "NaN"),
+      cost.merge("coverage" => "unavailable"), cost.merge("observed_subtotal_usd" => "0.1"),
+      cost.merge("extra" => "unknown") ].each do |bad_cost|
+      assert_raises(Receipt::Invalid) { validate(receipt.merge("usage" => counts, "cost" => bad_cost)) }
+    end
+    partial = counts.merge("cached" => nil, "cache_read" => nil, "classification" => "partial")
+    observed = { "coverage" => "partial", "subtotal_usd" => nil, "observed_subtotal_usd" => "0.0" }
+    assert_equal Time.iso8601(TIME), validate(receipt.merge("usage" => partial, "cost" => observed))
+    assert_raises(Receipt::Invalid) { validate(receipt.merge("usage" => partial, "cost" => cost)) }
+    assert_raises(Receipt::Invalid) { validate(receipt.merge("cost" => observed)) }
+    unavailable = { "coverage" => "unavailable", "subtotal_usd" => nil, "observed_subtotal_usd" => nil }
+    assert_equal Time.iso8601(TIME), validate(receipt.merge("cost" => unavailable))
+  end
+
   private
 
   def build_receipt(attribution: {})

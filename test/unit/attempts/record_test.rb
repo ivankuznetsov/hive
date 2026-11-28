@@ -169,6 +169,10 @@ class AttemptsRecordTest < Minitest::Test
       lambda do |route|
         route["billing_route"] = "api"
         route["billing_evidence_source"] = "log_guess"
+      end,
+      lambda do |route|
+        route["billing_route"] = "api"
+        route["billing_evidence_source"] = "direct_api_transport"
       end
     ]
 

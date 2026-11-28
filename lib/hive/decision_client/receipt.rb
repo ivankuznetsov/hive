@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "time"
+require "hive/decision_client/accounting"
 require "hive/decision_client/answers"
 require "hive/decision_client/transport"
 require "hive/secret_patterns"
@@ -72,7 +73,9 @@ module Hive
           raise Invalid unless project && !project.empty? && !project.include?("\0")
         end
 
-        raise Invalid unless receipt["usage"].nil? && receipt["cost"].nil?
+        usage, cost = receipt.values_at("usage", "cost")
+        raise Invalid unless usage.nil? || Accounting.valid_usage?(usage)
+        raise Invalid unless (usage.nil? && cost.nil?) || Accounting.valid_cost?(cost, usage)
         questions = receipt["questions"]
         raise Invalid unless questions.is_a?(Array) && questions.size.between?(1, 400)
         questions.each_with_index { |question, index| validate_question!(question, index) }

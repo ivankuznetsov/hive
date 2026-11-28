@@ -1,6 +1,6 @@
 schema: hive-model-pricing
 schema_version: 1
-checked_at: "2026-08-16"
+checked_at: "2026-11-28"
 currency: USD
 unit: usd_per_million_tokens
 cards:
@@ -8,10 +8,46 @@ cards:
     canonical_model: gpt-5.6-sol
     aliases: [gpt-5.6]
     effective_from: "2026-08-16T00:00:00Z"
+    effective_until: "2026-08-21T00:00:00Z"
+    lifecycle: active
+    source_url: https://developers.openai.com/api/docs/models/gpt-5.6-sol
+    rates: {input: "5", cache_read: "0.50", cache_write: "6.25", output: "30"}
+    required_dimensions: [service_tier, context_tokens, server_tool_usage]
+    modifiers:
+      standard_service_tier: standard
+      long_context: {threshold_tokens: 272001, input: "2", cache_read: "2", cache_write: "2", output: "1.5"}
+  - provider: openai
+    canonical_model: gpt-5.6-sol
+    aliases: [gpt-5.6]
+    effective_from: "2026-08-21T00:00:00Z"
+    effective_until: "2026-11-30T00:00:00Z"
+    lifecycle: active
+    source_url: https://developers.openai.com/api/docs/models/gpt-5.6-sol
+    rates: {input: "4", cache_read: "0.40", cache_write: "5", output: "20"}
+    required_dimensions: [service_tier, context_tokens, server_tool_usage]
+    modifiers:
+      standard_service_tier: standard
+      long_context: {threshold_tokens: 272001, input: "2", cache_read: "2", cache_write: "2", output: "1.5"}
+  - provider: openai
+    canonical_model: gpt-5.6-sol
+    aliases: [gpt-5.6]
+    effective_from: "2026-11-30T00:00:00Z"
     effective_until:
     lifecycle: active
     source_url: https://developers.openai.com/api/docs/models/gpt-5.6-sol
     rates: {input: "5", cache_read: "0.50", cache_write: "6.25", output: "30"}
+    required_dimensions: [service_tier, context_tokens, server_tool_usage]
+    modifiers:
+      standard_service_tier: standard
+      long_context: {threshold_tokens: 272001, input: "2", cache_read: "2", cache_write: "2", output: "1.5"}
+  - provider: openai
+    canonical_model: gpt-6-luna
+    aliases: []
+    effective_from: "2026-11-28T00:00:00Z"
+    effective_until:
+    lifecycle: active
+    source_url: https://developers.openai.com/api/docs/models/gpt-6-luna
+    rates: {input: "0.10", cache_read: "0.01", cache_write: "0.125", output: "0.50"}
     required_dimensions: [service_tier, context_tokens, server_tool_usage]
     modifiers:
       standard_service_tier: standard

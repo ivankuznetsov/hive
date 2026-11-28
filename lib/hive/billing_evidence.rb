@@ -5,6 +5,8 @@ module Hive
       provider_account_config agent_profile_contract unavailable
     ].freeze
 
+    USAGE_ONLY_SOURCES = %w[direct_api_transport].freeze
+
     module_function
 
     # The profile's declared billing_semantics contract is the single

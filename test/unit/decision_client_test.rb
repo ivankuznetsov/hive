@@ -7,6 +7,9 @@ class DecisionClientTest < Minitest::Test
   def setup
     @dir = Dir.mktmpdir
     @root = File.join(@dir, "receipts")
+    @old_database = Hive::UsageDb.instance_variable_get(:@database)
+    @database = Hive::RuntimeControlPlane::Database.new(path: File.join(@dir, "usage.sqlite3")).migrate!
+    Hive::UsageDb.database = @database
     @settings = Hive::Config::DEFAULTS.fetch("decision_model").merge("enabled" => true)
     @key = "test-token"
     @response = fixture("mixed_response")
@@ -16,6 +19,8 @@ class DecisionClientTest < Minitest::Test
   end
 
   def teardown
+    Hive::UsageDb.database = @old_database
+    @database.disconnect
     FileUtils.remove_entry(@dir)
   end
 
@@ -55,6 +60,7 @@ class DecisionClientTest < Minitest::Test
     assert_nil call(client(settings: @settings.merge("max_input_bytes" => 1)))
     assert_nil client.call(state: { "secret-name" => 1, :"secret-name" => 2 }, questions: fixture("questions"))
     assert_empty @calls
+    assert_empty usage_rows
     refute_path_exists @root
     bytes = JSON.generate(@logs)
     %w[test-token private-state secret-name bad\ key].each { |value| refute_includes bytes, value }
@@ -94,7 +100,8 @@ class DecisionClientTest < Minitest::Test
 
   def test_unattributed_default_corpus_replays_offline_after_file_removal
     with_env("HIVE_HOME" => @dir) do
-      live = call(client(receipt_root: nil))
+      live = call(client(receipt_root: nil), task_slug: "recorded-task")
+      assert_equal "recorded-task", usage_rows.fetch(0)[:task_slug]
       path, = Dir.glob(File.join(@dir, "decision-receipts/v1/unattributed/*/*.json"))
       refute_nil path
       record = JSON.parse(File.read(path))
@@ -185,5 +192,96 @@ class DecisionClientTest < Minitest::Test
   def test_default_log_sink_is_closed_json
     _, err = capture_io { Hive::DecisionClient.new(config: {}).call(state: "private", questions: []) }
     assert_equal({ "event" => "disabled" }, JSON.parse(err))
+  end
+
+  def usage_rows
+    @database.read { |db| db[:token_usage].order(:started_at).all }
+  end
+
+  def test_receipts_share_spend_identity_and_replay_never_counts_again
+    data = { project_slug: "my app", task_slug: "task", stage: "patrol-review" }
+    2.times { assert_equal "complete", call(client, **data).dig("usage", "classification") }
+    records = receipts.map { |path| JSON.parse(File.read(path)) }
+    rows = usage_rows
+    assert_equal 2, rows.size
+    assert_equal records.map { |r| r.fetch("attempt_id") }.sort, rows.map { |r| r.fetch(:session_id) }.sort
+    assert_equal [ "openai_decisions", "openai", "gpt-6-luna", "decision-client", "my app", "task", nil, nil, nil,
+      100, 0, 10, 10, 20, 1, 1, 1, 1, 1, 0 ],
+      rows.first.values_at(:agent, :actual_backend, :actual_model, :source, :project_slug, :task_slug, :stage,
+        :attempt_id, :task_generation, :input, :output, :cached, :cache_read, :cache_write, :input_available,
+        :output_available, :cached_available, :cache_write_available, :input_includes_cache_write, :cost_available)
+    assert_equal "0.0000096", records.first.dig("cost", "subtotal_usd")
+    assert_equal 0, Hive::UsageDb.patrol_activity(scope: {})[:agent_spawns]
+    assert_equal records.first["usage"], call(client(replay: true)).fetch("usage")
+    assert_equal rows, usage_rows
+  end
+
+  def test_valid_usage_on_refusal_and_invalid_answers_and_rejected_counters
+    @response["answers"][1] = { "type" => "refusal" }
+    assert_nil call(client)
+    @response["answers"] = []
+    assert_nil call(client)
+    assert_equal 2, usage_rows.size
+    [ [], fixture("mixed_response")["answers"], [ { "type" => "refusal" }, {}, {} ] ].each do |answers|
+      @response["answers"] = answers
+      [ false, -1, 0.5, "30" ].each do |bad|
+        @response["usage"] = { "input_tokens" => bad }
+        call(client)
+      end
+    end
+    assert_equal 2, usage_rows.size
+    invalid = receipts.map { |path| JSON.parse(File.read(path)) }.select { |r| r["usage"].nil? }
+    assert_equal 12, invalid.size
+    assert invalid.all? { |r| r.dig("cost", "coverage") == "unavailable" }
+  end
+
+  def test_no_storable_usage_preserves_core_availability_until_a_partial_observation
+    assert call(client)
+    [ nil, {}, { "total_tokens" => 42 }, { "total_tokens" => "42" } ].each do |usage|
+      @response["usage"] = usage
+      result = call(client)
+      if usage == { "total_tokens" => 42 }
+        assert_equal "non_storable", result.dig("usage", "classification")
+      else
+        assert_nil result["usage"]
+      end
+    end
+    [ "timeout", "http_error", "network_error" ].each do |code|
+      error = Hive::DecisionClient::Transport::Failure.new(code, code == "http_error" ? 429 : nil)
+      assert_nil call(client(transport: ->(**) { raise error }))
+    end
+    assert_equal 1, usage_rows.size
+    aggregate = Hive::UsageDb.aggregate(scope: {}).fetch(:total)
+    aggregate.each_value { |bucket| refute_equal false, bucket[:cached_available] }
+    @response["usage"] = { "input_tokens" => 15, "output_tokens" => 0 }
+    assert_equal "partial", call(client).dig("usage", "classification")
+    assert_equal [ 1, 1, 0 ], usage_rows.last.values_at(:input_available, :output_available, :cached_available)
+    assert_equal false, Hive::UsageDb.aggregate(scope: {}).dig(:total, :all, :cached_available)
+  end
+
+  def test_accounting_survives_failed_publish_and_usage_store_failure_is_independent
+    broken_db = Object.new
+    def broken_db.record!(**) = raise("private-db-error")
+    assert call(client(usage_db: broken_db))
+    assert_includes @logs.map { |e| e[:event] }, "usage_store_unavailable"
+
+    create = Hive::AtomicFile.method(:create)
+    fail_receipt = lambda do |path, *args, **kwargs|
+      raise Errno::ENOSPC if path.end_with?(".json")
+      create.call(path, *args, **kwargs)
+    end
+    with_replaced_singleton_method(Hive::AtomicFile, :create, fail_receipt) do
+      assert_nil call(client(usage_db: broken_db))
+      assert_nil call(client)
+      @response["usage"] = { "input_tokens" => 0, "output_tokens" => 0 }
+      assert_nil call(client)
+      @response["usage"] = { "total_tokens" => 42 }
+      assert_nil call(client)
+    end
+    assert_equal 1, receipts.size
+    assert_equal [ 1, 0 ], usage_rows.map { |row| row[:cached_available] }
+    assert_equal [ 1, 1 ], usage_rows.map { |row| row[:output_available] }
+    assert_equal 4, @logs.count { |e| e[:event] == "receipt_write_failed" }
+    refute_includes JSON.generate(@logs), "private-db-error"
   end
 end

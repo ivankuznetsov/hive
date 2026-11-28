@@ -49,6 +49,24 @@ class HiveTuiViewsTokenStatsTest < Minitest::Test
     assert_match(/opencode\s+\?\/0\/\?/, out)
   end
 
+  def test_displays_observed_agents_in_order_and_fits_narrow_terminal_cells
+    data = aggregate
+    data[:agents][:openai_decisions] = Hive::UsageDb.zero_buckets
+    data[:agents][:"界\nagent"] = Hive::UsageDb.zero_buckets
+    view = Hive::Tui::Views::TokenStats
+    wide = view.table(data, 120)
+    assert_includes wide, '界\x0Aagent'
+    assert_operator wide.index("openai_decisions"), :<, wide.index("patrol")
+    assert_operator wide.index('界\x0Aagent'), :<, wide.index("TOTAL")
+    [ 120, 36 ].each do |width|
+      lines = view.table(data, width).lines.map(&:chomp)
+      widths = lines.map { |line| Hive::Tui::Views::Format.display_width(line) }
+      assert_equal 1, widths.uniq.size
+      assert_operator widths.max, :<=, width
+      assert_equal view::AGENTS.size + 5, lines.size
+    end
+  end
+
   def test_renders_zeroes_for_empty_project_scope
     state = Hive::Tui::Model::TokenStatsState.new(
       scope_level: :project,

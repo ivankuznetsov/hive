@@ -368,6 +368,75 @@ class HiveStagesCleanExitTest < Minitest::Test
     end
   end
 
+  def test_no_staged_residue_marker_matches_deterministic_fixture
+    fixture_path = File.expand_path("../../fixtures/clean_exit/no_staged_residue_marker.json", __dir__)
+    expected = JSON.parse(File.read(fixture_path))
+
+    with_tmp_dir do |dir|
+      worktree, sub_path = init_git_with_submodule(dir, sub_rel: "vendor/sub")
+      File.write(File.join(worktree, sub_path, "nested.txt"), "dirty nested\n")
+
+      result = Hive::Stages::CleanExit.run!(
+        worktree_path: worktree, stage: "6-review", task: fake_task, cfg: @default_cfg
+      )
+      attrs = Hive::Stages::CleanExit.failure_marker_attrs(result).transform_keys(&:to_s)
+
+      assert_equal expected, attrs
+      assert_equal "ensure_clean_on_exit_failed", attrs.fetch("reason")
+      assert_equal "git_failed", attrs.fetch("failure_kind")
+      assert_equal 1, attrs.fetch("residue_paths_count")
+      assert_equal [ "vendor/sub" ], JSON.parse(Base64.strict_decode64(attrs.fetch("residue_paths_b64")))
+      assert_equal Digest::SHA256.hexdigest(JSON.generate([ "vendor/sub" ])), attrs.fetch("residue_paths_sha256")
+      [ attrs.fetch("detail"), attrs.fetch("residue_paths") ].each do |field|
+        assert field.valid_encoding?
+        assert_operator field.bytesize, :<=, Hive::Stages::CleanExit::MAX_MARKER_DETAIL_BYTES
+        refute_match(/[\u0000-\u001f\u007f-\u009f]/, field)
+      end
+    end
+  end
+
+  def test_mixed_residue_marker_serializes_only_blocking_submodule_identity
+    with_tmp_dir do |dir|
+      worktree, sub_path = init_git_with_submodule(dir, sub_rel: "vendor/sub")
+      task_folder = File.join(dir, "task")
+      FileUtils.mkdir_p([ File.join(worktree, "lib"), task_folder ])
+      File.write(File.join(worktree, "lib", "keep.rb"), "module Keep; end\n")
+      File.write(File.join(worktree, sub_path, "nested.txt"), "dirty nested\n")
+
+      result = Hive::Stages::CleanExit.run!(
+        worktree_path: worktree, stage: "6-review", task: fake_task, cfg: @default_cfg
+      )
+      attrs = Hive::Stages::CleanExit.failure_marker_attrs(result, task_folder: task_folder)
+
+      assert_equal 1, attrs.fetch(:residue_paths_count)
+      assert_equal "vendor/sub", attrs.fetch(:residue_paths)
+      assert_equal Digest::SHA256.hexdigest(JSON.generate([ "vendor/sub" ])),
+                   attrs.fetch(:residue_paths_sha256)
+      decoded = Hive::Stages::CleanExit.recovery_paths(
+        attrs.transform_keys(&:to_s).transform_values(&:to_s),
+        task_folder: task_folder, current_paths: [ "lib/keep.rb", "vendor/sub" ]
+      )
+      assert_equal [ "vendor/sub" ], decoded
+    end
+  end
+
+  def test_invalid_sign_policy_config_returns_git_failed_with_recovery_paths
+    with_tmp_dir do |worktree|
+      init_git(worktree)
+      File.write(File.join(worktree, "seed.txt"), "changed\n")
+      cfg = deep_dup_default_cfg
+      cfg["review"]["fix"]["auto_commit"]["sign_policy"] = "bogus"
+
+      result = Hive::Stages::CleanExit.run!(
+        worktree_path: worktree, stage: "6-review", task: fake_task, cfg: cfg
+      )
+
+      assert_equal :git_failed, result[:status]
+      assert_match(/invalid auto-commit config/, result[:message])
+      assert_equal [ "seed.txt" ], result[:recovery_paths]
+    end
+  end
+
   def test_staged_in_scope_gitlink_with_ignore_all_fails_safety_and_unstages
     with_tmp_dir do |dir|
       worktree, sub_path = init_git_with_submodule(dir, sub_rel: "lib/sub")

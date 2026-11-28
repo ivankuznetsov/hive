@@ -358,6 +358,86 @@ class RunFinalizeTest < Minitest::Test
     end
   end
 
+  # AE6 at finalize entry: a dirty tracked submodule hidden from default
+  # `git status` by `.gitmodules` ignore=all must still be detected by
+  # CleanExit before any commit or push, write the compatible error marker,
+  # surface in operator `worktree status`, preserve nested edits, and recover
+  # normally once cleaned.
+  def test_finalize_blocks_ignore_configured_dirty_submodule_and_recovers_after_cleanup
+    with_tmp_global_config do
+      with_tmp_git_repo do |dir|
+        task_dir, worktree_path, pr_md = setup_finalize_task(dir)
+        sub_origin = Dir.mktmpdir("finalize-sub-origin-")
+        @worktree_paths << sub_origin
+        run!("git", "-C", sub_origin, "init", "-b", "main", "--quiet")
+        run!("git", "-C", sub_origin, "config", "user.email", "t@example.com")
+        run!("git", "-C", sub_origin, "config", "user.name", "T")
+        run!("git", "-C", sub_origin, "config", "commit.gpgsign", "false")
+        File.write(File.join(sub_origin, "nested.txt"), "nested\n")
+        run!("git", "-C", sub_origin, "add", ".")
+        run!("git", "-C", sub_origin, "commit", "-m", "init sub", "--quiet")
+
+        run!(
+          "git", "-C", worktree_path, "-c", "protocol.file.allow=always",
+          "submodule", "add", "--quiet", sub_origin, "vendor/sub"
+        )
+        run!("git", "-C", worktree_path, "config", "-f", ".gitmodules", "submodule.vendor/sub.ignore", "all")
+        run!("git", "-C", worktree_path, "add", ".gitmodules", "vendor/sub")
+        run!("git", "-C", worktree_path, "commit", "-m", "add ignored submodule", "--quiet")
+        run!("git", "-C", worktree_path, "push", "--quiet", "origin", "HEAD")
+
+        nested_file = File.join(worktree_path, "vendor/sub/nested.txt")
+        File.write(nested_file, "dirty nested\n")
+
+        assert_empty run!("git", "-C", worktree_path, "status", "--porcelain"),
+                     "precondition: default status must hide ignored submodule dirt"
+        assert_equal " M vendor/sub\0", run!(
+          "git", "--no-optional-locks", "-C", worktree_path, "status", "--porcelain=v1", "-z",
+          "--untracked-files=all", "--no-renames", "--ignore-submodules=none"
+        )
+
+        head_before = git_head(worktree_path)
+        remote_head_before = run!(
+          "git", "-C", "#{worktree_path}-remote.git", "rev-parse", "fix-bug-260424-aaaa"
+        ).strip
+
+        _out, _err, status = with_captured_exit { Hive::Commands::Run.new(task_dir).call }
+
+        assert_equal Hive::ExitCodes::TASK_IN_ERROR, status
+        marker = Hive::Markers.current(pr_md)
+        assert_equal :error, marker.name
+        assert_equal "ensure_clean_on_exit_failed", marker.attrs.fetch("reason")
+        assert_equal "git_failed", marker.attrs.fetch("failure_kind")
+        assert_equal "vendor/sub", marker.attrs.fetch("residue_paths")
+        assert_equal "1", marker.attrs.fetch("residue_paths_count")
+        assert_equal head_before, git_head(worktree_path), "finalize must not commit on submodule residue"
+        assert_equal remote_head_before, run!(
+          "git", "-C", "#{worktree_path}-remote.git", "rev-parse", "fix-bug-260424-aaaa"
+        ).strip, "finalize must not push when blocked by submodule residue"
+        assert_equal "dirty nested\n", File.read(nested_file)
+
+        # Operator worktree status sees the ignored dirty submodule and clean: false.
+        require "hive/commands/worktree"
+        wt_out, = capture_io do
+          Hive::Commands::Worktree.new("status", task_dir, json: true).call
+        end
+        wt_payload = JSON.parse(wt_out)
+        assert_equal false, wt_payload.fetch("clean")
+        assert_equal [ "vendor/sub" ], wt_payload.fetch("residue_paths")
+
+        # After cleaning inside the submodule, normal retry completes finalize.
+        File.write(nested_file, "nested\n")
+        assert Hive::Markers.clear_current(
+          pr_md, expected_name: :error,
+          match_attrs: { "marker_id" => marker.attrs.fetch("marker_id") }
+        )
+        write_final_pr_body(pr_md)
+        capture_io { Hive::Commands::Run.new(task_dir).call }
+        assert_equal :complete, Hive::Markers.current(pr_md).name
+      end
+    end
+  end
+
   # A runner killed under the retired tmux launch mode could leave its
   # Stop-hook stub in the worktree. Finalize repairs it before the
   # clean-worktree gate instead of failing on (or committing) it.

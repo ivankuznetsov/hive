@@ -950,6 +950,28 @@ class CommandsRunTest < Minitest::Test
     assert_equal({ "reason" => "git_status_failed", "marker_id" => "abc123" }, other_error.fetch("error"))
   end
 
+  def test_json_next_action_uses_no_staged_residue_marker_fixture_compatibly
+    fixture_path = File.expand_path("../../fixtures/clean_exit/no_staged_residue_marker.json", __dir__)
+    fixture = JSON.parse(File.read(fixture_path)).transform_values(&:to_s)
+    run = command
+    t = task(folder: "/tmp/hive-task", stage_name: "finalize", stage_index: 8)
+
+    action = run.send(
+      :json_next_action,
+      t,
+      marker(:error, fixture.merge("marker_id" => "abc123"))
+    )
+
+    assert_equal Hive::Schemas::NextActionKind::EDIT, action.fetch("kind")
+    assert_equal "/tmp/worktree", action.fetch("target")
+    assert_equal "ensure_clean_on_exit_failed", action.fetch("reason")
+    assert_equal [ "vendor/sub" ], action.fetch("residue_paths")
+    assert_equal [ "error" ], action.fetch("markers_to_clear")
+    assert_includes action.fetch("instructions"), "hive status --operational --json"
+    assert_includes action.fetch("instructions"), "workflow.retry"
+    assert action.key?("rerun_with")
+  end
+
   def test_semantic_terminal_errors_explain_guarded_retry_discovery
     run = command
     t = task

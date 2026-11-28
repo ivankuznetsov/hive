@@ -799,9 +799,267 @@ class HiveCommandsWorktreeTest < Minitest::Test
     end
     assert_includes captured_argv, "status"
     assert_operator captured_argv.index("--no-optional-locks"), :<, captured_argv.index("status")
+    assert_includes captured_argv, "--ignore-submodules=none"
+  end
+
+  def test_status_returns_pathless_json_worktree_error_on_invalid_utf8_filename
+    bad_path = File.join(@worktree.b, "bad-\xFF-name.txt".b)
+    begin
+      File.binwrite(bad_path, "keep these bytes\n")
+    rescue Errno::EINVAL, Errno::EILSEQ => e
+      skip "filesystem rejects raw non-UTF-8 filenames: #{e.class}"
+    end
+    head_before = run!("git", "-C", @worktree, "rev-parse", "HEAD").strip
+
+    out, error = run_command_error("status")
+    payload = JSON.parse(out)
+
+    assert_instance_of Hive::WorktreeError, error
+    assert_equal false, payload.fetch("ok")
+    assert_equal "worktree_error", payload.fetch("error_kind")
+    assert_includes payload.fetch("message"), "non-UTF-8"
+    refute_includes out.b, "\xFF".b
+    refute_includes payload.fetch("message"), "bad-"
+    assert_equal head_before, run!("git", "-C", @worktree, "rev-parse", "HEAD").strip
+    assert_equal "keep these bytes\n", File.binread(bad_path)
+  end
+
+  def test_status_surfaces_ignore_configured_dirty_submodule
+    sub_path = add_local_submodule(@worktree, ignore_all: true)
+    File.write(File.join(@worktree, sub_path, "nested.txt"), "dirty nested\n")
+    assert_empty run!("git", "-C", @worktree, "status", "--porcelain")
+
+    payload = run_command("status")
+
+    assert_equal false, payload.fetch("clean")
+    assert_equal [ sub_path ], payload.fetch("residue_paths")
+    assert_equal [ { "status" => " M", "path" => sub_path } ], payload.fetch("porcelain")
+  end
+
+  def test_commit_residue_error_bounds_redacts_and_strips_controls_with_failed_reset
+    FileUtils.mkdir_p(File.join(@worktree, "lib"))
+    File.write(File.join(@worktree, "lib", "ok.rb"), "module Ok; end\n")
+    secret_path = "ghp_#{'aB3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF3hI6'}"
+    secret_reset = "ghp_#{'zY9wV6tS3qP0nM7kJ4hG1eD8bA5yX2vU9sR6'}"
+    tricky_path = "sub/\e[31m#{secret_path}\n\u009b31m.dat"
+    unsafe_reset_message = "git reset HEAD -- failed: \e[2J\e]0;pwn\a\r\n#{secret_reset} #{'x' * 500}\u009b0m"
+
+    status_calls = 0
+    original_capture = Hive::Stages::AutoCommit.method(:capture_git_with_timeout)
+    out, error = with_replaced_singleton_method(
+      Hive::Stages::AutoCommit, :capture_git_with_timeout,
+      lambda { |argv, **kwargs|
+        if argv.include?("status")
+          status_calls += 1
+          if status_calls == 2
+            next {
+              success: true, timed_out: false,
+              stdout: "A  lib/ok.rb\0 M #{tricky_path}\0", stderr: ""
+            }
+          end
+        elsif argv.include?("reset")
+          next {
+            success: false, timed_out: false,
+            message: unsafe_reset_message, stdout: "", stderr: ""
+          }
+        end
+        original_capture.call(argv, **kwargs)
+      }
+    ) do
+      run_command_error("commit-residue")
+    end
+
+    payload = JSON.parse(out)
+    assert_instance_of Hive::WorktreeError, error
+    assert_equal "worktree_error", payload.fetch("error_kind")
+    [ error.message, payload.fetch("message") ].each do |text|
+      assert text.valid_encoding?
+      assert_operator text.bytesize, :<=, Hive::Stages::CleanExit::MAX_ERROR_MESSAGE_BYTES
+      refute_includes text, secret_path
+      refute_includes text, secret_reset
+      refute_match(/[\u0000-\u001f\u007f-\u009f]/, text)
+      assert_includes text, "[REDACTED:github_token]"
+    end
+  end
+
+  def test_discard_refuses_dirty_submodule_before_any_mutation_across_entry_points_and_recursion_modes
+    [ false, true ].each do |recurse_enabled|
+      [ :tracked_edit, :untracked_only ].each do |dirt_kind|
+        [
+          [ "discard-residue", {} ],
+          [ "repair", { strategy: "discard" } ],
+          [ "discard-residue", { paths: [ "seed.txt", "vendor/sub" ] } ],
+          [ "repair", { strategy: "discard", paths: [ "seed.txt", "vendor/sub" ] } ]
+        ].each do |subcommand, extra_opts|
+          with_tmp_dir do |dir|
+            wt = File.join(dir, "wt")
+            FileUtils.mkdir_p(wt)
+            run!("git", "-C", wt, "init", "-b", "main", "--quiet")
+            run!("git", "-C", wt, "config", "user.email", "t@example.com")
+            run!("git", "-C", wt, "config", "user.name", "T")
+            run!("git", "-C", wt, "config", "commit.gpgsign", "false")
+            File.write(File.join(wt, "seed.txt"), "seed\n")
+            run!("git", "-C", wt, "add", ".")
+            run!("git", "-C", wt, "commit", "-m", "seed", "--quiet")
+            sub_path = add_local_submodule(wt, sub_rel: "vendor/sub")
+            run!("git", "-C", wt, "config", "submodule.recurse", "true") if recurse_enabled
+
+            # Ordinary edit placed FIRST in explicit selections plus nested dirt in submodule.
+            File.write(File.join(wt, "seed.txt"), "edited ordinary\n")
+            nested_file = if dirt_kind == :tracked_edit
+              File.join(wt, sub_path, "nested.txt").tap { |p| File.write(p, "modified nested\n") }
+            else
+              File.join(wt, sub_path, "untracked.txt").tap { |p| File.write(p, "untracked nested\n") }
+            end
+            expected_nested = File.read(nested_file)
+
+            result = Hive::Stages::CleanExit.run!(
+              worktree_path: wt, stage: "6-review", task: @task, cfg: Hive::Config::DEFAULTS
+            )
+            assert_equal :git_failed, result[:status]
+            assert_equal [ sub_path ], result[:recovery_paths]
+            attrs = Hive::Stages::CleanExit.failure_marker_attrs(result, task_folder: @task.folder)
+            Hive::Markers.set(@task.state_file, :error, **attrs)
+
+            head_before = run!("git", "-C", wt, "rev-parse", "HEAD").strip
+            index_before = File.binread(File.join(wt, ".git", "index"))
+            marker_before = Hive::Markers.current(@task.state_file).raw
+
+            saved_wt = @worktree
+            begin
+              @worktree = wt
+              out, error = run_command_error(subcommand, **extra_opts)
+              payload = JSON.parse(out)
+
+              label = "recurse=#{recurse_enabled} kind=#{dirt_kind} cmd=#{subcommand} opts=#{extra_opts.inspect}"
+              assert_instance_of Hive::WorktreeError, error, label
+              assert_equal "worktree_error", payload.fetch("error_kind"), label
+              refute payload.key?("discarded_paths"), label
+              assert_match(/inside the submodule/i, payload.fetch("message"), label)
+              assert_equal "edited ordinary\n", File.read(File.join(wt, "seed.txt")),
+                           "ordinary edit must remain untouched when mixed discard is refused (#{label})"
+              assert_equal expected_nested, File.read(nested_file), label
+              assert_equal head_before, run!("git", "-C", wt, "rev-parse", "HEAD").strip, label
+              assert_equal index_before, File.binread(File.join(wt, ".git", "index")), label
+              assert_equal marker_before, Hive::Markers.current(@task.state_file).raw, label
+
+              status_after = run_command("status")
+              assert_equal false, status_after.fetch("clean"), label
+            ensure
+              @worktree = saved_wt
+            end
+          end
+        end
+      end
+    end
+  end
+
+  def test_ordinary_tracked_restore_passes_no_recurse_submodules_and_clean_pointer_restores_safely
+    sub_path = add_local_submodule(@worktree, sub_rel: "vendor/sub")
+    sub_dir = File.join(@worktree, sub_path)
+    run!("git", "-C", sub_dir, "config", "user.email", "t@example.com")
+    run!("git", "-C", sub_dir, "config", "user.name", "T")
+    run!("git", "-C", sub_dir, "config", "commit.gpgsign", "false")
+    File.write(File.join(sub_dir, "nested.txt"), "v2\n")
+    run!("git", "-C", sub_dir, "add", "nested.txt")
+    run!("git", "-C", sub_dir, "commit", "-m", "v2", "--quiet")
+    run!("git", "-C", @worktree, "add", sub_path)
+    File.write(File.join(@worktree, "seed.txt"), "edited\n")
+
+    restore_argvs = []
+    original_capture = Hive::Stages::AutoCommit.method(:capture_git_with_timeout)
+    payload = with_replaced_singleton_method(
+      Hive::Stages::AutoCommit, :capture_git_with_timeout,
+      lambda { |argv, **kwargs|
+        restore_argvs << argv if argv.include?("restore")
+        original_capture.call(argv, **kwargs)
+      }
+    ) do
+      run_command("discard-residue", paths: [ "seed.txt", sub_path ])
+    end
+
+    assert_equal [ "seed.txt", sub_path ], payload.fetch("discarded_paths")
+    assert_equal 1, restore_argvs.length
+    assert_includes restore_argvs.first, "--no-recurse-submodules"
+    assert_equal "seed\n", File.read(File.join(@worktree, "seed.txt"))
+    assert_equal "v2\n", File.read(File.join(sub_dir, "nested.txt")),
+                 "non-recursive pointer restore must keep the clean nested checkout intact"
+  end
+
+  def test_status_and_discard_preflight_reject_malformed_porcelain_data
+    cmd = command("status")
+    [ " M missing-nul", "\0", " M \0", "\xFFM a\0".b, " M bad\xFF.txt\0".b ].each do |bad|
+      with_replaced_singleton_method(
+        Hive::Stages::AutoCommit, :capture_git_with_timeout,
+        ->(_argv, **_kw) { { success: true, stdout: bad } }
+      ) do
+        assert_raises(Hive::WorktreeError, bad.inspect) { cmd.send(:worktree_status, @worktree) }
+      end
+    end
+
+    [
+      "1 .M N... 100644 100644 100644 a b no-nul",
+      "1 .M N... short\0",
+      "1 .M XXXX 100644 100644 100644 a b path\0",
+      "1 .M N... 100644 100644 100644 a b \0",
+      "?x\0",
+      "? bad\xFF\0".b,
+      "! ignored\0"
+    ].each do |bad_v2|
+      assert_raises(Hive::WorktreeError, bad_v2.inspect) do
+        cmd.send(:parse_dirty_submodules_v2_z, bad_v2, { "path" => true })
+      end
+    end
+    assert_equal [], cmd.send(:parse_dirty_submodules_v2_z, "", {})
+  end
+
+  def test_cleaned_submodule_recovers_through_normal_status_and_commit_without_migration
+    sub_path = add_local_submodule(@worktree, sub_rel: "vendor/sub", ignore_all: true)
+    FileUtils.mkdir_p(File.join(@worktree, "wiki"))
+    File.write(File.join(@worktree, "wiki", "residue.md"), "keep me\n")
+    File.write(File.join(@worktree, sub_path, "nested.txt"), "dirty nested\n")
+
+    failed = Hive::Stages::CleanExit.run!(
+      worktree_path: @worktree, stage: "6-review", task: @task, cfg: Hive::Config::DEFAULTS
+    )
+    assert_equal :git_failed, failed[:status]
+    assert_equal [ sub_path ], failed[:recovery_paths]
+    attrs = Hive::Stages::CleanExit.failure_marker_attrs(failed, task_folder: @task.folder)
+    Hive::Markers.set(@task.state_file, :error, **attrs)
+
+    # Operator manually cleans inside the submodule, preserving wiki/residue.md.
+    File.write(File.join(@worktree, sub_path, "nested.txt"), "nested\n")
+    status = run_command("status")
+    assert_equal [ "wiki/residue.md" ], status.fetch("residue_paths")
+
+    committed = run_command("commit-residue")
+    assert committed.fetch("clean")
+    assert_equal [ "wiki/residue.md" ], committed.fetch("committed_paths")
   end
 
   private
+
+  def add_local_submodule(worktree, sub_rel: "vendor/sub", ignore_all: false)
+    sub_origin = Dir.mktmpdir("worktree-sub-origin-", @root)
+    run!("git", "-C", sub_origin, "init", "-b", "main", "--quiet")
+    run!("git", "-C", sub_origin, "config", "user.email", "t@example.com")
+    run!("git", "-C", sub_origin, "config", "user.name", "T")
+    run!("git", "-C", sub_origin, "config", "commit.gpgsign", "false")
+    File.write(File.join(sub_origin, "nested.txt"), "nested\n")
+    run!("git", "-C", sub_origin, "add", ".")
+    run!("git", "-C", sub_origin, "commit", "-m", "init sub", "--quiet")
+    run!(
+      "git", "-C", worktree, "-c", "protocol.file.allow=always",
+      "submodule", "add", "--quiet", sub_origin, sub_rel
+    )
+    run!("git", "-C", worktree, "commit", "-m", "add submodule", "--quiet")
+    if ignore_all
+      run!("git", "-C", worktree, "config", "-f", ".gitmodules", "submodule.#{sub_rel}.ignore", "all")
+      run!("git", "-C", worktree, "add", ".gitmodules")
+      run!("git", "-C", worktree, "commit", "-m", "ignore submodule", "--quiet")
+    end
+    sub_rel
+  end
 
   def command(subcommand, **options)
     Hive::Commands::Worktree.new(

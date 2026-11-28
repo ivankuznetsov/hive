@@ -1716,6 +1716,147 @@ class RunReviewTest < Minitest::Test
     end
   end
 
+  def test_review_blocks_ignore_configured_dirty_submodule_before_fix_agent
+    with_tmp_global_config do
+      with_tmp_git_repo do |dir|
+        folder = setup_review_task(dir)
+        worktree = YAML.safe_load(File.read(File.join(folder, "worktree.yml")))["path"]
+        sub_origin = File.join(dir, "review-sub-origin")
+        FileUtils.mkdir_p(sub_origin)
+        run!("git", "-C", sub_origin, "init", "-b", "main", "--quiet")
+        run!("git", "-C", sub_origin, "config", "user.email", "t@example.com")
+        run!("git", "-C", sub_origin, "config", "user.name", "T")
+        run!("git", "-C", sub_origin, "config", "commit.gpgsign", "false")
+        File.write(File.join(sub_origin, "nested.txt"), "nested\n")
+        run!("git", "-C", sub_origin, "add", ".")
+        run!("git", "-C", sub_origin, "commit", "-m", "init sub", "--quiet")
+
+        run!(
+          "git", "-C", worktree, "-c", "protocol.file.allow=always",
+          "submodule", "add", "--quiet", sub_origin, "vendor/sub"
+        )
+        run!("git", "-C", worktree, "config", "-f", ".gitmodules", "submodule.vendor/sub.ignore", "all")
+        run!("git", "-C", worktree, "add", ".gitmodules", "vendor/sub")
+        run!("git", "-C", worktree, "commit", "-m", "add ignored submodule", "--quiet")
+
+        FileUtils.mkdir_p(File.join(folder, "reviews"))
+        File.write(File.join(folder, "reviews", "local-reviewer-01.md"), "## High\n- [x] apply a fix\n")
+        Hive::Markers.set(File.join(folder, "task.md"), :review_waiting, pass: 1, escalations: 1)
+
+        nested_file = File.join(worktree, "vendor/sub/nested.txt")
+        File.write(nested_file, "dirty nested\n")
+        assert_empty run!("git", "-C", worktree, "status", "--porcelain")
+
+        agent_ran_file = File.join(worktree, "test", "fix-agent-ran.txt")
+        File.write(@driver_bin, <<~SH)
+          #!/usr/bin/env bash
+          if [[ "${1:-}" == "--version" ]]; then
+            echo "2.1.118 (Claude Code)"
+            exit 0
+          fi
+          mkdir -p "$(dirname '#{agent_ran_file}')"
+          printf 'fix agent should not run\\n' > "#{agent_ran_file}"
+          exit 0
+        SH
+        File.chmod(0o755, @driver_bin)
+
+        _out, _err, status = with_captured_exit { Hive::Commands::Run.new(folder).call }
+
+        assert_equal Hive::ExitCodes::TASK_IN_ERROR, status
+        marker = Hive::Markers.current(File.join(folder, "task.md"))
+        assert_equal :error, marker.name
+        assert_equal "ensure_clean_on_exit_failed", marker.attrs.fetch("reason")
+        assert_equal "review_pre_fix", marker.attrs.fetch("origin")
+        assert_equal "git_failed", marker.attrs.fetch("failure_kind")
+        assert_equal "vendor/sub", marker.attrs.fetch("residue_paths")
+        refute File.exist?(agent_ran_file)
+        assert_equal "dirty nested\n", File.read(nested_file)
+      end
+    end
+  end
+
+  def test_review_post_fix_and_approval_retain_default_git_visibility_under_ignored_submodule
+    with_tmp_global_config do
+      with_tmp_git_repo do |dir|
+        folder = setup_review_task(dir, cfg_overrides: { "stages" => { "ensure_clean_on_exit" => false } })
+        worktree = YAML.safe_load(File.read(File.join(folder, "worktree.yml")))["path"]
+        sub_origin = File.join(dir, "review-sub-post-fix")
+        FileUtils.mkdir_p(sub_origin)
+        run!("git", "-C", sub_origin, "init", "-b", "main", "--quiet")
+        run!("git", "-C", sub_origin, "config", "user.email", "t@example.com")
+        run!("git", "-C", sub_origin, "config", "user.name", "T")
+        run!("git", "-C", sub_origin, "config", "commit.gpgsign", "false")
+        File.write(File.join(sub_origin, "nested.txt"), "nested\n")
+        run!("git", "-C", sub_origin, "add", ".")
+        run!("git", "-C", sub_origin, "commit", "-m", "init sub", "--quiet")
+
+        run!(
+          "git", "-C", worktree, "-c", "protocol.file.allow=always",
+          "submodule", "add", "--quiet", sub_origin, "vendor/sub"
+        )
+        run!("git", "-C", worktree, "config", "-f", ".gitmodules", "submodule.vendor/sub.ignore", "all")
+        run!("git", "-C", worktree, "add", ".gitmodules", "vendor/sub")
+        run!("git", "-C", worktree, "commit", "-m", "add ignored submodule", "--quiet")
+
+        FileUtils.mkdir_p(File.join(folder, "reviews"))
+        File.write(File.join(folder, "reviews", "local-reviewer-01.md"), "## High\n- [x] apply a fix\n")
+        Hive::Markers.set(File.join(folder, "task.md"), :review_waiting, pass: 1, escalations: 1)
+
+        # Fix agent commits its real fix AND dirties the ignored submodule;
+        # post-fix `worktree_status` must still follow Git config so Review
+        # does not attempt a spurious empty fallback fix commit.
+        nested_file = File.join(worktree, "vendor/sub/nested.txt")
+        File.write(@driver_bin, <<~SH)
+          #!/usr/bin/env bash
+          if [[ "${1:-}" == "--version" ]]; then
+            echo "2.1.118 (Claude Code)"
+            exit 0
+          fi
+          printf 'applied fix\\n' > "#{File.join(worktree, 'README.md')}"
+          git -C "#{worktree}" add README.md
+          git -C "#{worktree}" commit -m "fix(review): apply pass 01 findings" --quiet
+          printf 'ignored nested dirt\\n' > "#{nested_file}"
+          exit 0
+        SH
+        File.chmod(0o755, @driver_bin)
+
+        _out, _err, status = with_captured_exit { Hive::Commands::Run.new(folder).call }
+
+        assert_equal 0, status
+        assert_equal :review_complete, Hive::Markers.current(File.join(folder, "task.md")).name
+        assert_equal "fix(review): apply pass 01 findings",
+                     run!("git", "-C", worktree, "log", "-1", "--pretty=%s").strip
+
+        # Approval resume's `worktree_dirty?` check also keeps default Git
+        # visibility, so ignore-configured nested dirt does not trigger
+        # `approval_dirty_worktree`.
+        head = run!("git", "-C", worktree, "rev-parse", "HEAD").strip
+        File.write(File.join(folder, "reviews", "fix-guardrail-01.md"), "- [x] approved item\n")
+        Hive::Markers.set(
+          File.join(folder, "task.md"), :review_waiting,
+          reason: "fix_guardrail", pass: 1, matches: 1, head: head
+        )
+        # Switch driver to clean review output for the post-approval verify pass.
+        File.write(@driver_bin, <<~SH)
+          #!/usr/bin/env bash
+          if [[ "${1:-}" == "--version" ]]; then
+            echo "2.1.118 (Claude Code)"
+            exit 0
+          fi
+          printf '# Clean\\n'
+          exit 0
+        SH
+        File.chmod(0o755, @driver_bin)
+
+        _out2, _err2, status2 = with_captured_exit { Hive::Commands::Run.new(folder).call }
+        assert_equal 0, status2
+        marker2 = Hive::Markers.current(File.join(folder, "task.md"))
+        assert_equal :review_complete, marker2.name
+        refute_equal "approval_dirty_worktree", marker2.attrs["reason"]
+      end
+    end
+  end
+
   # --- PE1: fix prompt_template path-escape is ConfigError -------------
 
   def test_path_escape_in_fix_prompt_template_raises_config_error

@@ -12,6 +12,7 @@ require "json"
 require "hive/markers"
 require "hive/model_routing"
 require "hive/permission_scope"
+require "hive/prompts/untrusted"
 require "hive/stages/clean_exit"
 require "hive/review_residual_commit"
 require "hive/usage_db"
@@ -48,8 +49,12 @@ module Hive
       # ADR-019 amendment to ADR-008's per-process scope: a nonce leaked
       # via one agent's prompt cannot be used to forge a closing tag against
       # any sibling agent in the same hive run.
+      #
+      # Delegates to Hive::Prompts::Untrusted.tag — the single internal
+      # boundary owns nonce generation; this method stays as the template-
+      # binding seam existing callers already use.
       def user_supplied_tag
-        "user_supplied_#{SecureRandom.hex(8)}"
+        Hive::Prompts::Untrusted.tag
       end
 
       def render(template_name, bindings_obj)

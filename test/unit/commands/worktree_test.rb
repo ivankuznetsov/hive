@@ -834,6 +834,8 @@ class HiveCommandsWorktreeTest < Minitest::Test
     assert_equal false, payload.fetch("clean")
     assert_equal [ sub_path ], payload.fetch("residue_paths")
     assert_equal [ { "status" => " M", "path" => sub_path } ], payload.fetch("porcelain")
+    assert_equal "hive status --operational --json", payload.dig("next_action", "command")
+    assert_includes payload.dig("next_action", "instructions"), "workflow.retry"
   end
 
   def test_commit_residue_error_bounds_redacts_and_strips_controls_with_failed_reset
@@ -999,6 +1001,7 @@ class HiveCommandsWorktreeTest < Minitest::Test
 
     [
       "1 .M N... 100644 100644 100644 a b no-nul",
+      "1x .M N... 100644 100644 100644 a b path\0",
       "1 .M N... short\0",
       "1 .M XXXX 100644 100644 100644 a b path\0",
       "1 .M N... 100644 100644 100644 a b \0",

@@ -275,7 +275,7 @@ module Hive
           when 49, 117 # '1' (ordinary changed) or 'u' (unmerged)
             field_count = kind == 49 ? 9 : 11
             fields = record.split(/ /n, field_count)
-            unless fields.length == field_count
+            unless record.getbyte(1) == 32 && fields.length == field_count
               raise Hive::WorktreeError, "git status returned malformed porcelain v2 data"
             end
 

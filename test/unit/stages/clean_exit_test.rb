@@ -146,6 +146,7 @@ class HiveStagesCleanExitTest < Minitest::Test
   def test_residue_in_scope_is_auto_committed_with_canonical_message
     with_tmp_dir do |worktree|
       init_git(worktree)
+      head_before = run!("git", "-C", worktree, "rev-parse", "HEAD").strip
       FileUtils.mkdir_p(File.join(worktree, "lib"))
       File.write(File.join(worktree, "lib", "foo.rb"), "module Foo; end\n")
 
@@ -159,6 +160,8 @@ class HiveStagesCleanExitTest < Minitest::Test
                    result[:commit_subject]
       assert_kind_of String, result[:head]
       refute result[:head].empty?, "auto-committed HEAD must be reported"
+      assert_equal "1", run!("git", "-C", worktree, "rev-list", "--count", "#{head_before}..HEAD").strip,
+                   "ordinary in-scope residue must create exactly one commit"
       assert_includes Array(result[:paths]), "lib/foo.rb"
 
       # Subject + trailers byte-shape on HEAD.

@@ -1857,6 +1857,72 @@ class RunReviewTest < Minitest::Test
     end
   end
 
+  def test_review_granted_fix_evidence_retains_default_git_visibility_under_ignored_submodule
+    with_review_grant_task do |task, cfg|
+      cfg["stages"] = { "ensure_clean_on_exit" => false }
+      worktree = task.worktree_path
+      sub_origin = Dir.mktmpdir("review-grant-sub-origin")
+      begin
+        run!("git", "-C", sub_origin, "init", "-b", "main", "--quiet")
+        run!("git", "-C", sub_origin, "config", "user.email", "t@example.com")
+        run!("git", "-C", sub_origin, "config", "user.name", "T")
+        run!("git", "-C", sub_origin, "config", "commit.gpgsign", "false")
+        File.write(File.join(sub_origin, "nested.txt"), "nested\n")
+        run!("git", "-C", sub_origin, "add", ".")
+        run!("git", "-C", sub_origin, "commit", "-m", "init sub", "--quiet")
+
+        run!(
+          "git", "-C", worktree, "-c", "protocol.file.allow=always",
+          "submodule", "add", "--quiet", sub_origin, "vendor/sub"
+        )
+        run!("git", "-C", worktree, "config", "-f", ".gitmodules", "submodule.vendor/sub.ignore", "all")
+        run!("git", "-C", worktree, "add", ".gitmodules", "vendor/sub")
+        run!("git", "-C", worktree, "commit", "-m", "add ignored submodule", "--quiet")
+
+        head = Hive::Stages::Review.git_head(worktree)
+        1.upto(3) do |pass|
+          File.write(
+            File.join(task.reviews_dir, "fix-success-#{format('%02d', pass)}.md"),
+            "<!-- HIVE: head=#{head} kind=fixed -->\n"
+          )
+        end
+
+        budget = Hive::ReviewBudget.new(task: task, project: task.project_name)
+        budget.record_grant!(
+          snapshot: budget.observe, passes: 1, reason: "Verify granted fix evidence",
+          caller: "uid:#{Process.uid}", source: "operator_cli"
+        )
+        stale_marker = Hive::Markers.current(task.state_file)
+        assert Hive::Markers.clear_current(
+          task.state_file, expected_name: stale_marker.name, match_attrs: stale_marker.attrs
+        )
+        # Seal pass 4 completion without writing fix-success-04.md so Review
+        # enters its granted-fix evidence recovery gate (`!worktree_dirty?`).
+        budget.complete_fix!(snapshot: budget.observe, pass: 4, head: head)
+
+        nested_file = File.join(worktree, "vendor/sub/nested.txt")
+        File.write(nested_file, "ignored nested dirt\n")
+        assert_empty run!("git", "-C", worktree, "status", "--porcelain")
+        assert_equal [ "vendor/sub" ], Hive::Stages::CleanExit.porcelain_status(worktree).fetch(:paths)
+
+        reviews = []
+        with_granted_agents(
+          findings: ->(pass) { reviews << pass; "# Clean\n" },
+          fix: ->(*) { flunk "sealed granted completion must not rerun fix agent" }
+        ) do
+          result = run_granted_review(task, cfg)
+          assert_equal :review_complete, result.fetch(:status)
+        end
+
+        assert_equal [ 5 ], reviews
+        assert_equal "fixed", Hive::Stages::Review.fix_success_kind(task.folder, 4)
+        assert_equal "ignored nested dirt\n", File.read(nested_file)
+      ensure
+        FileUtils.rm_rf(sub_origin)
+      end
+    end
+  end
+
   # --- PE1: fix prompt_template path-escape is ConfigError -------------
 
   def test_path_escape_in_fix_prompt_template_raises_config_error

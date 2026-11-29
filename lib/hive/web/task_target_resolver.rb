@@ -24,19 +24,21 @@ module Hive
       end
 
       def call
-        native_task = @task_resolver.call
-        validate_native_identity!(native_task)
-        # The cached fleet row can lag a task mutation by up to one poll
-        # interval. Resolve the exact current row first, then overlay only the
-        # daemon-owned recovery receipt that the targeted status path does not
-        # derive. This keeps task controls current without a fleet scan.
-        attributes = targeted_attributes(native_task)
-        cached = cached_attributes(native_task)
-        attributes["recovery"] = cached["recovery"] if
-          attributes && cached && cached["recovery"].is_a?(Hash)
-        raise Hive::InvalidTaskPath, "unknown task #{@slug}" unless attributes
+        2.times do
+          native_task = @task_resolver.call
+          validate_native_identity!(native_task)
+          attributes = targeted_attributes(native_task)
+          if attributes
+            cached = cached_attributes(native_task)
+            attributes["recovery"] = cached["recovery"] if cached && cached["recovery"].is_a?(Hash)
+            return Result.new(native_task:, attributes:, source: "targeted")
+          end
 
-        Result.new(native_task:, attributes:, source: "targeted")
+          # Promotion can move the folder between native resolution and the
+          # stage-scoped status read. Look up the slug again if it moved away.
+          break if File.directory?(native_task.folder)
+        end
+        raise Hive::InvalidTaskPath, "unknown task #{@slug}"
       end
 
       private

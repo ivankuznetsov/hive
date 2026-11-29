@@ -3,7 +3,7 @@ title: hive web
 type: command
 source: lib/hive/commands/web.rb, lib/hive/runtime_identity.rb, lib/hive/web/, web/, .github/workflows/release.yml
 created: 2026-06-04
-updated: 2026-11-07
+updated: 2026-11-29
 tags: [command, web, rails, turbo, plan-review, archive, retention, dogfood, daily-digest]
 ---
 
@@ -1094,8 +1094,10 @@ reachable prerequisites, including referenced terminal and cross-project
 tasks. Unrelated tasks in the same stage and unrelated terminal history are
 not projected. Admission policy is read only for the target and reachable
 projects, once per project within that context, while the complete enrollment
-index still validates identity and ambiguity. Mutations still resolve current
-task and dependency state.
+index still validates identity and ambiguity. If the stage read returns no row
+and the resolved folder has disappeared, the resolver looks up the slug once
+more. This lets a task page refresh follow a concurrent stage promotion.
+Mutations still resolve current task and dependency state.
 Explicit `source=archive` routes use that same
 targeted resolver with retention filtering disabled, so hidden terminal tasks
 remain addressable and mutations revalidate current task state without a stale

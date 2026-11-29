@@ -176,6 +176,29 @@ class WebTaskTargetResolverTest < Minitest::Test
     end
   end
 
+  def test_missing_status_row_for_an_existing_folder_raises_without_retrying
+    Dir.mktmpdir("task-target") do |root|
+      folder = File.join(root, ".hive-state", "stages", "4-execute", "ship-it")
+      FileUtils.mkdir_p(folder)
+      native = NativeTask.new(
+        slug: "ship-it", project_root: root, folder: folder,
+        stage_index: 4, stage_name: "execute"
+      )
+      lookups = 0
+      status = Object.new
+      status.define_singleton_method(:task_target_payload) { |*, **| { "tasks" => [] } }
+      resolver = Hive::Web::TaskTargetResolver.new(
+        project: { "name" => "demo", "path" => root }, slug: native.slug,
+        status_command: status, task_resolver: -> { lookups += 1; native }
+      )
+
+      error = assert_raises(Hive::InvalidTaskPath) { resolver.call }
+
+      assert_equal "unknown task ship-it", error.message
+      assert_equal 1, lookups
+    end
+  end
+
   def test_project_load_failure_is_an_actionable_error
     Dir.mktmpdir("task-target") do |root|
       folder = File.join(root, ".hive-state", "stages", "4-execute", "ship-it")

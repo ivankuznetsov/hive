@@ -3,7 +3,7 @@ title: Hive::Config
 type: module
 source: lib/hive/config.rb
 created: 2026-04-25
-updated: 2026-11-20
+updated: 2026-11-28
 tags: [config, yaml, validation, plan-review, opencode, daily-digest]
 ---
 
@@ -23,6 +23,8 @@ global provider registry unless an explicit pool exists, preserving the
 unconfigured legacy path structurally. Candidate entries cannot override their
 account adapter. Pins, route metadata, hard requirements, account/model
 allowlists, binding uniqueness, and policy digests validate before dispatch.
+
+Projects opt into [[modules/decision_client]] with a `decision_model` mapping. Its closed fields are `enabled`, `model`, `timeout_sec` (1–600), and `max_input_bytes` (1–16,777,216). The key comes from the calling process environment. Remove the mapping before downgrading to an earlier Hive release. Older versions reject the unknown top-level key with exit 78.
 
 ## Strict project root keys
 
@@ -318,6 +320,11 @@ reference.
  "worktree_root" => nil,
  "default_branch" => nil,
  "default_workflow" => "coding",
+ "decision_model" =>
+  {"enabled" => false,
+   "model" => "gpt-6-luna",
+   "timeout_sec" => 15,
+   "max_input_bytes" => 1048576},
  "honeycomb" =>
   {"repository" => "ivankuznetsov/honeycomb", "base_branch" => "main"},
  "dependency_gate_stage" => "8-finalize",

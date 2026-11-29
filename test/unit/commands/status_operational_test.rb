@@ -8,6 +8,44 @@ class CommandsStatusOperationalTest < Minitest::Test
   include HiveTestHelper
   include ReviewGrantFixture
 
+  def test_idle_scoped_decision_status_uses_project_config_and_reports_unavailable_on_bad_config
+    with_tmp_dir do |root|
+      project = scoped_project(root, "demo")
+      path = File.join(project.fetch("hive_state_path"), "config.yml")
+      File.write(path, { "decision_model" => { "enabled" => true, "model" => "override" } }.to_yaml)
+      environment = {}
+      command = Hive::Commands::Status.new(operational: true, project: "demo", environment:)
+      load_config = Hive::Config.method(:load)
+      loads = 0
+      render = lambda do
+        payload = command.operational_payload([ project ], scheduler_snapshot: nil)
+        refute_includes JSON.generate(payload), "decision_model"
+        capture_io { command.render_operational(payload) }.first
+      end
+      with_replaced_singleton_method(Net::HTTP, :new, ->(*) { flunk "unexpected network access" }) do
+        with_replaced_singleton_method(Hive::Config, :load, ->(dir) { loads += 1; load_config.call(dir) }) do
+          output = render.call
+          assert_equal 1, loads
+          assert_match(/SNAPSHOT .*0 active.*\ndecision_model warning.*enabled=true model=override/, output)
+          assert_includes output, "timeout_sec=15 max_input_bytes=1048576"
+          assert_includes output, "OPENAI_API_KEY unset in this process environment; service environments not checked"
+          environment["OPENAI_API_KEY"] = "secret-sentinel\r"
+          output = render.call
+          assert_equal 2, loads
+          assert_includes output, "present but malformed in this process environment; unverified; service environments not checked"
+          refute_includes output, "secret-sentinel"
+          File.write(path, "decision_model:\n  timeout_sec: 0\n")
+          capture_io { output = render.call }
+          assert_equal 3, loads
+          assert_includes output, "decision_model unavailable"
+          refute_includes output, "model=override"
+          File.write(path, "unknown_decision_config: true\n")
+          assert_raises(Hive::UnsupportedProjectConfigError) { render.call }
+        end
+      end
+    end
+  end
+
   def test_review_grant_is_visible_without_scheduler_recovery_and_never_executable_by_act
     with_review_grant_task do |task, _cfg|
       command = Hive::Commands::Status.new(json: true, operational: true)
@@ -178,13 +216,15 @@ class CommandsStatusOperationalTest < Minitest::Test
       identities = projects.to_h { |project| [ project.fetch("path"), project.fetch("repository_identity") ] }
       schema = JSONSchemer.schema(JSON.parse(File.read(Hive::Schemas.schema_path("hive-operational-status"))))
       Hive::RuntimeControlPlane.database.migrate!
+      json_environment = Hash.new { |_, key| flunk "status JSON read #{key} for a text-only diagnostic" }
+      json_command = Hive::Commands::Status.new(json: true, operational: true, project: "alpha", environment: json_environment)
 
       fleet, stdout, text = with_replaced_singleton_method(Hive::Config, :registered_projects, -> { projects }) do
         with_replaced_singleton_method(Hive::RepositoryIdentity, :current, ->(path) { identities.fetch(path) }) do
           [
             Hive::Commands::Status.new(json: true, operational: true)
                                   .operational_payload(projects, scheduler_snapshot: nil),
-            capture_io { Hive::Commands::Status.new(json: true, operational: true, project: "alpha").call }.first,
+            capture_io { json_command.call }.first,
             capture_io { Hive::Commands::Status.new(operational: true, project: "alpha").call }.first
           ]
         end
@@ -203,6 +243,8 @@ class CommandsStatusOperationalTest < Minitest::Test
       assert schema.valid?(scoped), schema.validate(scoped).map { |error| error.fetch("error") }.inspect
 
       assert_match(/\ASNAPSHOT \w+ — 1 active · archive on demand · project alpha/, text)
+      assert_includes text, "enabled=false model=gpt-6-luna"
+      refute_includes stdout, "decision_model"
       assert_includes text, "alpha:#{dependent}"
       assert_includes text, "blocked by beta:#{base}", "the blocker still names the other project's task"
       refute_match(/^\s+beta:#{base}/, text, "the other project's own row is out of scope")
@@ -239,6 +281,15 @@ class CommandsStatusOperationalTest < Minitest::Test
       assert_equal({ "project" => "beta" }, payload.fetch("scope"))
       assert_equal [ "beta-task-261116-abcd" ], payload.fetch("tasks").map { |row| row.dig("identity", "slug") }
       assert_equal 1, payload.dig("summary", "projects_total")
+      File.write(File.join(beta.fetch("hive_state_path"), "config.yml"), "decision_model:\n  timeout_sec: 0\n")
+      loads = []
+      load_config = Hive::Config.method(:load)
+      with_replaced_singleton_method(Hive::Config, :load, ->(path) { loads << path; load_config.call(path) }) do
+        cached = command.operational_payload(projects, scheduler_snapshot: snapshot, now: now)
+        text = capture_io { command.render_operational(cached) }.first
+        assert_includes text, "decision_model unavailable"
+        assert_equal [ beta.fetch("path") ], loads
+      end
     end
   end
 

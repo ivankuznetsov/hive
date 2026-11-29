@@ -3,7 +3,7 @@ title: Token Usage Stats
 type: observability
 source: lib/hive/agent.rb, lib/hive/usage_db.rb, lib/hive/billing_evidence.rb, lib/hive/model_pricing.rb, lib/hive/task_workspace/resources.rb, lib/hive/task_workspace/usage.rb, config/model-pricing.v1.yml, lib/hive/patrol/launch_budget.rb, lib/hive/agent_profiles/usage_extractors.rb, lib/hive/tui/views/token_stats.rb, lib/hive/tui/bubble_model.rb
 created: 2026-05-24
-updated: 2026-11-25
+updated: 2026-11-28
 tags: [observability, usage, pricing, billing, tui, sqlite, agent]
 ---
 
@@ -162,13 +162,23 @@ and server-tool semantics. A missing or unsupported required modifier produces
 `partial` or `unavailable` instead of guessing. The calculation sums exact
 decimals before Web display rounding.
 
-The catalog was checked on 2026-08-16 against the URLs stored on every card.
+The catalog was checked on 2026-11-28 against the URLs stored on every card.
 It is maintainer-owned historical data: a refresh updates checked/effective
 metadata and retains old time-bounded cards rather than changing historical
 task estimates. API-equivalent values answer “what would these evidenced tokens
 cost at the matching public API rate?” They do not claim provider-observed
 spend, subscription allocation, credits, taxes, negotiated discounts, quota,
 credential validity, or live provider health.
+
+For GPT-5.6 Sol, session dates from August 21 up to November 30, 2026 use the promotional rate card. The catalog uses UTC day boundaries for the published dates and retains the regular rate on either side. [OpenAI API changelog](https://developers.openai.com/api/docs/changelog) · [Sol model pricing](https://developers.openai.com/api/docs/models/gpt-5.6-sol)
+
+## Direct Decisions calls
+
+Each live [[modules/decision_client]] attempt with storable usage creates a session for `openai_decisions`. Its session UUID matches the audit receipt. The row carries `source=decision-client`, `billing_route=api` and usage-only evidence `direct_api_transport`. It contributes to aggregate project/task totals. Task-workspace readers exclude these rows from legacy attempt counts. Stage attribution lives in the receipt, keeping Patrol spawn counts accurate.
+
+Reported input, output, and cached counts together mark a complete core observation. Reported zero is observed. Partial observations preserve their per-metric availability flags and show unknown core counts as `?`. Cache reads map to both `cached` and `cache_read`. Cache writes map to `cache_write`. Both are included in OpenAI input and deducted from input before applying their distinct rates. A total-only response records that observation in the receipt. Absent, malformed, and total-only usage create zero usage rows. Valid usage survives refusal, invalid answers, and receipt write failures.
+
+The receipt carries the estimated cost as decimal USD. The provider-reported cost column requires a billed amount from the provider. Token Stats renders observed agents outside its fixed list before Patrol and TOTAL. It escapes and fits labels to the available terminal cells. The current Luna card uses standard API rates, including the 30-minute cache-write rate. Decisions output is free. Recorded zero output uses the general Luna card directly. [OpenAI model pricing](https://developers.openai.com/api/docs/models/gpt-6-luna)
 
 ## Task workspace resource truth
 

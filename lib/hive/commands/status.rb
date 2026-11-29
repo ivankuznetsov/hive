@@ -4,6 +4,7 @@ require "time"
 require "set"
 require "hive/agent_limit"
 require "hive/config"
+require "hive/decision_client/status"
 require "hive/task"
 require "hive/markers"
 require "hive/lock"
@@ -112,7 +113,9 @@ module Hive
       ].freeze
 
       def initialize(json: false, diagnose: nil, project: nil, stage: nil, write: false, force: false, archive: false,
-                     operational: false, full: false, daemon_tasks: nil, warning_sink: nil, runtime_unavailable: false)
+                     operational: false, full: false, daemon_tasks: nil, warning_sink: nil, runtime_unavailable: false,
+                     environment: ENV)
+        @environment = environment
         @runtime_unavailable = runtime_unavailable
         @json = json
         @diagnose = diagnose
@@ -359,6 +362,7 @@ module Hive
           heading += " · task graph cached #{task_graph.fetch('age_seconds').round}s ago"
         end
         puts heading
+        puts terminal_safe(@scoped_decision_status_line) if scope && @scoped_decision_status_line
         hidden_count = summary.fetch("hidden_archived_task_count", 0)
         render_archived_hidden_summary(hidden_count) if hidden_count.positive?
         render_operational_issues(payload.fetch("issues"))
@@ -497,7 +501,10 @@ module Hive
         Hive::TerminalText.escape(value)
       end
 
-      def operational_project_context(projects, workflow_generations: nil)
+      def operational_project_context(projects, workflow_generations: nil, show_decision_model: false)
+        if show_decision_model
+          @scoped_decision_status_line = "decision_model unavailable (project configuration unavailable)"
+        end
         projects.to_h do |project|
           enabled = begin
             generation = workflow_generation_for(project, workflow_generations) if workflow_generations
@@ -505,6 +512,10 @@ module Hive
               generation.config
             else
               Hive::Config.load(project.fetch("path"))
+            end
+            if show_decision_model && config&.key?("project_root")
+              decision = Hive::DecisionClient::Status.describe(config:, environment: @environment)
+              @scoped_decision_status_line = "decision_model #{decision.status} — #{decision.message}"
             end
             config&.dig("daemon", "enabled") == true
           rescue Hive::UnsupportedProjectConfigError
@@ -526,6 +537,7 @@ module Hive
       # daemon-published graph stays reusable and cross-project dependency
       # text (blocked by other:slug) resolves exactly as in the fleet view.
       def operational_status(projects, scheduler_snapshot:, status_payload:, now: Time.now.utc)
+        @scoped_decision_status_line = nil
         scope = operational_project_scope(projects)
         if scheduler_snapshot.equal?(AUTO_SCHEDULER_SNAPSHOT)
           scheduler_snapshot = Hive::Daemon::OperationalSnapshot::Reader.new.read(now: now)
@@ -540,7 +552,7 @@ module Hive
         )
         project_context = operational_project_context(
           scope ? projects.select { |project| project.fetch("name") == scope } : projects,
-          workflow_generations: workflow_generations
+          workflow_generations: workflow_generations, show_decision_model: !scope.nil? && !@json
         )
         runtime_identity = if cache
           Hive::RuntimeIdentity.parse(cache["runtime"]) || Hive::RuntimeIdentity.unknown

@@ -3,7 +3,7 @@ title: hive status
 type: command
 source: lib/hive/commands/status.rb, lib/hive/running_status.rb, lib/hive/task_projection/reader.rb, lib/hive/task_closure.rb, lib/hive/operational_status.rb, lib/hive/runtime_identity.rb, lib/hive/operational_action.rb, lib/hive/daemon/operational_snapshot.rb, lib/hive/diagnostic_evidence.rb, lib/hive/runtime_control_plane/operational_inspection.rb, lib/hive/runtime_control_plane/database.rb, lib/hive/runtime_control_plane/operational_repository.rb, lib/hive/runtime_control_plane/operational_payload_store.rb
 created: 2026-04-25
-updated: 2026-11-20
+updated: 2026-11-29
 tags: [command, status, operational, agents, observability, json, diagnostics, archive, closure, blocked, plan-review, terminal-outcomes, dependencies, scheduler, task-journal, read-only]
 ---
 
@@ -14,6 +14,8 @@ workflow history. `hive status --json` emits the bounded
 broader active queue and blocker ownership, `hive task TARGET --json` for one
 task's detail, `hive tui` for the fleet browser, and `hive archive` for
 terminal history. The former public full-fleet status surface is removed.
+
+In `hive status --operational --project NAME` text output, the line below the snapshot heading shows the scoped project's Decisions settings and local key status, including on idle projects. An unreadable project configuration produces an unavailable line. Status reads `OPENAI_API_KEY` only when preparing this text diagnostic and reuses the project's loaded configuration. [Decisions client](../modules/decision_client.md)
 
 For a named remote context, use `hive status --context NAME --json` and follow
 `data.continuation` with `--cursor HANDLE`, preserving the project filter.

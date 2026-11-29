@@ -3,9 +3,13 @@ title: Gaps
 type: gaps
 source: wiki/* vs lib/, templates/, test/, bin/
 created: 2026-04-25
-updated: 2026-11-27
+updated: 2026-11-28
 tags: [gap, todo, release-proof, agent-skills, plan-review, opencode, runtime-database, json]
 ---
+
+## OpenAI Decisions compatibility (2026-11-28)
+
+The request and response fixtures track the official create reference and pinned benchmark. A paid live call remains unverified until a caller integration or opt-in operator probe. The reference gives no numeric sum or rounding guarantee for sparse probability entries. Hive checks each entry independently. The nonempty, unique question-name requirement and four-type data-URL allowlist are Hive-local policies. The API permits an empty name and defines no data-URL media-type allowlist. Recorded responses report zero output tokens. If a response reports positive output, Hive records those tokens and leaves its Decisions cost estimate unavailable. [Client contract](modules/decision_client.md)
 
 ## E2E binary fixture concurrency (2026-11-26)
 

@@ -54,6 +54,18 @@ module HiveChangedCoverage
     ]
   }.freeze
 
+  # These commands and schema tests exercise the facades through indirect
+  # entry points, so neither a mirrored path nor an exact require finds them.
+  ADDITIONAL_OWNER_TESTS = {
+    "lib/hive/config.rb" => %w[
+      test/unit/command_receipt_contract_test.rb
+      test/unit/babysitter/coverage_gaps_test.rb
+      test/unit/commands/disconnect_test.rb
+      test/integration/init_minimal_test.rb
+    ],
+    "lib/hive/commands/status.rb" => %w[test/unit/cli_usage_contracts_test.rb]
+  }.freeze
+
   module_function
 
   # Include committed branch work, staged/unstaged edits, deletions and new files.
@@ -86,7 +98,7 @@ module HiveChangedCoverage
     # Exact require paths are evidence of ownership; basename matches are not.
     index = reference_index ? reference_index.call : require_index
     references = (index.fetch(stem, []) + index.fetch(File.expand_path(source), [])).uniq.sort
-    owned = (direct + references).uniq.sort
+    owned = (direct + references + ADDITIONAL_OWNER_TESTS.fetch(source, [])).uniq.sort
     return owned unless owned.empty?
 
     # A nested implementation can be covered by the nearest owning facade.

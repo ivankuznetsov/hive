@@ -3,7 +3,7 @@ title: Hive::Worktree
 type: module
 source: lib/hive/worktree.rb, lib/hive/commands/worktree.rb, lib/hive/draft_pr_receipt.rb, lib/hive/agent_git_gate.rb, lib/hive/stages/agent_worktree.rb
 created: 2026-04-25
-updated: 2026-11-28
+updated: 2026-11-29
 tags: [worktree, git, pointer, dependencies, draft-pr, handoff]
 ---
 
@@ -304,7 +304,7 @@ traversal, and platform path separators.
 
 Before any restore, reset, or clean runs, both `discard-residue` and `repair
 --strategy discard` inspect the entire literal selection with a bounded
-internal `git --no-optional-locks status --porcelain=v2 -z
+internal `git --no-optional-locks status --porcelain=v2 -z --no-show-stash
 --ignore-submodules=none --no-renames --untracked-files=all` read and check
 every selected gitlink's tracked (`M`) and untracked (`U`) submodule bits. If
 any selected submodule has nested edits (or if the inspection fails or returns

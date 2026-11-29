@@ -67,6 +67,13 @@ class HiveReviewersPlanContextTest < Minitest::Test
     Open3.capture3(CLEAN_CHILD_ENV, RbConfig.ruby, "-I", LIB_DIR, "-e", script, *args)
   end
 
+  def test_present_returns_reviewed_fixed_tag_section
+    out = Hive::Reviewers::PlanContext.present(SAMPLE_PLAN, TAG)
+
+    assert_equal EXPECTED_PRESENT_SECTION, out,
+                 "PlanContext.present must stay compatible and match the reviewed 24dc69d section byte-for-byte"
+  end
+
   def test_render_present_plan_wraps_content_in_user_supplied_tag
     # The plan body MUST be wrapped in <user_supplied_TAG …>…</TAG>
     # to honor ADR-008/ADR-019. The system-level scope-authority
@@ -130,11 +137,12 @@ class HiveReviewersPlanContextTest < Minitest::Test
         assert_equal 1, rendered.scan("<#{TAG} content_type=\"plan_md\">").length
         assert_equal 1, rendered.scan("</#{TAG}>").length
         assert_equal 1, rendered.scan(SAMPLE_PLAN.rstrip).length
-        open_idx = rendered.index("<#{TAG} content_type=\"plan_md\">")
+        open_tag = "<#{TAG} content_type=\"plan_md\">"
+        open_idx = rendered.index(open_tag)
         payload_idx = rendered.index(SAMPLE_PLAN.rstrip)
         close_idx = rendered.index("</#{TAG}>")
-        assert_operator open_idx, :<, payload_idx
-        assert_operator payload_idx, :<, close_idx
+        assert_operator open_idx + open_tag.length, :<, payload_idx
+        assert_operator payload_idx + SAMPLE_PLAN.rstrip.length, :<, close_idx
       end
     end
   end

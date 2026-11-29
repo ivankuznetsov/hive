@@ -374,11 +374,13 @@ class PromptInjectionTest < Minitest::Test
       refute_nil close_idx
       refute_nil payload_idx
       refute_nil hostile_close_idx
+      assert_operator plan_heading_idx, :<, instruction_idx
       assert_operator instruction_idx, :<, open_idx
       assert_operator open_idx + open_tag.length, :<, payload_idx
       assert_operator payload_idx + payload.length, :<, close_idx
-      assert_operator open_idx, :<, hostile_close_idx
-      assert_operator hostile_close_idx, :<, close_idx
+      assert_operator close_idx, :<, brainstorm_heading_idx
+      assert_operator open_idx + open_tag.length, :<, hostile_close_idx
+      assert_operator hostile_close_idx + "</user_supplied>".length, :<, close_idx
     end
   end
 

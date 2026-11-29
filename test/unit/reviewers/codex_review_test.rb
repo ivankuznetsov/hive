@@ -1171,8 +1171,14 @@ class ReviewersCodexReviewTest < Minitest::Test
       open_idx = prompt.index(open_tag)
       payload_idx = prompt.index(SAMPLE_PLAN.rstrip)
       close_idx = prompt.index(close_tag)
-      assert_operator open_idx, :<, payload_idx
+      deferred_idx = prompt.index("drop the finding")
+      high_idx = prompt.index("raise that as a High-severity finding")
+      assert_operator open_idx + open_tag.length, :<, payload_idx
       assert_operator payload_idx + SAMPLE_PLAN.rstrip.length, :<, close_idx
+      assert_operator close_idx, :<, deferred_idx
+      assert_operator deferred_idx, :<, high_idx
+      assert_equal [ FIXED_PLAN_TAG ], prompt.scan(/user_supplied_[0-9a-f]{16}/).uniq,
+                   "native prompt must retain one consistent nonce across the entire prompt"
     end
   end
 

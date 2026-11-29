@@ -1050,6 +1050,19 @@ class HiveCommandsWorktreeTest < Minitest::Test
     assert_equal [ "wiki/residue.md" ], committed.fetch("committed_paths")
   end
 
+  def test_discard_succeeds_with_status_show_stash_enabled_and_stash_present
+    File.write(File.join(@worktree, "seed.txt"), "stashed change\n")
+    run!("git", "-C", @worktree, "stash", "push", "--quiet", "-m", "saved")
+    run!("git", "-C", @worktree, "config", "status.showStash", "true")
+
+    File.write(File.join(@worktree, "seed.txt"), "edited\n")
+    payload = run_command("discard-residue", paths: [ "seed.txt" ])
+
+    assert_equal [ "seed.txt" ], payload.fetch("discarded_paths")
+    assert payload.fetch("clean")
+    assert_equal "seed\n", File.read(File.join(@worktree, "seed.txt"))
+  end
+
   private
 
   def add_local_submodule(worktree, sub_rel: "vendor/sub", ignore_all: false)

@@ -1,5 +1,6 @@
 require "test_helper"
 require "hive/task"
+require "hive/stages/clean_exit"
 require "hive/stages/review"
 
 class HiveStagesReviewPreFixCleanExitTest < Minitest::Test

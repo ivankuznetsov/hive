@@ -244,7 +244,7 @@ module Hive
         requested.each_slice(500) do |slice|
           raw = git_capture(
             worktree_path, "--no-optional-locks", "status", "--porcelain=v2", "-z",
-            "--ignore-submodules=none", "--no-renames", "--untracked-files=all",
+            "--no-show-stash", "--ignore-submodules=none", "--no-renames", "--untracked-files=all",
             "--", *slice,
             label: "git status --porcelain=v2"
           )

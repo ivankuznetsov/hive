@@ -50,12 +50,12 @@ module HiveBench
 
         unless status.success?
           if (limit_detail = trusted_limit_detail(out:, err:))
-            raise ProviderLimitError, "claude judge exited #{status.exitstatus}: #{limit_detail[0, 300]}"
+            raise ProviderLimitError, "claude judge #{status.description}: #{limit_detail[0, 300]}"
           end
 
           detail = err.strip
           detail = out.strip if detail.empty?
-          raise Error, "claude judge exited #{status.exitstatus}: #{detail[0, 300]}"
+          raise Error, "claude judge #{status.description}: #{detail[0, 300]}"
         end
 
         JudgeOutput.parse_score(out)

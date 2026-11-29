@@ -105,7 +105,7 @@ module HiveBench
           # provider error. Classify the complete stream before truncating it so
           # rejudge's short warning still carries a machine-readable limit marker.
           error_class = AgentLimit.limit_hit?(err) ? ProviderLimitError : Error
-          raise error_class, "codex judge exited #{status.exitstatus}: #{err.strip[0, 300]}"
+          raise error_class, "codex judge #{status.description}: #{err.strip[0, 300]}"
         end
 
         JudgeOutput.parse_score(out)

@@ -3,7 +3,7 @@ title: Hive::Workflows
 type: module
 source: lib/hive/workflows.rb, lib/hive/workflow.rb, lib/hive/terminal_outcome.rb, lib/hive/workflows/registry.rb, lib/hive/workflows/coding.rb, lib/hive/workflows/content.rb, lib/hive/workflows/bench.rb, lib/hive/workflows/descriptor_parser.rb, lib/hive/workflows/loader.rb, lib/hive/workflows/project.rb, lib/hive/task_workspace/builder.rb
 created: 2026-04-26
-updated: 2026-11-28
+updated: 2026-11-29
 tags: [module, workflow, result, verbs, selection, human-stage, outcomes, terminal-outcomes, registry, archive, retention]
 ---
 
@@ -461,15 +461,21 @@ to 3,600. Each call accepts fractional seconds or a duration with an
 `s`, `m`, `h` or `d` suffix. Zero disables the invocation deadline.
 The monotonic clock covers prompt delivery, judge exit and EOF on both output
 streams. A deadline discards any score or quota banner captured so far. Exit
-124 from the CLI follows the ordinary failed-judge path.
+124 from the CLI follows the ordinary failed-judge path. Both adapters report
+the signal number when a signal terminates the CLI.
 
 A small Ruby child leads the judge's process group and reports the judge's
 exit status. On timely completion the harness releases and reaps that child.
 A same-group helper that closed its output may finish in the background.
+A pending cleanup command, TERM or expired invocation deadline cancels a
+queued start. If TERM arrives during launch, the child forwards it to the
+group as soon as the judge has spawned.
 On timeout or interruption the harness sends TERM, allows five seconds for
 graceful exit, then sends KILL while it still owns the unreaped group leader.
-It allows one more second to drain and reap. This bounds foreground return at
-the deadline plus six seconds, subject to OS scheduling. Diagnostics record
+It allows one more second to drain and reap. A failed output read leaves
+that stream's EOF unconfirmed and the harness continues reaping the worker.
+This bounds foreground return at the deadline plus six seconds, subject to
+OS scheduling. Diagnostics record
 signal delivery, stream EOF and custody reaping separately. Descendant
 termination remains unconfirmed even when all three observations succeed.
 Descendants that leave the group are outside its signalling scope.

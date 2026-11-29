@@ -58,6 +58,10 @@ class BenchJudgeProcessTest < Minitest::Test
     [ "-1s", -1, "inf", Float::INFINITY, Float::NAN, "1ms", "", nil ].each do |bad|
       assert_raises(ArgumentError) { Supervisor.seconds(bad) }
     end
+    result = Supervisor::Result.new(timed_out: true, cleanup: Supervisor::Cleanup.new(limitations: []))
+    { 0.25 => "0.25s", "1200s" => "1200s", "0.5m" => "0.5m", "2h" => "2h", "1d" => "1d" }.each do |input, label|
+      assert_equal "claude judge timed out after #{label}", result.failure_message("claude", input)
+    end
   end
 
   def test_bidirectional_io_can_exceed_all_three_pipe_capacities
@@ -80,6 +84,35 @@ class BenchJudgeProcessTest < Minitest::Test
     assert_equal "-rmissing-bench-library", result.stdout
   end
 
+  def test_transient_event_readiness_retries_capture
+    supervisor = Supervisor.new([ "/bin/sh", "-c", "exit 0" ], "", 3, 0.12, 0.3)
+    supervisor.define_singleton_method(:collect) do
+      @events.define_singleton_method(:read_nonblock) do |*args, exception: true|
+        singleton_class.remove_method(:read_nonblock)
+        raise IO::EAGAINWaitReadable if exception
+        :wait_readable
+      end
+      super()
+    end
+    result = supervisor.run({}, nil)
+    assert_nil result.error
+    assert result.status.success?
+    assert_empty result.cleanup.signals
+  end
+
+  def test_broken_output_pipe_preserves_failure_and_reaps_worker
+    supervisor = Supervisor.new([ "/bin/sh", "-c", "echo output" ], "", 3, 0.12, 0.3)
+    supervisor.define_singleton_method(:collect) do
+      @stdout.define_singleton_method(:read_nonblock) { |*, **| raise Errno::EIO }
+      super()
+    end
+    result = supervisor.run({}, nil)
+    assert_match(/stdout read failed/, result.error)
+    refute result.cleanup.stdout_eof
+    assert result.cleanup.stderr_eof
+    assert result.cleanup.reaped
+  end
+
   def test_signal_and_missing_executable_are_distinct_from_deadline
     result = capture([ "/bin/sh", "-c", 'kill -TERM "$$"' ])
     assert_nil result.error
@@ -89,6 +122,7 @@ class BenchJudgeProcessTest < Minitest::Test
     assert_nil missing.status
     assert_match(/bench-cli.*No such file/i, missing.error)
     refute missing.timed_out
+    assert_empty missing.cleanup.signals
   end
 
   def test_blocked_stdin_and_continuous_output_obey_the_same_deadline
@@ -126,8 +160,10 @@ class BenchJudgeProcessTest < Minitest::Test
   def test_term_exiting_judge_does_not_shorten_default_grace_for_resistant_child
     with_fixture("family") do |root, env, pipes|
       observer = Thread.new do
-        await_file(File.join(root, "child.ready"))
-        IO.select([ pipes.fetch("child.live") ], nil, nil, 9)
+        await_file(File.join(root, "child.term"))
+        assert_exited(root, pipes, "judge")
+        assert_equal :wait_readable, pipes.fetch("child.live").read_nonblock(1, exception: false)
+        assert_exited(root, pipes, "child", within: 7)
         now
       end
       started = now
@@ -136,10 +172,37 @@ class BenchJudgeProcessTest < Minitest::Test
       assert_equal %w[TERM KILL], result.cleanup.signals.keys
       assert_operator now - started, :<, 7.5
       assert_operator observer.value - Float(File.read(File.join(root, "child.term"))), :>=, 4.8
-      assert_exited(root, pipes, "judge")
-      assert_exited(root, pipes, "child")
     ensure
       observer&.kill&.join
+    end
+  end
+
+  def test_overlapping_timeouts_leave_an_unrelated_fixture_alive
+    with_fixture("blocked") do |root, env, pipes|
+      sentinel = Process.spawn(env, *FixtureArgv, in: File::NULL, out: File::NULL, err: File::NULL, pgroup: true)
+      await_file(File.join(root, "judge.ready"))
+      jobs = Array.new(2) do
+        Thread.new do
+          with_fixture("family") do |family, judge_env, judge_pipes|
+            result = capture(FixtureArgv, env: judge_env, timeout: 1.2)
+            assert result.timed_out
+            assert_equal({ "TERM" => :sent, "KILL" => :sent }, result.cleanup.signals)
+            assert_exited(family, judge_pipes, "child")
+            %w[child.ready child.term].map { |name| Float(File.read(File.join(family, name))) }
+          end
+        end
+      end
+      ready, term = jobs.map(&:value).transpose
+      assert_operator ready.max, :<, term.min, "both judges must be running before either times out"
+      assert_equal :wait_readable, pipes.fetch("judge.live").read_nonblock(1, exception: false)
+      pipes.fetch("stop_writer").close
+      assert_exited(root, pipes, "judge")
+      _, status = Process.waitpid2(sentinel)
+      sentinel = nil
+      assert status.success?
+    ensure
+      jobs&.each { |job| job.kill.join }
+      kill_and_reap(sentinel) if sentinel
     end
   end
 
@@ -167,14 +230,19 @@ class BenchJudgeProcessTest < Minitest::Test
         File.write(fake, "#!#{RbConfig.ruby}\nrequire #{Fixture.inspect}\nBenchJudgeFixture.run(ENV.fetch('FIXTURE_ROOT'), 'quota')\n")
         File.chmod(0o755, fake)
         original = Supervisor.method(:capture)
-        shorter_grace = ->(*args, **options) { original.call(*args, **options, grace: 0.12, settlement: 0.3) }
+        captured = nil
+        shorter_grace = lambda do |*args, **options|
+          captured = original.call(*args, **options, grace: 0.12, settlement: 0.3)
+        end
         with_replaced_singleton_method(Supervisor, :capture, shorter_grace) do
-          with_env(env.merge("PATH" => root)) do
+          with_env(env.merge("PATH" => root, "RUBYOPT" => nil)) do
             error = assert_raises(adapter::Error) { adapter.judge_fn(bin: fake, timeout_s: 0.7).call(prompt: "score", seed: 0) }
             assert_includes error.message, "timed out after 0.7s"
             assert_includes error.message, "descendant termination unconfirmed"
           end
         end
+        assert_includes captured.stdout, '{"score":9,"reason":"partial"}'
+        assert_includes captured.stderr, "quota exceeded"
         assert_exited(root, pipes, "judge")
       end
     end
@@ -265,38 +333,46 @@ class BenchJudgeProcessTest < Minitest::Test
 
   def test_custody_backstop_when_harness_is_stopped_with_open_control_pipe
     with_fixture("family") do |root, env, pipes|
+      started = now
       with_harness(env, timeout: 0.8, grace: 0.3, settlement: 0.2) do |pid, *|
         await_file(File.join(root, "child.ready"))
         Process.kill("STOP", pid)
         assert_exited(root, pipes, "child", within: 2.2)
         term_at = Float(File.read(File.join(root, "child.term")))
-        assert_operator term_at - Float(File.read(File.join(root, "child.ready"))), :>, 0.8
+        assert_operator term_at - started, :>=, 1.3
         assert_exited(root, pipes, "judge")
       end
     end
   end
 
-  def test_worker_loses_report_reader_before_start_or_while_reporting_judge_exit
-    %w[before_start after_start].each do |phase|
+  def test_worker_honors_report_eof_and_cleanup_queued_with_start
+    %w[before_start after_start queued_cleanup].each do |phase|
       with_fixture("orphan") do |root, env, pipes|
         control, commands = IO.pipe
         events, reports = IO.pipe
         null = File.open(File::NULL, "r+")
-        events.close if phase == "before_start"
+        if phase == "before_start"
+          events.close
+          commands.puts("start")
+        end
         pid = Process.spawn(env, RbConfig.ruby, "--disable=gems,rubyopt", Supervisor::WORKER, "none", "0.12", "0.3",
                             *FixtureArgv, 3 => control, 4 => reports, 5 => null, 6 => null, 7 => null,
                             in: null, out: null, err: null, pgroup: true)
         [ control, reports, null ].each(&:close)
-        if phase == "after_start"
+        unless phase == "before_start"
           assert_equal "ready #{pid}\n", Timeout.timeout(1) { events.gets }
-          events.close
-          commands.puts("start")
-          assert_exited(root, pipes, "child")
+          if phase == "queued_cleanup"
+            commands.write("start\ncleanup #{now + 0.4}\n")
+          else
+            events.close
+            commands.puts("start")
+            assert_exited(root, pipes, "child")
+          end
         end
         _, status = Timeout.timeout(2) { Process.waitpid2(pid) }
         pid = nil
         assert_equal Signal.list.fetch("KILL"), status.termsig
-        refute_path_exists File.join(root, "judge.ready") if phase == "before_start"
+        refute_path_exists File.join(root, "judge.ready") unless phase == "after_start"
       ensure
         kill_and_reap(pid) if pid
         [ control, commands, events, reports, null ].compact.each(&:close)

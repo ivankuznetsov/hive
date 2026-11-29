@@ -6,7 +6,8 @@ module HiveBench
   class JudgeProcessWorker
     def initialize(deadline, grace, settlement, argv)
       @grace = Float(grace)
-      @backstop = Float(deadline) + @grace + Float(settlement) unless deadline == "none"
+      @deadline = Float(deadline) unless deadline == "none"
+      @backstop = @deadline + @grace + Float(settlement) if @deadline
       @argv = argv
       @control, @events, *@streams = (3..7).map do |fd|
         IO.for_fd(fd).tap { |io| io.close_on_exec = true }
@@ -31,16 +32,18 @@ module HiveBench
           @control.close
           abandon
         elsif commands != :wait_readable
+          start = false
           commands.each_line do |line|
             case line.chomp
             when "start"
-              launch unless @started || @kill_at
+              start = true
             when "release"
               return 0 if @started && !@judge && !@kill_at && !@term_at
             when /\Acleanup (\S+)\z/
               schedule_kill(Float(Regexp.last_match(1)))
             end
           end
+          launch if start && !@started && !@kill_at && !@term_at && (!@deadline || now < @deadline)
         end
       end
     end
@@ -83,6 +86,9 @@ module HiveBench
                              err: @streams[2], close_others: true)
     rescue SystemCallError => e
       report("errno #{e.errno}")
+    else
+      # A group TERM between the launch guard and spawn may have missed the judge.
+      abandon if @term_at
     ensure
       @streams.each(&:close)
     end

@@ -13,12 +13,17 @@ module HiveBench
 
     Status = Struct.new(:exitstatus, :termsig) do
       def success? = exitstatus == 0
+      def description = termsig ? "terminated by signal #{termsig}" : "exited #{exitstatus}"
     end
     Cleanup = Struct.new(:signals, :stdout_eof, :stderr_eof, :reaped, :descendants, :limitations, keyword_init: true)
     Result = Struct.new(:stdout, :stderr, :status, :timed_out, :error, :cleanup, keyword_init: true) do
       def failure_message(judge, timeout)
-        reason = timed_out ? "timed out after #{timeout}s" : error
-        details = [ reason, *cleanup.limitations ].compact
+        if timed_out
+          duration = timeout.to_s
+          duration += "s" unless duration.end_with?("s", "m", "h", "d")
+          deadline_message = "timed out after #{duration}"
+        end
+        details = [ deadline_message, error, *cleanup.limitations ].compact
         "#{judge} judge #{details.join('; ')}" unless details.empty?
       end
     end
@@ -126,8 +131,11 @@ module HiveBench
     def read_event
       # Each record is one pipe write, smaller than PIPE_BUF and our read.
       # The worker waits for "start" between its only two reports.
-      line = @events.read_nonblock(4096).chomp
-      case line
+      line = @events.read_nonblock(4096, exception: false)
+      return if line == :wait_readable
+      raise IOError, "custody exited before judge capture completed" unless line
+
+      case line.chomp
       when "ready #{@pid}"
         if @signal_pid
           @signal_pid = nil
@@ -135,7 +143,7 @@ module HiveBench
         end
 
         @signal_pid = @pid
-        command("start")
+        command("start") unless @deadline && now >= @deadline
       when /\A(exit|signal|errno) (\d+)\z/
         raise IOError, "judge status without custody" unless @signal_pid
 
@@ -151,8 +159,6 @@ module HiveBench
         @signal_pid = nil
         raise IOError, "unverified custody handshake"
       end
-    rescue EOFError
-      raise IOError, "custody exited before judge capture completed"
     end
 
     def command(line)
@@ -179,6 +185,10 @@ module HiveBench
       elsif chunk != :wait_readable
         @outputs.fetch(io) << chunk
       end
+    rescue IOError, SystemCallError => e
+      @outputs.delete(io)
+      io.close unless io.closed?
+      raise IOError, "judge #{io == @stdout ? 'stdout' : 'stderr'} read failed: #{e.message}"
     end
 
     def finish
@@ -235,7 +245,11 @@ module HiveBench
     def drain_until(deadline)
       while (left = deadline - now).positive?
         ready = IO.select(@outputs.keys, nil, nil, left)
-        ready&.first&.each { |io| read_output(io) }
+        ready&.first&.each do |io|
+          read_output(io)
+        rescue IOError, SystemCallError => e
+          @cleanup.limitations << e.message
+        end
       end
     end
 
@@ -250,7 +264,12 @@ module HiveBench
         break if @cleanup.reaped && @outputs.empty?
         break if now >= deadline
 
-        drain_until([ now + 0.01, deadline ].min)
+        begin
+          drain_until([ now + 0.01, deadline ].min)
+        rescue IOError, SystemCallError => e
+          @cleanup.limitations << "judge output drain failed: #{e.message}"
+          break
+        end
       end
       unless @cleanup.reaped
         @cleanup.limitations << "custody reap pending"

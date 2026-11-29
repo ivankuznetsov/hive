@@ -39,9 +39,10 @@ module BenchJudgeFixture
       end
     end
 
-    watch(root, "judge")
     STDOUT.sync = STDERR.sync = true
     puts('{"score":9,"reason":"partial"}')
+    warn "quota exceeded" if mode == "quota"
+    watch(root, "judge")
     case mode
     when "orphan", "helper", "escaped"
       sleep 0.005 until File.exist?(File.join(root, "child.ready"))
@@ -52,8 +53,6 @@ module BenchJudgeFixture
         STDERR.write("e" * 8192)
         sleep 0.001
       end
-    when "quota"
-      warn "quota exceeded"
     end
     sleep
   end

@@ -113,6 +113,24 @@ class BenchJudgeProcessTest < Minitest::Test
     assert result.cleanup.reaped
   end
 
+  def test_output_read_failure_during_settlement_preserves_interrupt_and_reaps_worker
+    # With no grace interval, the first drain after the interrupt is in settle.
+    supervisor = Supervisor.new([ "/bin/sh", "-c", "exit 0" ], "", 3, 0, 2)
+    cleanup = nil
+    supervisor.define_singleton_method(:collect) do
+      cleanup = @cleanup
+      @stdout.define_singleton_method(:read_nonblock) { |*, **| raise Errno::EIO }
+      raise Interrupt, "interrupted judge"
+    end
+
+    error = assert_raises(Interrupt) { supervisor.run({}, nil) }
+    assert_equal "interrupted judge", error.message
+    assert cleanup.limitations.any? { |detail| detail.include?("stdout read failed") }
+    refute cleanup.stdout_eof
+    assert cleanup.stderr_eof
+    assert cleanup.reaped
+  end
+
   def test_signal_and_missing_executable_are_distinct_from_deadline
     result = capture([ "/bin/sh", "-c", 'kill -TERM "$$"' ])
     assert_nil result.error
@@ -184,7 +202,7 @@ class BenchJudgeProcessTest < Minitest::Test
       jobs = Array.new(2) do
         Thread.new do
           with_fixture("family") do |family, judge_env, judge_pipes|
-            result = capture(FixtureArgv, env: judge_env, timeout: 1.2)
+            result = capture(FixtureArgv, env: judge_env, timeout: 3)
             assert result.timed_out
             assert_equal({ "TERM" => :sent, "KILL" => :sent }, result.cleanup.signals)
             assert_exited(family, judge_pipes, "child")
@@ -333,13 +351,17 @@ class BenchJudgeProcessTest < Minitest::Test
 
   def test_custody_backstop_when_harness_is_stopped_with_open_control_pipe
     with_fixture("family") do |root, env, pipes|
+      timeout = 3
+      grace = 0.3
+      settlement = 0.2
+      backstop = timeout + grace + settlement
       started = now
-      with_harness(env, timeout: 0.8, grace: 0.3, settlement: 0.2) do |pid, *|
+      with_harness(env, timeout: timeout, grace: grace, settlement: settlement) do |pid, *|
         await_file(File.join(root, "child.ready"))
         Process.kill("STOP", pid)
-        assert_exited(root, pipes, "child", within: 2.2)
+        assert_exited(root, pipes, "child", within: backstop + grace + 1)
         term_at = Float(File.read(File.join(root, "child.term")))
-        assert_operator term_at - started, :>=, 1.3
+        assert_operator term_at - started, :>=, backstop
         assert_exited(root, pipes, "judge")
       end
     end

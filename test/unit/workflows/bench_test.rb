@@ -1070,7 +1070,10 @@ class WorkflowsBenchTest < Minitest::Test
           FileUtils.cp(File.join(Hive::Workflows::Bench::RUNTIME_DIR, "harness/lib/judge_process.rb"), helper) if version == :current
           timeout = File.join(bin, "timeout")
           FileUtils.rm_f(timeout)
-          File.symlink("/bin/false", timeout) if has_timeout
+          if has_timeout
+            File.write(timeout, "#!/bin/sh\nexit 1\n")
+            File.chmod(0o755, timeout)
+          end
           state = File.join(task, "#{stage}.md")
           File.write(state, "")
           out, err, status = Open3.capture3({ "PATH" => bin }, "/bin/bash", "-c", script, chdir: task)
@@ -1678,6 +1681,7 @@ class WorkflowsBenchTest < Minitest::Test
         case "$prompt" in
           args) printf '{"score":7,"reason":"%s"}' "$*" ;;
           quota) printf "You've hit your session limit · resets 7:40pm (Europe/London)"; exit 1 ;;
+          signal) kill -TERM "$$" ;;
           malformed) printf 'unscored' ;;
           *) printf 'ordinary failure' >&2; exit 124 ;;
         esac
@@ -1700,6 +1704,8 @@ class WorkflowsBenchTest < Minitest::Test
           judge = adapter.judge_fn(bin: "judge")
           error = assert_raises(adapter::Error) { judge.call(prompt: "ordinary", seed: 0) }
           assert_includes error.message, "exited 124: ordinary failure"
+          error = assert_raises(adapter::Error) { judge.call(prompt: "signal", seed: 0) }
+          assert_includes error.message, "terminated by signal #{Signal.list.fetch('TERM')}"
           error = assert_raises(adapter::Error) { judge.call(prompt: "malformed", seed: 0) }
           assert_includes error.message, "no parseable"
           error = assert_raises(adapter::Error) { adapter.judge_fn(bin: "missing-cli").call(prompt: "", seed: 0) }
@@ -1713,9 +1719,7 @@ class WorkflowsBenchTest < Minitest::Test
     harness = File.join(Hive::Workflows::Bench::RUNTIME_DIR, "harness")
     script = <<~'RUBY'
       require "lib/claude_judge"
-      status = Struct.new(:exitstatus) do
-        def success? = false
-      end.new(1)
+      status = HiveBench::JudgeProcess::Status.new(1, nil)
       responses = [
         [ "partial answer", "you've hit your usage limit", status ],
         [ "mise ~/.config/mise/config.toml tools: claude@2.1.233\n" \

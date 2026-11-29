@@ -226,6 +226,7 @@ class CleanExitCoverageGapsTest < Minitest::Test
   def test_clean_exit_git_operation_state_error_and_malformed_paths
     [
       [ { success: false, timed_out: true, message: "git rev-parse --git-path timed out after 300s" }, /timed out/, true ],
+      [ { success: false, timed_out: false, message: "git rev-parse --git-path failed: fatal: bad repo" }, /fatal: bad repo/, false ],
       [ { success: true, stdout: ".git/MERGE_HEAD\n" }, /malformed git-path data/, false ],
       [ { success: true, stdout: ".git/MERGE_HEAD\n.git/a\n.git/b\n.git/c\n.git/bad\xFF\n".b }, /non-UTF-8 git-path data/, false ]
     ].each do |fake_res, pattern, expect_timeout|

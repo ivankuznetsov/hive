@@ -66,7 +66,7 @@ Gem::Specification.new do |spec|
   # Source checkouts still resolve the reviewed component through the Gemfile.
   spec.add_dependency "agent-cli-runtime", "~> 0.2.5"
   spec.add_dependency "base64", ">= 0.2"
-  spec.add_dependency "bubbletea", "= 0.1.4"
+  spec.add_dependency "bubbletea", "= 0.1.5"
   # Usage accounting and pricing math parse token counts with BigDecimal.
   # bigdecimal became a bundled gem in Ruby 3.4, so it is no longer guaranteed
   # present; declaring it directly keeps installed gems from crashing with a

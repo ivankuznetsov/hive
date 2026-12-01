@@ -213,8 +213,15 @@ class HiveReviewersPlanContextTest < Minitest::Test
         end
 
         defined_after_failure = !defined?(Hive::Reviewers::PlanContext).nil?
+        untrusted_defined_after_failure = !defined?(Hive::Prompts::Untrusted).nil?
         callable_after_failure = defined_after_failure &&
                                  Hive::Reviewers::PlanContext.respond_to?(:render)
+        render_error_after_failure = nil
+        begin
+          Hive::Reviewers::PlanContext.render(ARGV[0], ARGV[1])
+        rescue NameError => e
+          render_error_after_failure = e.class.name
+        end
 
         fail_nested = false
         retried_require = require "hive/reviewers/plan_context"
@@ -224,7 +231,9 @@ class HiveReviewersPlanContextTest < Minitest::Test
           "intercepted" => intercepted,
           "first_error" => first_error,
           "defined_after_failure" => defined_after_failure,
+          "untrusted_defined_after_failure" => untrusted_defined_after_failure,
           "callable_after_failure" => callable_after_failure,
+          "render_error_after_failure" => render_error_after_failure,
           "retried_require" => retried_require,
           "rendered" => rendered
         ))
@@ -240,8 +249,12 @@ class HiveReviewersPlanContextTest < Minitest::Test
       assert_match(/simulated unavailable untrusted boundary/, payload.dig("first_error", "message"))
       refute payload.fetch("defined_after_failure"),
              "failed nested require must abort before defining Hive::Reviewers::PlanContext"
+      refute payload.fetch("untrusted_defined_after_failure"),
+             "failed nested require must not define Hive::Prompts::Untrusted"
       refute payload.fetch("callable_after_failure"),
              "failed nested require must leave no callable PlanContext.render"
+      assert_equal "NameError", payload.fetch("render_error_after_failure"),
+                   "failed nested require must leave PlanContext uncallable with no prompt output"
       assert_equal true, payload.fetch("retried_require"),
                    "restored retry must load hive/reviewers/plan_context cleanly"
       assert_equal EXPECTED_PRESENT_SECTION, payload.fetch("rendered"),
@@ -399,6 +412,8 @@ class HiveReviewersPlanContextTest < Minitest::Test
       out = Hive::Reviewers::PlanContext.render(dir, TAG)
 
       assert out.valid_encoding?, "rendered plan context must be valid UTF-8"
+      assert_equal Hive::Reviewers::PlanContext.present("# Plan\n\nbody\uFFFD\uFFFD\n", TAG), out,
+                   "non-UTF-8 plan.md must scrub invalid bytes to U+FFFD without changing rendered structure"
       assert_match(/Plan context \(authoritative on scope\)/, out,
                    "non-UTF-8 plan.md must still render the section, not raise")
       assert_equal 1, out.scan("<#{TAG} content_type=\"plan_md\">").length,

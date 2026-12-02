@@ -6,6 +6,7 @@ module HiveBench
   class JudgeProcessWorker
     def initialize(deadline, grace, settlement, argv)
       @grace = Float(grace)
+      @parent_kill_lead = 0.1
       @deadline = Float(deadline) unless deadline == "none"
       @backstop = @deadline + @grace + Float(settlement) if @deadline
       @argv = argv
@@ -69,14 +70,23 @@ module HiveBench
       if @backstop && now >= @backstop
         schedule_kill(@backstop + @grace)
         @backstop = nil
+        @parent_kill_lead = 0
         abandon
       end
-      Process.kill("KILL", 0) if @kill_at && now >= @kill_at
+      kill_at = worker_kill_at
+      Process.kill("KILL", 0) if kill_at && now >= kill_at
+    end
+
+    def worker_kill_at
+      return unless @kill_at
+
+      # Keep a live group leader for the parent's KILL. EOF hands cleanup to us.
+      @control.closed? ? @kill_at : @kill_at + @parent_kill_lead
     end
 
     def wait_interval
       # Poll for judge exit and trapped TERM even if no control record arrives.
-      [ 0.025, *[ @kill_at, @backstop ].compact.map { |at| [ at - now, 0 ].max } ].min
+      [ 0.025, *[ worker_kill_at, @backstop ].compact.map { |at| [ at - now, 0 ].max } ].min
     end
 
     def launch

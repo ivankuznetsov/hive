@@ -472,7 +472,10 @@ queued start. If TERM arrives during launch, the child forwards it to the
 group as soon as the judge has spawned.
 On timeout or interruption the harness sends TERM, allows five seconds for
 graceful exit, then sends KILL while it still owns the unreaped group leader.
-It allows one more second to drain and reap. A failed output read leaves
+While the control pipe is open and the backstop has yet to expire, the
+worker gives the harness 100 milliseconds to deliver KILL before sending
+its own. This keeps the group leader alive for the harness signal.
+The harness allows one more second to drain and reap. A failed output read leaves
 that stream's EOF unconfirmed and the harness continues reaping the worker.
 This bounds foreground return at the deadline plus six seconds, subject to
 OS scheduling. Diagnostics record

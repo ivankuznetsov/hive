@@ -384,7 +384,8 @@ class BenchJudgeProcessTest < Minitest::Test
         unless phase == "before_start"
           assert_equal "ready #{pid}\n", Timeout.timeout(1) { events.gets }
           if phase == "queued_cleanup"
-            commands.write("start\ncleanup #{now + 0.4}\n")
+            parent_kill_at = now + 0.4
+            commands.write("start\ncleanup #{parent_kill_at}\n")
           else
             events.close
             commands.puts("start")
@@ -394,6 +395,9 @@ class BenchJudgeProcessTest < Minitest::Test
         _, status = Timeout.timeout(2) { Process.waitpid2(pid) }
         pid = nil
         assert_equal Signal.list.fetch("KILL"), status.termsig
+        if parent_kill_at
+          assert_operator now - parent_kill_at, :>=, 0.05, "worker must give the connected parent time to send KILL"
+        end
         refute_path_exists File.join(root, "judge.ready") unless phase == "after_start"
       ensure
         kill_and_reap(pid) if pid

@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "hive-verify-adapter-doctor.v1.json",
+  "title": "Project verification adapter health receipt",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "schema_version", "ok", "source_sha"],
+  "properties": {
+    "schema": { "const": "hive-verify-adapter-doctor" },
+    "schema_version": { "const": 1 },
+    "ok": { "type": "boolean" },
+    "source_sha": { "type": "string", "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$" },
+    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "instance_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._-]+$" },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["name", "ok"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 }, "ok": { "type": "boolean" }, "message": { "type": "string" }
+        }
+      }
+    }
+  }
+}

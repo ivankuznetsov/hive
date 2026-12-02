@@ -1,0 +1,67 @@
+require "test_helper"
+require "hive/verify/doctor"
+
+class VerifyDoctorTest < Minitest::Test
+  INFO = { "schema" => "hive-verify-adapter", "schema_version" => 1, "surfaces" => %w[cli web],
+           "capabilities" => %w[launch doctor cleanup reset] }.freeze
+
+  def setup
+    @root = Dir.mktmpdir
+    @dir = File.join(@root, ".hive/verify")
+    FileUtils.mkdir_p(File.join(@dir, "features"))
+    File.write(File.join(@dir, "SKILL.md"), "Use the CLI to read back the saved answer.")
+    File.write(File.join(@dir, "features/README.md"), "Drive the [answer](answer.md) journey.")
+    File.write(File.join(@dir, "features/answer.md"), "Answer Q1, then read it back.")
+    @adapter = File.join(@dir, "run")
+    File.write(@adapter, "#!/bin/sh\nprintf '%s\\n' '#{JSON.generate(INFO)}'\n")
+    File.chmod(0o755, @adapter)
+    system("git", "-C", @root, "init", "-q", exception: true)
+    system("git", "-C", @root, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+           "commit", "--allow-empty", "-qm", "baseline", exception: true)
+  end
+
+  def teardown
+    FileUtils.remove_entry(@root)
+  end
+
+  def test_valid_uncommitted_adapter_reports_declared_capabilities
+    %w[codex pi].each do |agent|
+      report = doctor({ "artifacts" => { "evidence" => { "producer" => { "agent" => agent } } } }).call
+      assert report.fetch("ok"), report.fetch("checks").inspect
+      assert_equal INFO.fetch("surfaces"), report.fetch("surfaces")
+      assert_equal INFO.fetch("capabilities"), report.fetch("capabilities")
+      assert_equal "hive-verify-doctor", report.fetch("schema")
+    end
+  end
+
+  def test_mutating_info_and_incapable_producer_are_named_independently
+    File.write(File.join(@root, "dirty"), "prior")
+    File.write(@adapter, File.read(@adapter).sub("printf", "echo changed > dirty\nprintf"))
+    report = doctor({ "artifacts" => { "evidence" => { "producer" => { "agent" => "claude" } } } }).call
+    refute report.fetch("ok")
+    assert_equal %w[info producer], report.fetch("checks").reject { |row| row.fetch("ok") }.map { |r| r.fetch("name") }
+  end
+
+  def test_missing_document_and_unsafe_adapter_are_named
+    File.chmod(0o666, @adapter)
+    File.unlink(File.join(@dir, "features/README.md"))
+    refute doctor.unconfigured?
+    report = doctor.call
+    assert_equal %w[adapter documents], report.fetch("checks").reject { |row| row.fetch("ok") }.map { |r| r.fetch("name") }
+  end
+
+  def test_disabled_skips_adapter_execution_and_missing_is_distinct_from_invalid
+    File.unlink(@adapter)
+    assert doctor.unconfigured?
+    refute doctor.call.fetch("ok")
+    assert doctor({ "verify" => { "mode" => "disabled" } }).call.fetch("ok")
+    File.symlink("dangling", @adapter)
+    refute doctor.unconfigured?
+  end
+
+  private
+
+  def doctor(config = {})
+    Hive::Verify::Doctor.new(source_root: @root, config:)
+  end
+end

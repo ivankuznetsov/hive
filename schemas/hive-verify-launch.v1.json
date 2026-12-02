@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "hive-verify-launch.v1.json",
+  "title": "Project verification launch receipt",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "schema_version", "surfaces", "source_sha"],
+  "properties": {
+    "schema": { "const": "hive-verify-launch" },
+    "schema_version": { "const": 1 },
+    "surfaces": {
+      "type": "array", "minItems": 1, "uniqueItems": true,
+      "items": { "enum": ["web", "cli", "api", "worker"] }
+    },
+    "source_sha": { "type": "string", "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$" },
+    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "base_url": { "type": "string", "pattern": "^http://127\\.0\\.0\\.1:[1-9][0-9]{0,4}$" },
+    "instance_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._-]+$" },
+    "env": {
+      "type": "object", "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+      "additionalProperties": { "type": "string", "pattern": "^[^\\u0000]*$" }
+    },
+    "writable_paths": {
+      "type": "array", "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1, "maxLength": 4096 }
+    },
+    "resources": {
+      "type": "array", "uniqueItems": true,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["kind", "runtime", "id"],
+        "properties": {
+          "kind": { "const": "container" },
+          "runtime": { "enum": ["podman", "docker"] },
+          "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" }
+        }
+      }
+    }
+  },
+  "if": { "properties": { "surfaces": { "contains": { "enum": ["web", "api"] } } } },
+  "then": { "required": ["port"] },
+  "else": { "not": { "anyOf": [{ "required": ["port"] }, { "required": ["base_url"] }] } }
+}

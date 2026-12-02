@@ -229,6 +229,12 @@ proposals:
 #   model: gpt-5.6-terra
 #   effort: medium
 open_pr: {}
+# Coding tasks with runtime claims use this project-owned verification adapter.
+# Use required to verify every coding task, or disabled for legacy capture.
+verify:
+  mode: auto
+  path: .hive/verify/run
+  launch_timeout_sec: 120
 artifacts:
   agent: claude
   # Three separate fresh contexts are always launched. Each role may override
@@ -250,11 +256,9 @@ artifacts:
       capabilities:
         proof_kinds: [screenshot, video, terminal, document]
         temporal_video: true
-  # Hive checkouts use the built-in locked Hivebox recorder automatically.
-  # Conventional projects declare a project-owned executable instead; Hive
-  # passes a JSON request on stdin and accepts only a bounded JSON result whose
-  # media files stay inside Hive's private staging directory. The complete argv
-  # is limited to 16 KiB; provider evidence is limited to 64 KiB.
+  # Legacy capture providers can supply media alongside a verification adapter.
+  # Hive passes a JSON request on stdin and admits the provider's bounded
+  # response and media files from its private staging directory.
   # capture:
   #   provider:
   #     name: rails
@@ -358,8 +362,7 @@ review:
         # different fallback commit scope.
         enabled: true
   browser_test:
-    # Set to true for projects that have a browsable surface (Rails apps,
-    # web frontends). Hive itself (CLI tool) leaves this disabled.
+    # Deprecated. New projects document browser journeys alongside verify.path.
     enabled: false
     agent: claude
     prompt_template: browser_test_prompt.md.erb

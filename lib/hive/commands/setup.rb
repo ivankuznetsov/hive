@@ -75,7 +75,7 @@ module Hive
         @dogfood_rollback_resolver = dogfood_rollback_resolver
         @mcp_import_offer = mcp_import_offer == true
         @phases = []
-        @storage_warnings = []
+        @storage_warnings = {}
       end
 
       def call
@@ -113,7 +113,7 @@ module Hive
           setup_agent_skills
           offer_mcp_import
           unless agent_setup_refused?
-            Hive::RuntimeControlPlane::StorageAttributes.prepare(on_warning: method(:record_storage_warning))
+            prepare_runtime_storage(path: Hive::Paths.runtime_control_plane_path)
             bootstrap_qmd_if_missing(diagnostics)
             web_bundle = bootstrap_web_bundle
             enroll_project unless @no_init
@@ -315,8 +315,13 @@ require "hive/runtime_identity"
         end
       end
 
-      def record_storage_warning(message)
-        @storage_warnings << message unless @storage_warnings.include?(message)
+      def prepare_runtime_storage(path:)
+        evidence = Hive::RuntimeControlPlane::StorageAttributes.prepare(path: path, on_warning: nil)
+        if evidence[:remediation]
+          key = [ File.dirname(path), evidence[:outcome] ]
+          @storage_warnings[key] ||= "#{evidence[:message]} #{evidence[:remediation]}"
+        end
+        evidence
       end
 
       def bootstrap_runtime_control_plane
@@ -327,7 +332,7 @@ require "hive/runtime_identity"
             rollback_package: @rollback_package,
             writer_guard: @command_schema_writer_guard,
             web_running: method(:managed_web_running?),
-            on_warning: method(:record_storage_warning)
+            prepare_storage: method(:prepare_runtime_storage)
           )
           # enroll_project runs before this phase, so on a fresh install its
           # registration found no database to sync into.
@@ -350,7 +355,7 @@ require "hive/runtime_identity"
           end
           [ true, details ]
         end.tap do |row|
-          row["storage_warnings"] = @storage_warnings.dup unless @storage_warnings.empty?
+          row["storage_warnings"] = @storage_warnings.values unless @storage_warnings.empty?
         end
       end
 

@@ -72,10 +72,101 @@ class DoctorStorageAttributesTest < Minitest::Test
     File.open(Hive::Paths.runtime_writer_fence_path(@root), "w", 0o600) do |fence|
       fence.flock(File::LOCK_SH)
       before = contents
-      _, rows, = doctor
-      assert_includes rows.find { |r| r[:label] == "runtime/sqlite" }[:message], "busy"
+      code, rows, = doctor
+      row = rows.find { |r| r[:label] == "runtime/sqlite" }
+      assert_equal Hive::Commands::Doctor::EXIT_MISSING_SKILL, code
+      assert_equal "missing", row[:status]
+      assert_includes row[:message], "busy"
       assert_equal before, contents
     end
+  end
+
+  def test_writer_releasing_during_inspection_wait_leaves_doctor_healthy
+    Hive::RuntimeControlPlane::Database.new(path: @path).migrate!.disconnect
+    type = Hive::RuntimeControlPlane::FileFence
+    constructor = type.method(:new)
+    File.open(Hive::Paths.runtime_writer_fence_path(@root), "w", 0o600) do |writer|
+      writer.flock(File::LOCK_SH)
+      release = ->(_seconds) { writer.flock(File::LOCK_UN) }
+      factory = ->(**options) { constructor.call(**options, sleeper: release) }
+      with_replaced_singleton_method(type, :new, factory) do
+        code, rows, = doctor
+        assert_equal 0, code
+        assert_equal "ok", rows.find { |r| r[:label] == "runtime/sqlite" }[:status]
+      end
+    end
+  end
+
+  def test_lstat_access_denied_reports_source_storage_and_keeps_doctor_rows
+    lstat = File.method(:lstat)
+    path = @path
+    denied = ->(file) { raise Errno::EACCES if file == path; lstat.call(file) }
+    with_replaced_singleton_method(File, :lstat, denied) do
+      code, rows, = doctor
+      assert_equal Hive::Commands::Doctor::EXIT_MISSING_SKILL, code
+      assert_includes rows.find { |r| r[:label] == "runtime/sqlite" }[:message], "state_storage_inaccessible"
+      assert_equal "indeterminate", rows.find { |r| r[:label] == "runtime/sqlite-storage" }[:outcome]
+    end
+  end
+
+  def test_source_and_scratch_open_failures_have_distinct_diagnoses
+    Hive::RuntimeControlPlane::Database.new(path: @path).migrate!.disconnect
+    path = @path
+    open_file = File.method(:open)
+    { :source => :state_storage_inaccessible, :scratch => :inspection_unavailable }.each do |location, code|
+      denied = lambda do |file, *args, **kwargs, &block|
+        raise Errno::EACCES if location == :source && file == path
+        raise Errno::ENOSPC if location == :scratch && args.first == "wx"
+        open_file.call(file, *args, **kwargs, &block)
+      end
+      with_replaced_singleton_method(File, :open, denied) do
+        error = assert_raises(Hive::RuntimeControlPlane::Unavailable) do
+          Hive::RuntimeControlPlane::Installation.status(state_home: @root, non_creating: true)
+        end
+        assert_equal code, error.code
+        refute_includes error.message, "hive-doctor-"
+      end
+    end
+  end
+
+  def test_unrelated_database_diagnosis_names_the_source
+    SQLite3::Database.open(@path) { |db| db.execute("CREATE TABLE other (id INTEGER)") }
+    File.chmod(0o600, @path)
+    _, rows, = doctor
+    message = rows.find { |r| r[:label] == "runtime/sqlite" }[:message]
+    assert_includes message, "application_id_mismatch: #{@path}"
+    refute_includes message, "hive-doctor-"
+  end
+
+  def test_missing_tmpdir_falls_back_and_scratch_failure_preserves_report
+    Hive::RuntimeControlPlane::Database.new(path: @path).migrate!.disconnect
+    with_replaced_singleton_method(Dir, :tmpdir, -> { raise ArgumentError, "no temporary directory" }) do
+      code, rows, = doctor
+      assert_equal 0, code
+      assert_equal "ok", rows.find { |r| r[:label] == "runtime/sqlite" }[:status]
+      with_replaced_singleton_method(Dir, :mktmpdir, ->(*) { raise Errno::ENOSPC }) do
+        code, rows, = doctor
+        assert_equal Hive::Commands::Doctor::EXIT_MISSING_SKILL, code
+        assert_includes rows.find { |r| r[:label] == "runtime/sqlite" }[:message], "inspection_unavailable"
+        assert rows.any? { |r| r[:label] == "runtime/sqlite-storage" }
+      end
+    end
+  end
+
+  def test_snapshot_retains_database_configuration_and_propagates_the_callers_error
+    Hive::RuntimeControlPlane::Database.new(path: @path).migrate!.disconnect
+    database = Hive::RuntimeControlPlane::Database.new(path: @path, checkpoint_role: :daemon_backed)
+    failure = Hive::ConfigError.new("caller failure")
+    copy = nil
+    error = assert_raises(Hive::ConfigError) do
+      database.with_inspection_snapshot do |snapshot|
+        copy = snapshot.path
+        assert_equal :daemon_backed, snapshot.checkpoint_role
+        raise failure
+      end
+    end
+    assert_same failure, error
+    refute_path_exists copy
   end
 
   def test_fence_or_sidecar_appearing_during_copy_invalidates_private_snapshot
@@ -124,7 +215,7 @@ class DoctorStorageAttributesTest < Minitest::Test
       assert_equal 0, code
       assert_includes table, "runtime/sqlite-storage"
       case mode
-      when :cow then assert_includes table, "wiki/commands/runtime.md#btrfs-nocow-migration"
+      when :cow then assert_includes table, "https://github.com/ivankuznetsov/hive/blob/main/wiki/commands/runtime.md#btrfs-nocow-migration"
       when :unknown
         assert_includes table, "could not determine NOCOW status (lsattr"
         refute_includes table, "migration"

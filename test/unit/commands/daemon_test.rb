@@ -306,6 +306,29 @@ class HiveCommandsDaemonTest < Minitest::Test
     refute_path_exists Hive::Paths.runtime_control_plane_path(state)
   end
 
+  def test_start_warns_on_stderr_and_runs_with_an_existing_cow_database
+    runner = lambda do |command, *args|
+      case command
+      when "stat" then "9123683e btrfs"
+      when "lsattr" then "---------------------- #{args.last}"
+      else flunk "unexpected #{command} on populated storage"
+      end
+    end
+    dispatcher = FakeDispatcher.new([])
+    stdout, stderr = capture_io do
+      with_linux_storage(runner: runner) do
+        with_global_start_config(daemon_config) do
+          with_replaced_singleton_method(Hive::Daemon::Dispatcher, :new, ->(**) { dispatcher }) do
+            daemon("start", dry_run: true).call
+          end
+        end
+      end
+    end
+    assert_equal [ :run_forever ], dispatcher.calls
+    assert_includes stderr, "#{@runtime_database.path}: btrfs NOCOW flag C is missing"
+    refute_includes stdout, "NOCOW"
+  end
+
   def test_start_holds_activation_lock_until_runtime_readiness_is_published
     activation_lock = FakeActivationLock.new
     command = daemon(

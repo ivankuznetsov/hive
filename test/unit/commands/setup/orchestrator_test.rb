@@ -130,7 +130,7 @@ class SetupOrchestratorTest < Minitest::Test
   # Run the given block with EVERY provisioning collaborator stubbed to a
   # benign success. Individual tests re-stub the one collaborator they
   # exercise on top of this baseline.
-  def with_all_collaborators_ok(diagnostics:)
+  def with_all_collaborators_ok(diagnostics:, agent_refused: false)
     fake_diag = Object.new
     fake_diag.define_singleton_method(:run) { diagnostics }
     # Precompute the installers in local scope: the `new` stubs are defined as
@@ -151,8 +151,8 @@ class SetupOrchestratorTest < Minitest::Test
       consent: { "granted" => false, "provenance" => "not_required" }.freeze,
       operation_results: [].freeze,
       final_health: [].freeze,
-      exit_code: 0,
-      classification: "no_op"
+      exit_code: agent_refused ? 64 : 0,
+      classification: agent_refused ? "refused" : "no_op"
     ).freeze
     agent_setup = Object.new
     agent_setup.define_singleton_method(:run) { agent_result }
@@ -276,13 +276,29 @@ class SetupOrchestratorTest < Minitest::Test
     assert payload["phases"].all? { |p| p["ok"] }, "every phase ok on the happy path"
   end
 
+  def test_agent_refusal_leaves_state_directory_absent
+    with_xdg_home do
+      with_all_collaborators_ok(diagnostics: diag(ok_row), agent_refused: true) do
+        unexpected = ->(**) { flunk "refused setup must skip storage preparation" }
+        with_replaced_singleton_method(Hive::RuntimeControlPlane::StorageAttributes, :prepare, unexpected) do
+          output = StringIO.new
+          assert_equal 1, Hive::Commands::Setup.new(json: true, yes: true, output: output).call
+          phase = JSON.parse(output.string).fetch("phases").find { |row| row["name"] == "agent_skills" }
+          assert_equal "refused", phase.fetch("classification")
+          refute_path_exists Hive::Paths.state_home
+        end
+      end
+    end
+  end
+
   def test_prepares_fresh_xdg_storage_before_bootstrap_and_preserves_shared_hive_home
     install = Hive::RuntimeControlPlane::Installation.method(:setup)
-    [ :xdg, :shared_json, :shared_text ].each do |scenario|
+    [ :xdg, :shared_json, :shared_text, :failed_chattr ].each do |scenario|
       with_xdg_home do |sandbox|
         shared = scenario != :xdg
         state = shared ? File.join(sandbox, "shared") : Hive::Paths.state_home
-        if shared
+        populated = shared && scenario != :failed_chattr
+        if populated
           Dir.mkdir(state, 0o700)
           File.write(File.join(state, "keep"), "shared content")
         end
@@ -290,10 +306,11 @@ class SetupOrchestratorTest < Minitest::Test
         runner = lambda do |command, *args|
           case command
           when "stat" then "9123683e btrfs"
-          when "lsattr" then "----------------#{mutations.empty? ? '-' : 'C'}----- #{args.last}"
+          when "lsattr" then "----------------#{mutations.empty? || scenario == :failed_chattr ? '-' : 'C'}----- #{args.last}"
           when "chattr"
             assert_empty Dir.children(state)
             mutations << args.last
+            raise Errno::EACCES if scenario == :failed_chattr
             ""
           end
         end
@@ -312,10 +329,11 @@ class SetupOrchestratorTest < Minitest::Test
             end
           end
         end
-        assert_equal(shared ? [] : [ state ], mutations)
+        assert_equal(populated ? [] : [ state ], mutations)
         assert File.file?(Hive::Paths.runtime_control_plane_path(state))
         if shared
-          assert_equal "shared content", File.read(File.join(state, "keep"))
+          assert_equal "shared content", File.read(File.join(state, "keep")) if populated
+          assert_includes output.string, "chattr: Permission denied" if scenario == :failed_chattr
           assert_equal 1, output.string.scan("wiki/commands/runtime.md#btrfs-nocow-migration").size
         end
         if json

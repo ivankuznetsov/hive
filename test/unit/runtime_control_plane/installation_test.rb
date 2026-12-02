@@ -24,6 +24,30 @@ class RuntimeControlPlaneInstallationTest < Minitest::Test
     end
   end
 
+  def test_setup_preserves_existing_cow_database
+    with_tmp_dir do |state|
+      first = Hive::RuntimeControlPlane::Installation.setup(state_home: state)
+      path = Hive::Paths.runtime_control_plane_path(state)
+      inode = File.stat(path).ino
+      bytes = File.binread(path)
+      warnings = []
+      runner = lambda do |command, *args|
+        case command
+        when "stat" then "9123683e btrfs"
+        when "lsattr" then "---------------------- #{args.last}"
+        else flunk "unexpected #{command} on existing database"
+        end
+      end
+      with_linux_storage(runner: runner) do
+        again = Hive::RuntimeControlPlane::Installation.setup(state_home: state, on_warning: warnings.method(:<<))
+        assert_equal first.fetch("installation_id"), again.fetch("installation_id")
+      end
+      assert_includes warnings.fetch(0), path
+      assert_equal inode, File.stat(path).ino
+      assert_equal bytes, File.binread(path)
+    end
+  end
+
   def test_preparation_precedes_activation_lock_and_staged_database_creation
     klass = Hive::RuntimeControlPlane::StorageAttributes
     [ false, true ].each do |populated|
@@ -109,10 +133,12 @@ class RuntimeControlPlaneInstallationTest < Minitest::Test
   def test_status_does_not_create_missing_storage
     with_tmp_dir do |root|
       state = File.join(root, "missing")
-      result = Hive::RuntimeControlPlane::Installation.status(state_home: state)
-      assert_equal "absent", result.fetch("phase")
-      assert_equal "hive setup", result.fetch("next_action")
-      refute_path_exists state
+      [ false, true ].each do |non_creating|
+        result = Hive::RuntimeControlPlane::Installation.status(state_home: state, non_creating: non_creating)
+        assert_equal "absent", result.fetch("phase")
+        assert_equal "hive setup", result.fetch("next_action")
+        refute_path_exists state
+      end
     end
   end
 

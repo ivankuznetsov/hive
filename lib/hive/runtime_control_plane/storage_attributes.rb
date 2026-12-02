@@ -8,8 +8,9 @@ require "hive/runtime_control_plane/file_fence"
 module Hive
   module RuntimeControlPlane
     class StorageAttributes
+      STAT_RECORD = %r{\A(?<magic>[0-9a-f]{1,16}) (?<name>[a-zA-Z0-9_./+-]+|UNKNOWN \(0x(?<unknown_magic>[0-9a-f]+)\))\z}
       MIGRATION = "Quiesce Hive, prepare empty btrfs storage, copy, validate, swap and resume. " \
-                  "See wiki/commands/runtime.md#btrfs-nocow-migration.".freeze
+                  "See https://github.com/ivankuznetsov/hive/blob/main/wiki/commands/runtime.md#btrfs-nocow-migration.".freeze
       RETRY = "Check probe tool availability and access to the path, then rerun hive doctor.".freeze
       class ProbeError < StandardError; end
 
@@ -19,24 +20,28 @@ module Hive
         executable = Hive::InvokedBinary.which(name)
         raise ProbeError, "#{name} executable not found" unless executable
 
-        Open3.popen2e({ "LC_ALL" => "C" }, [ File.expand_path(executable), name ], *args) do |input, output, child|
+        Open3.popen2e({ "LC_ALL" => "C" }, [ File.expand_path(executable), name ], *args, pgroup: true) do |input, output, child|
           input.close
+          status = nil
           begin
             Timeout.timeout(2) do
-              bytes = output.read(8193).to_s
+              bytes = (output.read(8193) || +"").force_encoding(Encoding::UTF_8)
               raise ProbeError, "#{name} output too long" if bytes.bytesize > 8192
 
               status = child.value
-              diagnostic = bytes.scrub.strip[0, 200]
-              raise ProbeError, "#{name} failed (#{status}): #{diagnostic}" unless status.success?
+              unless status.success?
+                reason = status.signaled? ? "signal #{status.termsig}" : "exit #{status.exitstatus}"
+                raise ProbeError, "#{name} failed (#{reason}): #{bytes.scrub.strip[0, 200]}"
+              end
+              raise ProbeError, "#{name} returned invalid UTF-8" unless bytes.valid_encoding?
 
               bytes
             end
           ensure
             begin
-              Process.kill("KILL", child.pid) if child.alive?
+              Process.kill("KILL", -child.pid) unless status
             rescue Errno::ESRCH
-              # The child exited between the liveness check and kill.
+              # The process group has already exited.
             end
           end
         end
@@ -76,6 +81,10 @@ module Hive
 
       # Only lifecycle owners invoke this before creating their first artifact.
       def prepare
+        unless @linux
+          return aggregate([ path_evidence("directory", @root).merge(outcome: "not_applicable", reason: "non-Linux platform") ])
+        end
+
         FileUtils.mkdir_p(@root, mode: 0o700)
         initial = File.lstat(@root)
         evidence = inspect_storage
@@ -88,14 +97,14 @@ module Hive
         return evidence unless FileFence.safe_directory?(current) && same_inode?(initial, current)
         return evidence if lstat(@path) || !Dir.empty?(@root)
 
-        probe("chattr", "+C", @root)
+        probe("chattr", "+C", "--", @root)
         verified = inspect_storage
         flag = verified[:paths].first
-        if same_inode?(initial, File.lstat(@root)) && flag[:nocow] == true
-          return verified
-        end
+        raise ProbeError, "directory inode changed during preparation" unless same_inode?(initial, File.lstat(@root))
+        return verified if flag[:nocow] == true
+
         raise ProbeError, "chattr +C could not be verified: #{flag[:reason] || flag[:outcome]}"
-      rescue ProbeError, SystemCallError, IOError => error
+      rescue ProbeError, SystemCallError, IOError, EncodingError => error
         root ||= path_evidence("directory", @root)
         root[:outcome] = root[:filesystem] == "btrfs" ? "warning" : "indeterminate"
         root[:reason] = error.message
@@ -120,13 +129,14 @@ module Hive
         return row.merge(outcome: "not_applicable", reason: "non-Linux platform") unless @linux
 
         fs = probe("stat", "-f", "--format=%t %T", "--", path).chomp
-        match = /\A([0-9a-f]{1,16}) ([a-zA-Z0-9_.\/-]+)\z/.match(fs)
-        unless match && (match[1] == "9123683e") == (match[2] == "btrfs")
+        match = STAT_RECORD.match(fs)
+        unless match && (match[:magic].hex == 0x9123683e) == (match[:name] == "btrfs") &&
+               (!match[:unknown_magic] || match[:unknown_magic].hex == match[:magic].hex)
           raise ProbeError, "stat returned an unrecognized filesystem result"
         end
-        row[:filesystem] = match[2]
-        if match[2] == "btrfs"
-          output = probe("lsattr", "-d", path).chomp
+        row[:filesystem] = match[:name]
+        if row[:filesystem] == "btrfs"
+          output = probe("lsattr", "-d", "--", path).chomp
           flags = /\A([-aAcCdDeEfFiIjmNPsStTuVx]{16,32})[ \t]+#{Regexp.escape(path)}\z/.match(output)
           unless flags && !flags[1].delete("-").chars.tally.any? { |_flag, count| count > 1 }
             raise ProbeError, "lsattr returned an unrecognized attribute record"
@@ -140,7 +150,7 @@ module Hive
         raise ProbeError, "lstat: path changed during inspection" unless same_inode?(status, File.lstat(path))
 
         row
-      rescue ProbeError, SystemCallError, IOError => error
+      rescue ProbeError, SystemCallError, IOError, EncodingError => error
         row.merge(outcome: "indeterminate", nocow: nil, reason: error.message)
       end
 
@@ -154,6 +164,7 @@ module Hive
 
       def probe(name, *args)
         result = @runner.call(name, *args)
+        result = result.dup.force_encoding(Encoding::UTF_8) if result.is_a?(String)
         raise ProbeError, "#{name} returned invalid output" unless result.is_a?(String) && result.valid_encoding?
         result
       rescue Timeout::Error

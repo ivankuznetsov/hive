@@ -20,10 +20,11 @@ module Hive
 
       def setup(state_home: Hive::Paths.state_home, install_command_receipts: false,
                 rollback_package: CommandSchemaInstallation::PUBLISHED_ROLLBACK_PACKAGE,
-                writer_guard: CommandSchemaWriterGuard, web_running: -> { false }, on_warning: Kernel.method(:warn))
+                writer_guard: CommandSchemaWriterGuard, web_running: -> { false }, on_warning: Kernel.method(:warn),
+                prepare_storage: ->(path:) { StorageAttributes.prepare(path: path, on_warning: on_warning) })
         CommandSchemaInstallation.validate_coordinates!(rollback_package) if install_command_receipts
         path = Hive::Paths.runtime_control_plane_path(state_home)
-        StorageAttributes.prepare(path: path, on_warning: on_warning)
+        prepare_storage.call(path: path)
         Hive::Daemon::ActivationLock.new(hive_home: state_home).synchronize do
           writer_guard.verify!(state_home: state_home, web_running: web_running) if
             install_command_receipts
@@ -105,6 +106,13 @@ module Hive
           result = database_status(snapshot, diagnosis || snapshot.diagnostics)
           result.fetch("database")["path"] = database.path
           result
+        rescue Error => error
+          raise if snapshot.equal?(database)
+          if %i[state_storage_inaccessible state_storage_read_only].include?(error.code)
+            raise Unavailable.new("Could not inspect #{database.path}: temporary storage unavailable",
+                                  code: :inspection_unavailable, action: "retry hive doctor when temporary storage is available")
+          end
+          raise error.exception(error.message.gsub(File.dirname(snapshot.path)) { File.dirname(database.path) })
         end
       ensure
         database&.disconnect

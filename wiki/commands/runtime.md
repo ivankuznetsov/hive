@@ -1,7 +1,7 @@
 ---
 title: hive runtime
 type: command
-source: lib/hive/commands/runtime.rb, lib/hive/worktree.rb, lib/hive/runtime_control_plane/installation.rb, lib/hive/runtime_control_plane/database.rb, lib/hive/runtime_control_plane/activation_gate.rb, lib/hive/config.rb, schemas/hive-runtime-maintenance.v1.json
+source: lib/hive/commands/runtime.rb, lib/hive/worktree.rb, lib/hive/runtime_control_plane/installation.rb, lib/hive/runtime_control_plane/storage_attributes.rb, lib/hive/runtime_control_plane/database.rb, lib/hive/runtime_control_plane/activation_gate.rb, lib/hive/config.rb, schemas/hive-runtime-maintenance.v1.json
 updated: 2026-11-28
 tags: [command, sqlite, status, read-only, audit, bootstrap]
 ---
@@ -157,6 +157,7 @@ checks before creating logs or acquiring the lock. The daemon still requires
 the normal explicit database initialization. Readers, low-level migrations,
 quiescence upgrades and diagnose-only setup perform no attribute preparation.
 
+On non-Linux hosts, preparation skips directory creation and attribute checks.
 On confirmed btrfs, Hive sets and verifies C on a new or empty eligible
 directory so newly created files inherit it. A populated directory, including
 one with only a hidden lock file, requires manual migration if flags need to

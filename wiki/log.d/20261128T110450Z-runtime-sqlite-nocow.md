@@ -7,7 +7,7 @@ tags: [runtime, sqlite, btrfs, doctor, setup]
 
 Doctor now reports per-path NOCOW evidence and validates writable SQLite
 storage through a private snapshot. Setup and daemon start prepare eligible
-empty directories before lock or log creation. The [runtime guide](../commands/runtime.md#btrfs-nocow-migration)
+empty directories before lock or log creation. The [[commands/runtime]] guide
 covers a manual move with a generation-bound DB/proof pair and a final
 manifest for every separately stopped state-root writer.
 

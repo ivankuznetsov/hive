@@ -22,21 +22,23 @@ module Hive::AgentSupport::Pi
     "SSH_AUTH_SOCK" => nil
   }.freeze
   def validate_capture_profile!(profile:, unsupported:) = true
-  def producer_interface(required_kinds:, browser:)
+  def producer_interface(required_kinds:, browser:, verify_runner_active: false)
     {
       "document" => "evidence_write",
       "terminal" => required_kinds.include?("terminal") ? "evidence_terminal" : nil,
       "browser" => browser ? "evidence_browser" : nil,
-      "server" => browser ? "evidence_server" : nil
+      "server" => browser && !verify_runner_active ? "evidence_server" : nil,
+      "restart" => verify_runner_active ? "evidence_restart" : nil
     }.compact
   end
   def prepare_capture(host:, profile:, task_folder:, package_root:, environment:,
-                      mailbox_root:, writable_root:, hive_executable:, browser:, **)
+                      mailbox_root:, writable_root:, hive_executable:, browser:,
+                      verify_runner_active: false, restart_timeout_sec: 165, **)
     {
       permission_arguments: nil,
       runtime_policy: Runtime.compile_evidence_actor(
         host:, task_folder:, package_root:, profile:, environment:, mailbox_root:,
-        writable_root:, hive_executable:, browser:
+        writable_root:, hive_executable:, browser:, verify_runner_active:, restart_timeout_sec:
       )
     }.freeze
   end

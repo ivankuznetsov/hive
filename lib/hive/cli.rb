@@ -1088,6 +1088,7 @@ module Hive
         rework TARGET --generation SHA256 --recovery-digest SHA256
         terminal NAME -- COMMAND...
         server COMMAND -- ARGS...
+        restart [--json]
         browser COMMAND [ARG...]
 
       Recovery is admitted only when both values match the current immutable
@@ -1106,6 +1107,8 @@ module Hive
       `browser` is the controller-scoped agent-browser gateway. It exposes the
       issued origin and a closed interaction vocabulary while Hive confines
       screenshot and recording output to the current attempt.
+
+      `restart` restarts an adapter-managed runtime and waits for its doctor check.
 
       `server` starts one repository executable on the issued application port
       inside an attempt-owned credential-free sandbox and tears it down with

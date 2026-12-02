@@ -31,6 +31,33 @@ class HiveStagesPlanTest < Minitest::Test
 
   # Absence is adopted: a plan that declares a dependency must not park the
   # task on an admission error whose only remedy is copying a string by hand.
+  def test_planner_waiver_changes_are_restored_before_a_retry
+    with_tmp_dir do |dir|
+      task = Struct.new(:folder, :state_file).new(dir, File.join(dir, "plan.md"))
+      idea = File.join(dir, "idea.md")
+      File.write(idea, "Operator idea\n")
+      waiver = "---\nverify_opt_out: 'operator decision'\n---\n"
+      [ nil, "# Previous plan\n", "#{waiver}Original body\n" ].each do |original|
+        original ? File.write(task.state_file, original) : FileUtils.rm_f(task.state_file)
+        tampered = original&.start_with?("---") ? "# Removed waiver\n" : "#{waiver}Injected\n"
+        expected = Hive::Verify::OptOut.read_file(task.state_file)
+        rejected = Hive::Stages::Plan.guarded_planner_spawn(task) do
+          File.write(task.state_file, tampered)
+          File.write(idea, "Agent idea\n")
+        end
+        assert_equal :tampered, rejected
+        assert_equal "plan_opt_out_tampered", Hive::Markers.current(task.state_file).attrs.fetch("reason")
+        refute_includes File.read(task.state_file), tampered
+        assert_equal "Operator idea\n", File.read(idea)
+        Hive::Stages::Plan.guarded_planner_spawn(task) do
+          observed = Hive::Verify::OptOut.read_file(task.state_file)
+          expected ? assert_equal(expected, observed) : assert_nil(observed)
+          assert_includes File.read(task.state_file), original if original
+        end
+      end
+    end
+  end
+
   def test_complete_plan_dependency_is_adopted_into_meta
     with_planned_task(plan_doc("rails-task")) do |task, dir|
       adopt_dependency(task, Marker.new(:complete))

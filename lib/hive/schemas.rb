@@ -35,7 +35,7 @@ module Hive
       "hive-outcome-evidence-requirement" => 1,
       "hive-outcome-evidence-candidate" => 1,
       "hive-outcome-evidence-attempt" => 1,
-      "hive-outcome-evidence-current" => 1,
+      "hive-outcome-evidence-current" => 2,
       "hive-web-capture-runtime" => 1,
       "hive-artifact-capture" => 2,
       "hive-doctor" => 2,

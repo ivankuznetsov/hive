@@ -580,6 +580,56 @@ class RunReviewersTest < Minitest::Test
     assert_match(/origin\/main not found/, err)
   end
 
+  def test_overlapping_custom_reviewers_share_custody_and_discard_both_outputs
+    with_tmp_dir do |dir|
+      ctx = make_ctx(dir)
+      idea = File.join(dir, "idea.md")
+      File.write(idea, "operator original")
+      entered = Queue.new
+      proceed = Queue.new
+      reviewer = lambda do |name, &action|
+        spec = { "name" => name, "output_basename" => name }
+        adapter = OkReviewer.new(spec, ctx)
+        adapter.define_singleton_method(:run!) do
+          File.write(output_path, "untrusted")
+          action.call
+          Hive::Reviewers::Result.new(name: name, output_path: output_path, status: :ok, error_message: nil)
+        end
+        adapter
+      end
+      first = reviewer.call("first") do
+        File.write(idea, "forged")
+        entered << true
+        proceed.pop(timeout: 5) || raise("second reviewer did not start")
+      end
+      second = reviewer.call("second") { proceed << true }
+      invoke = lambda do |adapter|
+        Hive::Stages::Review.run_reviewer_spec({}, ctx, adapter.spec, nil)
+        :accepted
+      rescue Hive::Reviewers::Custody::Tampered
+        :rejected
+      end
+      with_stubbed_dispatch([ first, second ]) do
+        earlier = Thread.new { invoke.call(first) }
+        assert entered.pop(timeout: 5), "first reviewer did not start"
+        later = Thread.new { invoke.call(second) }
+        assert_equal [ :rejected, :rejected ], [ earlier.value, later.value ]
+      end
+      refute File.exist?(first.output_path)
+      refute File.exist?(second.output_path)
+      assert_equal "operator original", File.read(idea)
+      marker = Hive::Markers.current(File.join(dir, "task.md"))
+      assert_equal "reviewer_tampered", marker.attrs.fetch("reason")
+
+      File.write(idea, "subsequent operator edit")
+      clean = OkReviewer.new(first.spec, ctx)
+      with_stubbed_dispatch([ clean ]) do
+        assert Hive::Stages::Review.run_reviewer_spec({}, ctx, clean.spec, nil).ok?
+      end
+      assert_equal "subsequent operator edit", File.read(idea)
+    end
+  end
+
   # A reviewer whose run! raises mid-phase. The orchestrator must
   # convert this to :error, write the stub finding, and continue with
   # the next reviewer.

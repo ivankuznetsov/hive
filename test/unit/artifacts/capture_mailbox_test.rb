@@ -37,6 +37,42 @@ class ArtifactsCaptureMailboxTest < Minitest::Test
     mailbox&.close
   end
 
+  def test_drain_settles_complete_requests_queued_behind_a_running_handler
+    started = Queue.new
+    release = Queue.new
+    operations = []
+    mailbox = Hive::Artifacts::CaptureMailbox.new(handler: ->(request) {
+      operations << request.fetch("operation")
+      if operations.length == 1
+        started << true
+        release.pop
+      end
+      { "ok" => true }
+    }).start!
+    reply = "reply-#{'a' * 24}.fifo"
+    File.mkfifo(File.join(mailbox.root, reply))
+    request = File.join(mailbox.root, "requests.fifo")
+    File.open(request, "w") do |writer|
+      writer.puts JSON.generate("reply" => reply, "operation" => "terminal")
+      writer.flush
+      started.pop
+      writer.puts JSON.generate("reply" => reply, "operation" => "restart")
+      writer.write("{")
+    end
+
+    drain = Thread.new { mailbox.drain! }
+    begin
+      Timeout.timeout(1) { sleep 0.001 while File.exist?(request) }
+    ensure
+      release << true
+    end
+    assert drain.value
+    assert_equal %w[terminal restart], operations
+  ensure
+    release << true if release
+    mailbox&.close
+  end
+
   def test_partial_request_does_not_block_controller_shutdown
     mailbox = Hive::Artifacts::CaptureMailbox.new(
       handler: ->(_request) { flunk "partial request must not execute" }

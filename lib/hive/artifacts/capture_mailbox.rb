@@ -1,4 +1,5 @@
 require "fileutils"
+require "io/wait"
 require "json"
 require "securerandom"
 require "tmpdir"
@@ -29,7 +30,7 @@ module Hive
       end
 
       def start!
-        @mutex.synchronize { @closed = false }
+        @mutex.synchronize { @closed = false; @tail = nil }
         @root = Dir.mktmpdir("hive-capture-mailbox-")
         File.chmod(0o700, @root)
         @request_path = File.join(@root, "requests.fifo")
@@ -45,9 +46,24 @@ module Hive
         raise MailboxError, "capture mailbox is unavailable: #{e.message}"
       end
 
+      # Snapshot the unread FIFO bytes while the handler cannot perform a
+      # read. Already-open writers cannot extend the drain after admission
+      # closes. The handler finishes its local buffer before this tail.
+      def drain!
+        @mutex.synchronize do
+          unless @closed
+            @closed = true
+            File.unlink(@request_path) if @request_path && File.exist?(@request_path)
+            pending = @thread ? @request.nread : 0
+            @tail = @request.read_nonblock(pending) if pending.positive?
+          end
+        end
+        @thread&.value
+        true
+      end
+
       def close
-        @mutex.synchronize { @closed = true }
-        @thread&.join(1)
+        drain!
         @request&.close unless @request&.closed?
         remove_owned_root
         true
@@ -64,25 +80,37 @@ module Hive
 
       def serve
         buffer = +"".b
-        until closed?
-          next unless IO.select([ @request ], nil, nil, POLL_SECONDS)
+        discarding = false
+        loop do
+          if closed?
+            tail = @mutex.synchronize { @tail }
+            break unless tail
 
-          begin
-            buffer << @request.read_nonblock(READ_BYTES)
-          rescue IO::WaitReadable
-            next
+            chunk = tail
+          else
+            next unless IO.select([ @request ], nil, nil, POLL_SECONDS)
+
+            chunk = @mutex.synchronize { @request.read_nonblock(READ_BYTES, exception: false) unless @closed }
+            next if chunk.nil? || chunk == :wait_readable
           end
-          if buffer.bytesize > MAX_REQUEST_BYTES && !buffer.include?("\n")
-            buffer.clear
-            next
-          end
+          buffer << chunk
           while (newline = buffer.index("\n"))
             line = buffer.slice!(0, newline + 1)
+            if discarding
+              discarding = false
+              next
+            end
             next if line.bytesize > MAX_REQUEST_BYTES
 
             process(line)
           end
+          if buffer.bytesize > MAX_REQUEST_BYTES
+            buffer.clear
+            discarding = true
+          end
+          break if tail
         end
+        nil
       rescue IOError, Errno::EBADF
         nil
       end

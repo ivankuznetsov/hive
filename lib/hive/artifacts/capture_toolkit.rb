@@ -10,7 +10,8 @@ require "hive/artifacts/browser_gateway"
 require "hive/artifacts/capture_mailbox"
 require "hive/artifacts/capture_proxy"
 require "hive/artifacts/managed_project_server"
-require "hive/artifacts/managed_web_server"
+require "hive/verify"
+require "hive/secret_patterns"
 require "hive/artifacts/project_command_sandbox"
 require "hive/artifacts/outcome_evidence/proof"
 require "hive/artifacts/terminal_recorder"
@@ -37,7 +38,7 @@ module Hive
                   :producer_permission_arguments, :producer_runtime_policy
 
       def initialize(browser_bundle: nil, tool_resolver: nil, hive_executable: nil,
-                     web_server_factory: nil, browser_command_runner: nil,
+                     browser_command_runner: nil,
                      runtime_resolver: nil,
                      project_sandbox_factory: nil)
         @browser_bundle = browser_bundle || Hive::Web::BrowserBundle.new
@@ -45,7 +46,7 @@ module Hive
         @hive_executable = File.expand_path(
           hive_executable || File.join(__dir__, "..", "..", "..", "bin", "hive")
         )
-        @web_server_factory = web_server_factory
+        @operation_mutex = Mutex.new
         @browser_command_runner = browser_command_runner || method(:run_browser_command)
         @runtime_resolver = runtime_resolver
         @project_sandbox_factory = project_sandbox_factory || lambda do |**attributes|
@@ -64,7 +65,7 @@ module Hive
       end
 
       def prepare!(kinds:, task_root:, source_root:, source_sha:, writable_root:,
-                   producer_profile: nil)
+                   producer_profile: nil, verify_runner: nil)
         close
         required = Array(kinds).map(&:to_s).uniq.sort
         unknown = required - Hive::Artifacts::OutcomeEvidence::Proof::KINDS
@@ -100,12 +101,20 @@ module Hive
           } : nil,
           "media" => {}
         }
+        @verify_runner = verify_runner
+        if @verify_runner
+          @verify_runner.launch!
+          @verify_runner.doctor!
+          receipt["verify"] = verify_metadata
+          @launch_environment["HIVE_EVIDENCE_RESTART_TIMEOUT_SEC"] = restart_timeout_sec.to_s
+          preflight_terminal! if required.include?("terminal")
+        end
         producer_profile ||= Hive::AgentProfiles.lookup(:codex)
         managed = required & CAPTURE_KINDS
         support = Hive::AgentSupport.for(producer_profile)
         capture_interface = support&.respond_to?(:capture_interface_required?) &&
           support.capture_interface_required?
-        return receipt if managed.empty? && !capture_interface
+        return receipt if managed.empty? && !capture_interface && !@verify_runner
 
         extra_read_paths = []
 
@@ -118,10 +127,9 @@ module Hive
           end
           entry = resolve_browser_bundle
           extra_read_paths << entry.cache_root
-          server = start_managed_web_server(
-            source_root: source_root, source_sha: source_sha,
-            writable_root: writable_root
-          )
+          if @verify_runner
+            server = verify_metadata.merge("status" => "ready", "app_port" => @verify_runner.allocated_port)
+          end
           @browser_preflight = start_browser_preflight unless server
           if !server && support&.respond_to?(:requires_project_runtime_root?) &&
              support.requires_project_runtime_root?
@@ -135,10 +143,6 @@ module Hive
             "HIVE_EVIDENCE_APP_PORT" => @capture_proxy.app_port.to_s,
             "HIVE_EVIDENCE_BROWSER_ORIGIN" => @capture_proxy.origin
           )
-          if server
-            @launch_environment["HIVE_EVIDENCE_WEB_HIVE_HOME"] =
-              server.fetch("hive_home")
-          end
           @browser_state_root = Dir.mktmpdir("hive-browser-state-")
           File.chmod(0o700, @browser_state_root)
           browser_home = File.join(@browser_state_root, "home")
@@ -202,13 +206,14 @@ module Hive
           task_root:, source_root:, task_folder: source_root, package_root: task_root,
           writable_root:, mailbox_root: @capture_mailbox.root,
           extra_read_paths:, hive_runtime_paths:, hive_executable: @hive_executable,
-          runtime_resolver: @runtime_resolver, browser:
+          runtime_resolver: @runtime_resolver, browser:, verify_runner_active: !!@verify_runner,
+          restart_timeout_sec: restart_timeout_sec
         )
         @producer_permission_arguments = preparation[:permission_arguments]
         @producer_runtime_policy = preparation[:runtime_policy]
         if support.respond_to?(:producer_interface)
           receipt["producer_interface"] = support.producer_interface(
-            required_kinds: required, browser:
+            required_kinds: required, browser:, verify_runner_active: !!@verify_runner
           )
         end
         receipt
@@ -219,7 +224,7 @@ module Hive
              Hive::Artifacts::CaptureMailbox::MailboxError => e
         close_after_prepare_error
         raise Hive::ConfigError, "managed capture gateway is unavailable: #{e.message}"
-      rescue Hive::ConfigError
+      rescue Hive::Error
         close_after_prepare_error
         raise
       rescue SystemCallError => e
@@ -255,79 +260,69 @@ module Hive
               "producer evidence is missing #{e.key}"
       end
 
-      def close
-        begin
-          begin
-            if @browser_close
-              environment, argv = @browser_close
-              @browser_command_runner.call(environment, argv)
-            end
-          ensure
-            begin
-              stop_browser_daemon
-            ensure
-              remove_browser_socket_root
-            end
-          end
-        ensure
-          begin
-            @browser_gateway&.close
-          ensure
-            begin
-              @capture_mailbox&.close
-            ensure
-              begin
-                @managed_web_server&.close
-              ensure
-                begin
-                  @managed_project_server&.close
-                ensure
-                  begin
-                    close_browser_preflight
-                  ensure
-                    @capture_proxy&.close
-                    remove_browser_state_root
-                    remove_project_runtime_root
-                    @capture_proxy = nil
-                    @managed_web_server = nil
-                    @managed_project_server = nil
-                    @browser_gateway = nil
-                    @capture_mailbox = nil
-                    @browser_close = nil
-                    @browser_daemon = nil
-                    @browser_socket_root = nil
-                    @producer_add_dirs = []
-                    @producer_permission_arguments = nil
-                    @producer_runtime_policy&.cleanup!
-                    @producer_runtime_policy = nil
-                  end
-                end
-              end
-            end
-          end
+      def drain_mailbox!
+        @capture_mailbox&.drain!
+      end
+
+      def verify_session_health!(_evidence)
+        drain_mailbox!
+        raise @restart_error if @restart_error
+        return true unless @verify_runner && @browser_gateway
+
+        @capture_proxy.quiesce_for_restart!
+        statuses = @capture_proxy.same_origin_errors
+        unless statuses.empty?
+          raise Hive::Verify::AdapterDefectError, "verification origin returned HTTP #{statuses.join(', ')}"
         end
+        errors = @browser_gateway.collect_page_errors!
+        unless errors.empty?
+          raise Hive::Verify::AdapterDefectError, "browser pageerror: #{Hive::SecretPatterns.redact(errors.first.to_s)[0, 512]}"
+        end
+        true
+      rescue Hive::Artifacts::CaptureProxy::ProxyError => e
+        raise Hive::Verify::AdapterDefectError, e.message
+      end
+
+      def close(proof_snapshots: {})
+        failures = []
+        # Complete admitted requests before reading a restart failure or
+        # touching their browser or runtime. Attempt every cleanup on error.
+        cleanup = lambda do |&operation|
+          operation.call
+        rescue StandardError => e
+          failures << e
+        end
+        cleanup.call { drain_mailbox! }
+        failures << @restart_error if @restart_error
+        cleanup.call { @browser_command_runner.call(*@browser_close) if @browser_close }
+        cleanup.call { stop_browser_daemon }
+        cleanup.call { remove_browser_socket_root }
+        cleanup.call { @browser_gateway&.close }
+        cleanup.call { @capture_mailbox&.close }
+        cleanup.call { @managed_project_server&.close }
+        cleanup.call { close_browser_preflight }
+        cleanup.call { @capture_proxy&.close }
+        cleanup.call { @verify_runner&.cleanup!(proof_snapshots: proof_snapshots || {}) }
+        cleanup.call { remove_browser_state_root }
+        cleanup.call { remove_project_runtime_root }
+        cleanup.call { @producer_runtime_policy&.cleanup! }
+        @capture_proxy = @managed_project_server = @verify_runner = @restart_error = nil
+        @browser_gateway = @capture_mailbox = @browser_close = @browser_daemon = @browser_socket_root = nil
+        @producer_add_dirs = []
+        @producer_permission_arguments = @producer_runtime_policy = nil
+        integrity_failure = failures.find { |error| error.is_a?(Hive::Artifacts::OutcomeEvidence::StoreError) }
+        raise(integrity_failure || failures.first) unless failures.empty?
+        true
       end
 
       private
 
-      def start_managed_web_server(source_root:, source_sha:, writable_root:)
-        return nil unless hive_web_source?(source_root)
+      def restart_timeout_sec
+        (@verify_runner&.launch_timeout_sec || 120) + Hive::Verify::Runner::DEADLINES.fetch("doctor") + 15
+      end
 
-        lifecycle_token = "outcome-evidence-#{SecureRandom.hex(12)}"
-        @managed_web_server = if @web_server_factory
-          @web_server_factory.call(
-            source_root: source_root, source_sha: source_sha,
-            writable_root: writable_root, lifecycle_token: lifecycle_token
-          )
-        else
-          Hive::Artifacts::ManagedWebServer.new(
-            source_root: source_root, source_sha: source_sha,
-            writable_root: writable_root, lifecycle_token: lifecycle_token
-          )
-        end
-        @managed_web_server.start!
-      rescue Hive::Artifacts::ManagedWebServer::ServerError => e
-        raise Hive::ConfigError, "managed Hive Web capture is unavailable: #{e.message}"
+      def verify_metadata
+        Hive::Verify::Contract.prompt_safe_receipt_metadata(@verify_runner.info.merge(@verify_runner.receipt))
       end
 
       # A non-Hive web project starts its own application server inside the
@@ -389,12 +384,6 @@ module Hive
         nil
       ensure
         @browser_preflight = nil
-      end
-
-      def hive_web_source?(source_root)
-        %w[bin/hive web/Gemfile web/bin/rails].all? do |relative|
-          File.file?(File.join(source_root, relative))
-        end
       end
 
       def resolve_browser_bundle
@@ -460,6 +449,8 @@ module Hive
           @browser_gateway.call(request.fetch("argv"))
         when "terminal"
           capture_terminal(request.fetch("name"), request.fetch("argv"))
+        when "restart"
+          restart_runtime
         when "server"
           start_project_server(request.fetch("argv"))
         else
@@ -473,9 +464,28 @@ module Hive
         { "ok" => false, "status" => 64, "error" => e.message }
       end
 
+      def restart_runtime
+        raise Hive::ConfigError, "managed restart is unavailable" unless @verify_runner
+
+        @operation_mutex.synchronize do
+          raise @restart_error if @restart_error
+          begin
+            @capture_proxy&.quiesce_for_restart!
+          rescue Hive::Artifacts::CaptureProxy::ProxyError => e
+            raise Hive::Verify::AdapterDefectError, e.message
+          end
+          @verify_runner.restart!
+          @capture_proxy&.resume_after_restart!
+          { "ok" => true, "status" => 0, "payload" => verify_metadata.merge("status" => "ready") }
+        rescue Hive::Error => e
+          @restart_error ||= e
+          { "ok" => false, "status" => 1, "error" => Hive::SecretPatterns.redact(e.message) }
+        end
+      end
+
       def start_project_server(argv)
         raise Hive::ConfigError, "project evidence server is unavailable" unless
-          @capture_proxy && !@managed_web_server
+          @capture_proxy && !@verify_runner
 
         @managed_project_server ||= Hive::Artifacts::ManagedProjectServer.new(
           source_root: @source_root, port: @capture_proxy.app_port,
@@ -493,17 +503,11 @@ module Hive
         end
         cast = File.join(@writable_root, "#{name}.cast")
         review = File.join(@writable_root, "#{name}.txt")
-        ambient = %w[PATH LANG LC_ALL LC_CTYPE TERM COLORTERM TZ].to_h do |key|
-          [ key, ENV[key] ]
-        end.compact
-        sandbox = @project_sandbox_factory.call(
-          source_root: @source_root, environment: ambient,
-          runtime_overlay_root: @project_runtime_root
-        )
+        sandbox = terminal_sandbox
         result = Hive::Artifacts::TerminalRecorder.new(
           argv: sandbox.command_argv(argv), display_argv: argv,
           cwd: @source_root, cast_path: cast, review_path: review,
-          environment: ambient
+          environment: terminal_ambient
         ).record!
         result.fetch("representations").each { |representation| record_capture!(representation) }
         result.fetch("representations").each do |representation|
@@ -513,6 +517,29 @@ module Hive
           "ok" => true, "status" => 0,
           "payload" => { "status" => "captured" }.merge(result)
         }
+      ensure
+        sandbox&.close
+      end
+
+      def terminal_ambient
+        %w[PATH LANG LC_ALL LC_CTYPE TERM COLORTERM TZ].to_h { |key| [ key, ENV[key] ] }.compact
+      end
+
+      def terminal_sandbox
+        @project_sandbox_factory.call(
+          source_root: @source_root, environment: terminal_ambient,
+          extra_environment: @verify_runner&.env || {},
+          runtime_overlay_root: @project_runtime_root,
+          loopback_endpoint_port: @verify_runner&.allocated_port || @capture_proxy&.app_port,
+          data_dir: @verify_runner&.data_dir, extra_writable_mounts: @verify_runner&.writable_paths || []
+        )
+      end
+
+      def preflight_terminal!
+        sandbox = terminal_sandbox
+        sandbox.preflight!
+      rescue Hive::Artifacts::ProjectCommandSandbox::SandboxError => e
+        raise Hive::ConfigError, "terminal capture sandbox is unavailable: #{e.message}"
       ensure
         sandbox&.close
       end
@@ -756,10 +783,12 @@ module Hive
       end
 
       def close_after_prepare_error
+        managed = @verify_runner
         close
       rescue Hive::ConfigError, Hive::Artifacts::BrowserGateway::GatewayError,
              Hive::Artifacts::CaptureMailbox::MailboxError,
-             Hive::Artifacts::ManagedWebServer::ServerError, SystemCallError
+             SystemCallError
+        raise if managed
         nil
       end
     end

@@ -1075,6 +1075,8 @@ class HiveStagesExecuteTest < Minitest::Test
     with_tmp_dir do |dir|
       task = build_task(dir)
       write_plan(task)
+      idea = File.join(task.folder, "idea.md")
+      File.write(idea, "original idea\n")
       original_task = "# Execute\n\n<!-- AGENT_WORKING -->\n"
       File.write(task.state_file, original_task)
       write_pointer(
@@ -1090,6 +1092,7 @@ class HiveStagesExecuteTest < Minitest::Test
           Hive::Stages::Execute, :spawn_implementation,
           lambda { |_task, _cfg, _path, agent_custody:, **_kwargs|
             agent_custody.call do
+              File.write(idea, "---\nverify_opt_out: injected\n---\n")
               File.write(task.state_file, "agent replaced controller state\n")
               { status: :ok }
             end
@@ -1100,6 +1103,7 @@ class HiveStagesExecuteTest < Minitest::Test
         end
       end
 
+      assert_equal "original idea\n", File.read(idea)
       restored = File.read(task.state_file)
       assert_includes restored, "# Execute"
       refute_includes restored, "agent replaced controller state"

@@ -45,6 +45,120 @@ class ArtifactsProjectCommandSandboxTest < Minitest::Test
     end
   end
 
+  def test_verify_terminal_can_only_reach_its_issued_endpoint_and_writable_workspace
+    bwrap = Hive::InvokedBinary.which("bwrap")
+    skip "bubblewrap namespaces unavailable" unless bwrap && system(
+      bwrap, "--unshare-all", "--ro-bind", "/", "/", "--", "/usr/bin/true", out: File::NULL, err: File::NULL
+    )
+    Dir.mktmpdir("hive-terminal-isolation") do |root|
+      source, data = %w[source data].map { |name| File.join(root, name) }
+      workspace = File.join(data, "workspace")
+      lifecycle = File.join(data, "control", "lifecycle.json")
+      FileUtils.mkdir_p([ source, workspace, File.dirname(lifecycle) ], mode: 0o700)
+      File.write(lifecycle, "private receipt")
+      issued = TCPServer.new("127.0.0.1", 0)
+      foreign = TCPServer.new("127.0.0.1", 0)
+      port = issued.local_address.ip_port
+      server = Thread.new do
+        connection = issued.accept
+        begin
+          message = connection.read
+          connection.write("received #{message}")
+        ensure
+          connection.close
+        end
+      end
+      sandbox = Hive::Artifacts::ProjectCommandSandbox.new(
+        source_root: source, data_dir: data, extra_writable_mounts: [ workspace ],
+        loopback_endpoint_port: port, sandbox_binary: bwrap
+      )
+      assert sandbox.preflight!
+      probe = <<~'RUBY'
+        require "socket"
+        TCPSocket.open("127.0.0.1", Integer(ARGV[0])) do |connection|
+          connection.write("from the terminal")
+          connection.close_write
+          abort "wrong endpoint" unless connection.read == "received from the terminal"
+        end
+        begin
+          TCPSocket.open("127.0.0.1", Integer(ARGV[1]), &:close)
+          abort "unrelated host listener exposed"
+        rescue Errno::ECONNREFUSED
+        end
+        begin
+          Socket.tcp("192.0.2.1", 80, connect_timeout: 1, &:close)
+          abort "external endpoint exposed"
+        rescue Errno::ENETUNREACH
+        end
+        File.write(File.join(ARGV[2], "saved"), "mutable")
+        begin
+          File.read(ARGV[3])
+          abort "control directory exposed"
+        rescue Errno::ENOENT
+        end
+        abort "host environment exposed" if ENV.key?("HIVE_HOST_ONLY_TEST")
+      RUBY
+      command = sandbox.command_argv([ RbConfig.ruby, "-e", probe, port.to_s,
+                                        foreign.local_address.ip_port.to_s, workspace, lifecycle ])
+      refute_includes command, "--share-net"
+      output, status = Open3.capture2e({ "HIVE_HOST_ONLY_TEST" => "private" }, *command)
+      assert status.success?, output
+      assert_equal "mutable", File.read(File.join(workspace, "saved"))
+      assert_equal "private receipt", File.read(lifecycle)
+    ensure
+      sandbox&.close
+      server&.kill&.join
+      issued&.close
+      foreign&.close
+    end
+  end
+
+  def test_preflight_refuses_a_broken_sandbox_before_capture
+    Dir.mktmpdir("hive-terminal-preflight") do |root|
+      sandbox = Hive::Artifacts::ProjectCommandSandbox.new(source_root: root, sandbox_binary: "/bin/false")
+      error = assert_raises(Hive::Artifacts::ProjectCommandSandbox::SandboxError) { sandbox.preflight! }
+      assert_match(/preflight failed/, error.message)
+      unavailable = ->(**) { raise Hive::Web::ProjectCaptureProvider::ProviderError, "process custody unavailable" }
+      error = with_replaced_singleton_method(Hive::Web::ProjectCaptureProvider, :capture_command_with_custody, unavailable) do
+        assert_raises(Hive::Artifacts::ProjectCommandSandbox::SandboxError) { sandbox.preflight! }
+      end
+      assert_match(/process custody unavailable/, error.message)
+    ensure
+      sandbox&.close
+    end
+  end
+
+  def test_rejects_unsafe_verify_mounts_and_ports
+    Dir.mktmpdir("hive-terminal-paths") do |root|
+      source, data = %w[source data].map { |name| File.join(root, name) }
+      control = File.join(data, "control")
+      workspace = File.join(data, "workspace")
+      FileUtils.mkdir_p([ source, workspace, File.join(control, "runtime") ], mode: 0o700)
+      File.symlink(workspace, File.join(data, "link"))
+      File.write(File.join(workspace, "lifecycle.json"), "reserved")
+      factory = ->(**options) { Hive::Artifacts::ProjectCommandSandbox.new(source_root: source, **options) }
+      [ data, source, workspace, control, File.join(control, "runtime"), File.join(data, "link"), "/" ].each do |path|
+        assert_raises(Hive::Artifacts::ProjectCommandSandbox::SandboxError) do
+          factory.call(data_dir: data, extra_writable_mounts: [ path ])
+        end
+      end
+      assert_raises(Hive::Artifacts::ProjectCommandSandbox::SandboxError) do
+        factory.call(data_dir: data, extra_writable_mounts: workspace)
+      end
+      [ 0, -1, 65_536, "invalid", 1.5, false ].each do |port|
+        assert_raises(Hive::Artifacts::ProjectCommandSandbox::SandboxError) do
+          factory.call(loopback_endpoint_port: port)
+        end
+      end
+      assert_raises(Hive::Artifacts::ProjectCommandSandbox::SandboxError) do
+        factory.call(loopback_endpoint_port: 8123, share_network: true)
+      end
+      assert_raises(Hive::Artifacts::ProjectCommandSandbox::SandboxError) do
+        factory.call(extra_writable_mounts: [ workspace ])
+      end
+    end
+  end
+
   # A conventional runtime directory can vanish between the directory check
   # and the realpath that proves it stays inside the source root. The boundary
   # then leaves that directory read-only instead of failing the whole capture,

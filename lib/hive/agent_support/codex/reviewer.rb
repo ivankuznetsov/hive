@@ -1,4 +1,5 @@
 require "hive/reviewers/base"
+require "hive/reviewers/custody"
 require "hive/reviewers/plan_context"
 require "hive/reviewers/runtime"
 require "hive/reviewers/synthetic_task"
@@ -43,6 +44,8 @@ module Hive::AgentSupport::Codex
   # usage — fabricating zeros would pollute UsageDb. If a future codex
   # release reports real review usage, wire it through Base.record_usage here.
   class Reviewer < Hive::Reviewers::Base
+    include Hive::Reviewers::Custody::PerAttempt
+
     # Reuse Agent's per-reviewer wall-clock default (2h) so a config that
     # omits timeout_sec behaves identically across reviewer kinds.
     DEFAULT_TIMEOUT_SEC = 7200
@@ -149,7 +152,7 @@ module Hive::AgentSupport::Codex
       @runtime = runtime
     end
 
-    def run!(deadline: nil)
+    private def run_guarded_attempts(deadline:)
       ensure_reviews_dir!
 
       profile = Hive::AgentProfiles.lookup(spec.fetch("agent"), cfg: @cfg)
@@ -203,9 +206,9 @@ module Hive::AgentSupport::Codex
           return error_result("deadline reached before attempt #{attempts}", attempts, max_attempts)
         end
 
-        run = run_codex_review(
-          profile, prompt, spawn_timeout || configured_timeout, routing_arguments, mcp_launch
-        )
+        run = Hive::Reviewers::Custody.call(ctx, outputs: [ output_path, staged_output_path ]) do
+          run_codex_review(profile, prompt, spawn_timeout || configured_timeout, routing_arguments, mcp_launch)
+        end
         break if usable_review?(run)
         break if attempts >= max_attempts
 

@@ -1,3 +1,4 @@
+require "hive/verify/opt_out"
 require "digest"
 require "erb"
 require "json"
@@ -159,6 +160,7 @@ module Hive
         ) do |workspace|
           input_path = File.join(workspace, "input-plan.md")
           output_path = File.join(workspace, "candidate-output.md")
+          expected_opt_out = Hive::Verify::OptOut.read_content(plan_bytes)
           redacted_plan = Hive::SecretPatterns.redact(plan_bytes.to_s)
           File.binwrite(input_path, redacted_plan)
           File.chmod(0o600, input_path)
@@ -174,7 +176,7 @@ module Hive
             return result(observed.fetch("status", "terminal_failure"), nil, observed)
           end
 
-          bytes = read_candidate!(output_path, workspace)
+          bytes = read_candidate!(output_path, workspace, expected_opt_out)
           return result("success", bytes, observed)
         end
       rescue InvalidRecord, Hive::ConfigError => e
@@ -212,7 +214,7 @@ module Hive
         )
       end
 
-      def read_candidate!(path, workspace)
+      def read_candidate!(path, workspace, expected_opt_out)
         expanded = File.expand_path(path)
         unless expanded.start_with?("#{File.expand_path(workspace)}#{File::SEPARATOR}")
           raise InvalidRecord, "candidate plan escapes revision workspace"
@@ -227,6 +229,9 @@ module Hive
         end
         text = bytes.dup.force_encoding(Encoding::UTF_8)
         raise InvalidRecord, "candidate plan is invalid UTF-8" unless text.valid_encoding?
+        unless Hive::Verify::OptOut.read_content(text) == expected_opt_out
+          raise InvalidRecord, "candidate changed operator verify_opt_out"
+        end
         marker = Hive::Markers.current(expanded)
         unless marker.name == :complete
           raise InvalidRecord, "candidate plan must end with the COMPLETE plan marker"

@@ -47,6 +47,21 @@ class ReviewersCodexReviewTest < Minitest::Test
     Hive::AgentSupport.for(:codex)::Reviewer.new(make_spec(overrides), ctx)
   end
 
+  def test_native_reviewer_refuses_tampered_plan_before_parsing_stdout
+    with_tmp_dir do |dir|
+      reviewer = build_reviewer(dir)
+      plan = File.join(reviewer.ctx.task_folder, "plan.md")
+      File.write(plan, "operator plan")
+      with_replaced_singleton_method(reviewer, :run_codex_review, ->(*) { File.write(plan, "waived"); nil }) do
+        assert_raises(Hive::Reviewers::Custody::Tampered) { reviewer.run! }
+      end
+      assert_equal "operator plan", File.read(plan)
+      refute File.exist?(reviewer.output_path)
+      marker = Hive::Markers.current(File.join(reviewer.ctx.task_folder, "task.md"))
+      assert_equal "reviewer_tampered", marker.attrs.fetch("reason")
+    end
+  end
+
   # --- argv construction -------------------------------------------------
 
   def test_builds_codex_exec_review_argv_with_title_and_prompt

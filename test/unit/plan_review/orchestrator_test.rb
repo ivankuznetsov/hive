@@ -446,6 +446,21 @@ class PlanReviewOrchestratorTest < Minitest::Test
     end
   end
 
+  def test_promotion_rechecks_the_waiver_even_for_a_digest_bound_candidate
+    with_task(standard_plan) do |task, cfg|
+      candidate = standard_plan.sub("files:", "verify_opt_out: unauthorized\nfiles:")
+      runner = orchestrator(task, cfg, adapter: success_adapter)
+      record = { "candidate_plan_digest" => Digest::SHA256.hexdigest(candidate) }
+      digest = Digest::SHA256.hexdigest(standard_plan)
+      record.define_singleton_method(:plan_digest) { digest }
+      error = assert_raises(Hive::PlanReview::InvalidRecord) do
+        runner.send(:promote_candidate!, record, candidate)
+      end
+      assert_includes error.message, "verify_opt_out"
+      assert_equal standard_plan, File.read(File.join(task.folder, "plan.md"))
+    end
+  end
+
   def test_candidate_promotion_and_resolution_hold_the_task_mutation_lock
     revised = standard_plan.sub("# Plan", "# Revised plan")
     with_task(standard_plan) do |task, cfg|

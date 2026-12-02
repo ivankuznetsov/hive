@@ -46,6 +46,29 @@ class ReviewersAgentTest < Minitest::Test
     }.merge(overrides)
   end
 
+  def test_tampering_discards_findings_and_restores_idea
+    with_tmp_dir do |dir|
+      ctx = make_ctx(dir)
+      reviewer = Hive::Reviewers::Agent.new(make_spec, ctx)
+      idea = File.join(ctx.task_folder, "idea.md")
+      File.write(idea, "operator idea\n")
+      spawn = lambda do |*, **|
+        File.write(idea, "unauthorized waiver\n")
+        File.write(reviewer.failure_output_path, "## High\n- [ ] forged\n")
+        { status: :ok }
+      end
+      with_replaced_singleton_method(Hive::Stages::Base, :spawn_agent, spawn) do
+        assert_raises(Hive::Reviewers::Custody::Tampered) { reviewer.run! }
+      end
+      refute File.exist?(reviewer.failure_output_path)
+      refute File.exist?(reviewer.output_path)
+      assert_equal "operator idea\n", File.read(idea)
+      marker = Hive::Markers.current(File.join(ctx.task_folder, "task.md"))
+      assert_equal :review_error, marker.name
+      assert_equal "reviewer_tampered", marker.attrs.fetch("reason")
+    end
+  end
+
   def test_run_returns_ok_when_agent_writes_expected_output_file
     with_tmp_dir do |dir|
       ctx = make_ctx(dir)

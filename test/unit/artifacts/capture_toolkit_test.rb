@@ -265,7 +265,7 @@ class ArtifactsCaptureToolkitTest < Minitest::Test
     assert_match(/ffprobe, tesseract/, error.message)
   end
 
-  def test_hive_web_source_starts_controller_managed_server_for_browser_cli
+  def test_project_adapter_starts_and_restarts_before_exposing_its_origin
     Dir.mktmpdir("hive-capture-toolkit-web") do |root|
       source = File.join(root, "source")
       %w[bin web web/bin].each { |path| FileUtils.mkdir_p(File.join(source, path)) }
@@ -282,47 +282,51 @@ class ArtifactsCaptureToolkitTest < Minitest::Test
       bundle = Object.new
       bundle.define_singleton_method(:ensure!) { entry }
       tools = %w[ffmpeg ffprobe tesseract env].to_h { |name| [ name, "/usr/bin/#{name}" ] }
-      closed = []
+      lifecycle = []
       browser_closes = []
-      factory = lambda do |**attributes|
-        Object.new.tap do |server|
-          server.define_singleton_method(:start!) do
-            {
-              "driver" => "hive-web-capture-runtime", "status" => "ready",
-              "app_port" => 45_679, "app_endpoint" => "http://127.0.0.1:45679",
-              "hive_home" => File.join(attributes.fetch(:writable_root), "hive-home"),
-              "source_sha" => attributes.fetch(:source_sha), "cache_key" => "c" * 64
-            }
-          end
-          server.define_singleton_method(:close) { closed << true }
-        end
-      end
+      runner = Object.new
+      runner.define_singleton_method(:launch!) { lifecycle << :launch }
+      runner.define_singleton_method(:doctor!) { lifecycle << :doctor }
+      runner.define_singleton_method(:restart!) { lifecycle << :restart }
+      runner.define_singleton_method(:info) { { "surfaces" => %w[cli web] } }
+      runner.define_singleton_method(:receipt) { { "env" => { "FIXTURE" => "private-value" } } }
+      runner.define_singleton_method(:allocated_port) { 45_679 }
+      runner.define_singleton_method(:launch_timeout_sec) { 120 }
+      runner.define_singleton_method(:cleanup!) { |proof_snapshots:| lifecycle << proof_snapshots }
       toolkit = Hive::Artifacts::CaptureToolkit.new(
         browser_bundle: bundle, tool_resolver: ->(name) { tools[name] },
-        web_server_factory: factory,
         runtime_resolver: method(:fake_codex_runtime),
         browser_command_runner: ->(environment, argv) do
           browser_closes << [ environment, argv ]
         end
       )
 
-      receipt = toolkit.prepare!(
+      args = {
         kinds: [ "video" ], task_root: root, source_root: source,
         source_sha: "a" * 40, writable_root: File.join(root, "work")
-      )
+      }
+      assert_nil toolkit.prepare!(**args).dig("web", "server")
+      toolkit.close
+      browser_closes.clear
+      receipt = toolkit.prepare!(**args, verify_runner: runner)
 
       assert_equal "ready", receipt.dig("web", "server", "status")
       assert_equal "http://127.0.0.1:45679", receipt.dig("web", "app_endpoint")
-      assert_equal receipt.dig("web", "server", "hive_home"),
-                   toolkit.launch_environment.fetch("HIVE_EVIDENCE_WEB_HIVE_HOME")
+      assert_equal [ "FIXTURE" ], receipt.dig("verify", "env_keys")
+      refute_includes receipt.to_json, "private-value"
+      assert_equal "165", toolkit.launch_environment.fetch("HIVE_EVIDENCE_RESTART_TIMEOUT_SEC")
+      assert toolkit.launch_environment.keys.all? { |key| key.start_with?("HIVE_EVIDENCE_") }
+      refute toolkit.send(:handle_capture_request, "operation" => "server", "argv" => %w[bin/app]).fetch("ok")
+      assert toolkit.send(:handle_capture_request, "operation" => "restart").fetch("ok")
       assert_equal "cli", receipt.dig("web", "interface")
       assert_equal "browser", receipt.dig("web", "argv_prefix").last
       browser_environment = browser_closes.first.first
       assert_match(%r{\A#{Regexp.escape(Dir.tmpdir)}/hive-browser-state-}, browser_environment.fetch("HOME"))
       refute browser_environment.fetch("HOME").start_with?(File.join(root, "work"))
 
-      toolkit.close
-      assert_equal [ true ], closed
+      snapshots = { "/retained/proof" => [ 8, "b" * 64 ] }
+      toolkit.close(proof_snapshots: snapshots)
+      assert_equal [ :launch, :doctor, :restart, snapshots ], lifecycle
       assert_equal 2, browser_closes.length
       assert_equal "open", browser_closes.first.last[-2]
       assert_equal "close", browser_closes.last.last.last

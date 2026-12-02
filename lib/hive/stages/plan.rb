@@ -1,4 +1,6 @@
 require "hive/stages/base"
+require "hive/artifact_firewall"
+require "hive/verify/opt_out"
 require "hive/claude_launcher"
 require "hive/plan_review/marker_sync"
 require "hive/plan_review/orchestrator"
@@ -112,8 +114,12 @@ module Hive
         )
         # See brainstorm.rb: add-dir narrowed to the task folder so a
         # prompt-injected brainstorm.md cannot reach the project source.
-        ensure_durable_checkpoint!(task)
-        result = spawn_plan_agent(task, cfg, prompt, profile, source_checkout: source_checkout)
+        result = guarded_planner_spawn(task) do
+          ensure_durable_checkpoint!(task)
+          spawn_plan_agent(task, cfg, prompt, profile, source_checkout: source_checkout)
+        end
+        return { commit: "error", status: :error, plan_review: nil } if result == :tampered
+
         marker = Hive::Markers.current(task.state_file)
         adopt_plan_dependency!(task, marker, observation: observation)
         review = start_plan_review(
@@ -125,6 +131,32 @@ module Hive
           commit: action_for(marker.name), status: marker.name,
           plan_review: review&.summary
         }
+      end
+
+      def guarded_planner_spawn(task)
+        # plan.md is the planner's output. Only its operator-owned waiver
+        # must survive verbatim. Recover the whole preimage on a violation.
+        plan = Hive::ArtifactFirewall::Manifest.new(root: task.folder, protected_anchors: %w[plan.md])
+        before = Hive::ArtifactFirewall.capture(plan)
+        expected = Hive::Verify::OptOut.read_file(task.state_file)
+        idea = Hive::ArtifactFirewall::AgentCustody.new(
+          Hive::ArtifactFirewall::Manifest.new(root: task.folder, protected_anchors: %w[idea.md])
+        )
+        begin
+          result = idea.call { yield }
+        ensure
+          changed = Hive::Verify::OptOut.read_file(task.state_file) != expected
+          if changed || idea.report&.tampered?
+            restored = Hive::ArtifactFirewall.validate_and_restore(plan, before)
+            unless restored.valid? || restored.restored?
+              raise Hive::ProtectedFiles::RestoreError, restored.diagnostic
+            end
+            ensure_durable_checkpoint!(task)
+            reason = changed ? "plan_opt_out_tampered" : "plan_tampered"
+            Hive::Markers.set(task.state_file, :error, reason: reason)
+          end
+        end
+        changed || idea.report.tampered? ? :tampered : result
       end
 
       CARRIED_DESCRIPTION_BYTES = 2_000

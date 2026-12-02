@@ -1055,6 +1055,8 @@ module Hive
         # path missing) are intentional terminations — let them through
         # so the existing test contract is preserved.
         raise
+      rescue Hive::Reviewers::Custody::Tampered
+        { commit: "review_error", status: :review_error }
       rescue Hive::ReviewBudget::Refused => e
         if %w[agent_modified_budget unsafe_state].include?(e.reason) && @current_phase != :pre_flight
           Hive::Markers.set(task.state_file, :review_error, phase: @current_phase,
@@ -2278,11 +2280,14 @@ module Hive
         end
         result =
           begin
-            if accepts_deadline
-              adapter.run!(deadline: deadline)
+            invocation = -> { accepts_deadline ? adapter.run!(deadline: deadline) : adapter.run! }
+            if adapter.method(:run!).owner == Hive::Reviewers::Custody::PerAttempt
+              invocation.call
             else
-              adapter.run!
+              Hive::Reviewers::Custody.call(ctx, outputs: [ adapter.output_path, failure_output_path ], &invocation)
             end
+          rescue Hive::Reviewers::Custody::Tampered, Hive::ArtifactFirewall::Error
+            raise
           rescue Hive::AgentError => e
             # A trusted provider transport failure ends the enclosing durable
             # attempt. Converting it into one failed reviewer would allow the

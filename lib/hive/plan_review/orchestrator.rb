@@ -1,3 +1,4 @@
+require "hive/verify/opt_out"
 require "digest"
 require "fileutils"
 require "json"
@@ -1514,6 +1515,9 @@ module Hive
         end
         unless Digest::SHA256.hexdigest(candidate_bytes.b) == record["candidate_plan_digest"]
           raise InvalidRecord, "candidate digest changed before promotion"
+        end
+        unless Hive::Verify::OptOut.read_file(path) == Hive::Verify::OptOut.read_content(candidate_bytes)
+          raise InvalidRecord, "candidate changed operator verify_opt_out before promotion"
         end
         mode = File.stat(path).mode & 0o777
         Hive::AtomicFile.write(path, candidate_bytes, mode:)

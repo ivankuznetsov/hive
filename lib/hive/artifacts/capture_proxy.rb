@@ -30,6 +30,11 @@ module Hive
         @clients = []
         @client_threads = []
         @mutex = Mutex.new
+        @settled = ConditionVariable.new
+        @active = {}
+        @same_origin_errors = []
+        @blocked_third_party_requests = []
+        @quiesced = false
         @closed = false
         @accept_thread = Thread.new { accept_connections }
         @accept_thread.report_on_exception = false
@@ -38,9 +43,35 @@ module Hive
         raise ProxyError, "capture origin proxy is unavailable: #{e.message}"
       end
 
+      def same_origin_errors = @mutex.synchronize { @same_origin_errors.dup }
+      def blocked_third_party_requests = @mutex.synchronize { @blocked_third_party_requests.dup }
+
+      def quiesce_for_restart!
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + READ_TIMEOUT_SECONDS
+        @mutex.synchronize do
+          @quiesced = true
+          until @active.empty?
+            # An upgraded connection may stay open for the entire browser
+            # session. Its completed HTTP handshake can be safely retired.
+            @active.each { |client, upgraded| client.close if upgraded && !client.closed? }
+            remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            raise ProxyError, "active browser requests did not settle" unless remaining.positive?
+            @settled.wait(@mutex, remaining)
+          end
+        end
+      end
+
+      def resume_after_restart!
+        @mutex.synchronize do
+          @quiesced = false
+          @settled.broadcast
+        end
+      end
+
       def close
         @mutex&.synchronize do
           @closed = true
+          @settled&.broadcast
           @server&.close unless @server&.closed?
           @clients&.each { |socket| socket.close unless socket.closed? }
         end
@@ -90,22 +121,51 @@ module Hive
 
       def handle(client)
         upstream = nil
+        responded = false
         head, remainder = read_header(client)
         method, target, version = head.lines.first.to_s.strip.split(" ", 3)
         uri = URI.parse(target.to_s)
-        return reject(client, "403 Forbidden") unless request_allowed?(method, uri, version)
+        unless request_allowed?(method, uri, version)
+          @mutex.synchronize do
+            @blocked_third_party_requests << uri.host if @blocked_third_party_requests.length < MAX_CONNECTIONS
+          end
+          return reject(client, "403 Forbidden")
+        end
+
+        @mutex.synchronize do
+          @settled.wait(@mutex) while @quiesced && !@closed
+          return if @closed
+          @active[client] = false
+        end
+        admitted = true
 
         upstream = Socket.tcp("127.0.0.1", app_port, connect_timeout: READ_TIMEOUT_SECONDS)
         upstream.write(rewrite_request(head, method, uri, version))
         upstream.write(remainder) unless remainder.empty?
-        relay(client, upstream)
+        relay(client, upstream) do |status|
+          responded = true
+          @mutex.synchronize do
+            @same_origin_errors |= [ status ] if (500..599).cover?(status)
+            if status == 101
+              @active[client] = true
+              @settled.broadcast
+            end
+          end
+        end
       rescue URI::InvalidURIError, ProxyError
         reject(client, "400 Bad Request")
       rescue SystemCallError, IOError
-        reject(client, "502 Bad Gateway")
+        if admitted && !responded
+          @mutex.synchronize { @same_origin_errors |= [ 502 ] }
+          reject(client, "502 Bad Gateway")
+        end
       ensure
         upstream&.close unless upstream&.closed?
-        @mutex.synchronize { @clients.delete(client) }
+        @mutex.synchronize do
+          @active.delete(client)
+          @clients.delete(client)
+          @settled.broadcast
+        end
         client.close unless client.closed?
       end
 
@@ -229,6 +289,7 @@ module Hive
               raise ProxyError, "capture proxy response header is oversized" if header_size > MAX_HEADER_BYTES
               next unless boundary
 
+              yield(response_header.lines.first.split[1].to_i) if block_given?
               chunk = rewrite_response(response_header.byteslice(0, header_size)) +
                 response_header.byteslice(header_size..)
               response_header = nil

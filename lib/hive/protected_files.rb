@@ -20,7 +20,7 @@ module Hive
 
     # Files the orchestrator owns; sub-spawns must not modify them.
     ORCHESTRATOR_OWNED = %w[
-      plan.md worktree.yml handoff.yml task.md task-journal.jsonl
+      idea.md plan.md worktree.yml handoff.yml task.md task-journal.jsonl
     ].freeze
 
     # Controller-owned append-only logs, keyed to the sibling flock their

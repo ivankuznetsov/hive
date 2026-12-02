@@ -89,7 +89,6 @@ module Hive
       rescue Hive::Artifacts::OutcomeEvidence::Error, Hive::ArtifactFirewall::Error,
              Hive::Artifacts::BrowserGateway::GatewayError,
              Hive::Artifacts::CaptureMailbox::MailboxError,
-             Hive::Artifacts::ManagedWebServer::ServerError,
              Hive::AgentError, Hive::ConfigError, KeyError => e
         Hive::Markers.set(
           task.state_file, :error,

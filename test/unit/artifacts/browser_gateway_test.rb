@@ -50,6 +50,21 @@ class ArtifactsBrowserGatewayTest < Minitest::Test
     end
   end
 
+  def test_page_errors_are_readable_without_allowing_a_producer_to_clear_them
+    payload = { "success" => true, "data" => { "errors" => [ { "message" => "uncaught problem" } ] } }
+    gateway = Hive::Artifacts::BrowserGateway.new(
+      environment: {}, argv_prefix: [ "agent-browser" ], writable_root: Dir.pwd,
+      origin: "http://capture.invalid", runner: ->(_, argv) {
+        assert_equal %w[agent-browser errors --json], argv
+        [ JSON.generate(payload), "", 0 ]
+      }
+    )
+    assert_equal payload["data"]["errors"], gateway.collect_page_errors!
+    refute gateway.call(%w[errors --clear]).fetch("ok")
+    payload.delete("data")
+    assert_raises(Hive::ConfigError) { gateway.collect_page_errors! }
+  end
+
   def test_overlong_recording_is_rejected_early_and_can_be_replaced
     Dir.mktmpdir("hive-browser-gateway-duration") do |root|
       recording = nil

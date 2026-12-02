@@ -1647,6 +1647,22 @@ class WorkflowPackageRuntimePolicyTest < Minitest::Test
     end
   end
 
+  def test_pi_managed_runtime_exposes_restart_in_place_of_server
+    interface = Hive::AgentSupport::Pi.producer_interface(
+      required_kinds: %w[terminal screenshot], browser: true, verify_runner_active: true
+    )
+    assert_equal "evidence_restart", interface.fetch("restart")
+    refute interface.key?("server")
+    extension = Hive::AgentSupport::Pi::Runtime.evidence_extension(
+      source_root: "/source", task_root: "/task", writable_root: "/task/out",
+      task_relative_write_root: "out", hive_executable: "/bin/hive",
+      browser: true, verify_runner_active: true, restart_timeout_sec: 645
+    )
+    assert_includes extension, 'name: "evidence_restart"'
+    assert_includes extension, '["evidence", "restart", "--json"], signal, 655000'
+    refute_includes extension, 'name: "evidence_server"'
+  end
+
   def test_pi_evidence_actor_rejects_wrong_profile_missing_sandbox_and_unconfined_roots
     wrong = Struct.new(:name).new(:codex)
     error = assert_raises(Hive::ConfigError) do

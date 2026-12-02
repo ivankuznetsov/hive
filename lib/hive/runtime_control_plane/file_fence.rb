@@ -48,13 +48,15 @@ module Hive
       # copy made while it was absent.
       def observe_exclusively
         handle = begin
-          File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK)
+          flags = File::RDONLY | File::NONBLOCK
+          flags |= File::NOFOLLOW if File.const_defined?(:NOFOLLOW)
+          File.open(path, flags)
         rescue Errno::ENOENT
           nil
         end
         if handle
           validate_binding!(handle)
-          raise Busy, "#{@label} is busy" unless handle.flock(File::LOCK_EX | File::LOCK_NB)
+          wait_for_lock!(handle, File::LOCK_EX)
           validate_binding!(handle)
         end
         result = yield
@@ -100,16 +102,7 @@ module Hive
         validate_binding!(handle)
         handle.chmod(0o600)
         operation = requested_mode == :shared ? File::LOCK_SH : File::LOCK_EX
-        deadline = @monotonic_clock.call + @timeout_sec
-        until handle.flock(operation | File::LOCK_NB)
-          if @monotonic_clock.call >= deadline
-            raise Busy.new(
-              "#{@label} remained busy for #{@timeout_sec}s", lock_path: path
-            )
-          end
-          remaining = [ deadline - @monotonic_clock.call, 0.0 ].max
-          @sleeper.call([ 0.05, remaining ].min)
-        end
+        wait_for_lock!(handle, operation)
         validate_binding!(handle)
         @handle = handle
         @mode = requested_mode
@@ -120,6 +113,19 @@ module Hive
       rescue SystemCallError, IOError, ArgumentError, TypeError => error
         handle&.close
         raise Hive::ConfigError, "#{@label} is unavailable (#{error.class}: #{error.message})"
+      end
+
+      def wait_for_lock!(handle, operation)
+        deadline = @monotonic_clock.call + @timeout_sec
+        until handle.flock(operation | File::LOCK_NB)
+          if @monotonic_clock.call >= deadline
+            raise Busy.new(
+              "#{@label} remained busy for #{@timeout_sec}s", lock_path: path
+            )
+          end
+          remaining = [ deadline - @monotonic_clock.call, 0.0 ].max
+          @sleeper.call([ 0.05, remaining ].min)
+        end
       end
 
       def prepare_parent!

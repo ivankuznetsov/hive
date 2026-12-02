@@ -58,6 +58,10 @@ class RuntimeControlPlaneActivationGateTest < Minitest::Test
     end
   end
 
+  def test_doctor_skips_startup_writes
+    assert Hive::RuntimeControlPlane::ActivationGate.strict_no_write_route?(%w[doctor])
+  end
+
   def test_observation_words_inside_another_command_do_not_bypass_activation
     refute Hive::RuntimeControlPlane::ActivationGate.strict_no_write_route?(
       %w[new project workflow validate]

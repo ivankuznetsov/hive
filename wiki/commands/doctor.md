@@ -1,7 +1,7 @@
 ---
 title: hive doctor
 type: command
-source: skills/hive/, lib/hive/commands/doctor.rb, lib/hive/verify/doctor.rb, lib/hive/agent_skills/{inspector,filesystem_inventory}.rb, lib/hive/agent_skills/adapters/openclaw.rb, lib/hive/skill_check.rb
+source: lib/hive/runtime_control_plane/storage_attributes.rb, lib/hive/runtime_control_plane/inspection_snapshot.rb, skills/hive/, lib/hive/commands/doctor.rb, lib/hive/verify/doctor.rb, lib/hive/agent_skills/{inspector,filesystem_inventory}.rb, lib/hive/agent_skills/adapters/openclaw.rb, lib/hive/skill_check.rb
 created: 2026-05-07
 updated: 2026-12-05
 tags: [command, preflight, skills, hive, openclaw, provisioning, verify]
@@ -45,10 +45,11 @@ tool access and the migration procedure, see [runtime storage](runtime.md#runtim
 The independent `runtime/sqlite` row checks database custody, application ID,
 schema, integrity and installation identity. On writable storage doctor checks
 a private temporary copy outside the state root, including an existing WAL/SHM
-pair. The copy checks the writer fence and source identities and is removed
-after inspection. A busy fence, changing source, rollback journal or unpaired
+pair. Doctor waits up to half a second for the writer fence, checks source identities
+and removes the copy after inspection. A busy fence, changing source, rollback journal or unpaired
 sidecar can prevent a consistent inspection. Retry once storage is stable.
-Confirmed read-only mounts use the existing read-only SQLite policy. A storage
+Temporary storage failures report an unavailable inspection. An inaccessible
+source reports the state root that needs attention. Confirmed read-only mounts use the existing read-only SQLite policy. A storage
 warning remains visible alongside a database failure.
 
 The CLI loads the project through the shared `Hive::Config.load` boundary

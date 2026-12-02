@@ -113,10 +113,16 @@ class DoctorStorageAttributesTest < Minitest::Test
     Hive::RuntimeControlPlane::Database.new(path: @path).migrate!.disconnect
     path = @path
     open_file = File.method(:open)
-    { :source => :state_storage_inaccessible, :scratch => :inspection_unavailable }.each do |location, code|
+    cases = [
+      [ :source, Errno::EACCES, :state_storage_inaccessible ],
+      [ :source, Errno::ENOENT, :inspection_unavailable ],
+      [ :source, Errno::EIO, :inspection_unavailable ],
+      [ :scratch, Errno::ENOSPC, :inspection_unavailable ]
+    ]
+    cases.each do |location, failure, code|
       denied = lambda do |file, *args, **kwargs, &block|
-        raise Errno::EACCES if location == :source && file == path
-        raise Errno::ENOSPC if location == :scratch && args.first == "wx"
+        raise failure if location == :source && file == path
+        raise failure if location == :scratch && args.first == "wx"
         open_file.call(file, *args, **kwargs, &block)
       end
       with_replaced_singleton_method(File, :open, denied) do
@@ -125,6 +131,38 @@ class DoctorStorageAttributesTest < Minitest::Test
         end
         assert_equal code, error.code
         refute_includes error.message, "hive-doctor-"
+      end
+    end
+  end
+
+  def test_access_denied_reading_the_copy_reports_temporary_storage_failure
+    Hive::RuntimeControlPlane::Database.new(path: @path).migrate!.disconnect
+    source = @path
+    lstat = File.method(:lstat)
+    deny_copy = lambda do |file|
+      raise Errno::EACCES if file != source && File.basename(file) == File.basename(source)
+      lstat.call(file)
+    end
+    with_replaced_singleton_method(File, :lstat, deny_copy) do
+      error = assert_raises(Hive::RuntimeControlPlane::Unavailable) do
+        Hive::RuntimeControlPlane::Installation.status(state_home: @root, non_creating: true)
+      end
+      assert_equal :inspection_unavailable, error.code
+      assert_includes error.message, "#{@path}: temporary storage unavailable"
+    end
+  end
+
+  def test_inspection_requires_a_temporary_directory_outside_the_state_root
+    Hive::RuntimeControlPlane::Database.new(path: @path).migrate!.disconnect
+    state = @root
+    directory = File.method(:directory?)
+    with_replaced_singleton_method(Dir, :tmpdir, -> { state }) do
+      with_replaced_singleton_method(File, :directory?, ->(dir) { dir != "/tmp" && directory.call(dir) }) do
+        error = assert_raises(Hive::RuntimeControlPlane::Unavailable) do
+          Hive::RuntimeControlPlane::Installation.status(state_home: state, non_creating: true)
+        end
+        assert_equal :inspection_unavailable, error.code
+        assert_includes error.message, "no temporary directory outside the state root"
       end
     end
   end

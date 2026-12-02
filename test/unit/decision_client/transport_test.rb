@@ -56,7 +56,7 @@ class DecisionTransportTest < Minitest::Test
   end
 
   def test_default_factory_preserves_proxy_environment_and_sends_one_verified_post
-    @connection.response = Response.new(parts: [ '{"a":', '1}' ], type: "Application/JSON; charset=utf-8")
+    @connection.response = Response.new(parts: [ '{"a":', "1}" ], type: "Application/JSON; charset=utf-8")
     connection = @connection
     endpoint = []
     factory = ->(host, port) { endpoint.replace([ host, port ]); connection }

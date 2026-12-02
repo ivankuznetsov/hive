@@ -10,7 +10,7 @@ class DecisionReceiptStoreTest < Minitest::Test
   def test_preflight_checks_and_cleans_both_probe_locations
     with_tmp_dir do |dir|
       root = File.join(dir, "receipts")
-      store = Store.new(project_slug: nil, receipt_root: root, logger: ->(_) {})
+      store = Store.new(project_slug: nil, receipt_root: root, logger: ->(_) { })
       links = []
       link = File.method(:link)
       intercept = ->(src, dst) { links << [ src, dst ]; link.call(src, dst) }
@@ -78,7 +78,7 @@ class DecisionReceiptStoreTest < Minitest::Test
         root = Hive::Paths.decision_receipts_root(name, parent)
         levels = Pathname.new(root).ascend.map(&:to_s).take_while { |path| path != parent }.reverse
         with_replaced_singleton_method(Hive::Paths, :state_home, -> { parent }) do
-          store = Store.new(project_slug: name, logger: ->(_) {})
+          store = Store.new(project_slug: name, logger: ->(_) { })
           [ *levels, File.join(root, ".probe"), File.join(root, DIGEST) ].each do |path|
             File.symlink(other, path)
             assert_raises(Store::Unavailable) { store.preflight!(DIGEST) }
@@ -192,9 +192,9 @@ class DecisionReceiptStoreTest < Minitest::Test
   def test_os_path_length_failure_and_invalid_project_override
     with_tmp_dir do |parent|
       with_replaced_singleton_method(Hive::Paths, :state_home, -> { parent }) do
-        store = Store.new(project_slug: "a" * 3000, logger: ->(_) {})
+        store = Store.new(project_slug: "a" * 3000, logger: ->(_) { })
         assert_raises(Errno::ENAMETOOLONG) { store.preflight!(DIGEST) }
-        assert_raises(ArgumentError) { Store.new(project_slug: "", receipt_root: parent, logger: ->(_) {}) }
+        assert_raises(ArgumentError) { Store.new(project_slug: "", receipt_root: parent, logger: ->(_) { }) }
       end
     end
   end

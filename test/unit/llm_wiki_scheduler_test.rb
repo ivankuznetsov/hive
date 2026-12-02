@@ -508,6 +508,7 @@ class LlmWikiSchedulerTest < Minitest::Test
       File.write(File.join(units, Scheduler::PENDING), "earlier intent\n")
       original = historical_service(project)
       [
+        historical_service(project, raw: true).sub("X-HiveManaged=yes", "X-HiveManaged=yes\nX-HivePathEncoding=literal-v1"),
         original.sub(/^WorkingDirectory=.*\n/, ""),
         original.sub(/^WorkingDirectory=.*$/, "\\0\n\\0"),
         original.sub("ConditionFileIsExecutable=/", "ConditionFileIsExecutable=/wrong"),
@@ -552,6 +553,8 @@ class LlmWikiSchedulerTest < Minitest::Test
       FileUtils.mkdir_p(shared)
       record = File.join(shared, "scheduler-service")
       File.write(record, "#{name}\n")
+      indirect_record = File.join(root, "indirect-record")
+      File.write(indirect_record, "#{name}\n")
       [
         [ service, "foreign contents\n" ],
         [ service, historical_service(project).sub(" --project /", " --project /wrong") ],
@@ -560,11 +563,13 @@ class LlmWikiSchedulerTest < Minitest::Test
         [ link, "regular file" ],
         [ link, :foreign_link ],
         [ link, :dangling ],
-        [ record, "unrelated.service\n" ]
+        [ record, "unrelated.service\n" ],
+        [ record, :indirect_record ]
       ].each do |path, contents|
         case contents
         when :foreign_link then File.symlink(record, path)
         when :dangling then File.symlink("../#{File.basename(timer)}", path)
+        when :indirect_record then File.symlink(indirect_record, path)
         else File.binwrite(path, contents)
         end
         before = snapshot_scheduler(root)
@@ -597,6 +602,42 @@ class LlmWikiSchedulerTest < Minitest::Test
       before = snapshot_scheduler(root)
       Scheduler.install(project)
       assert_equal before, snapshot_scheduler(root)
+    end
+  end
+
+  def test_reconcile_preserves_legacy_service_when_shared_runner_cannot_be_read
+    with_scheduler_sandbox do |root, units, calls|
+      project = File.join(root, "project")
+      seed_project(project)
+      write_legacy_unit(units, service_for(project), project)
+      runner = File.join(project, ".git/llm-wiki/post-commit-refresh.sh")
+      FileUtils.mkdir_p(File.dirname(runner))
+      File.write(runner, "existing runner\n")
+      before = snapshot_scheduler(root)
+      binread = File.method(:binread)
+      unreadable_runner = lambda do |path|
+        raise Errno::EACCES, path if path == runner
+
+        binread.call(path)
+      end
+      with_replaced_singleton_method(File, :binread, unreadable_runner) { Scheduler.reconcile_existing! }
+      assert_equal before, snapshot_scheduler(root)
+      assert_empty calls
+    end
+  end
+
+  def test_reconcile_preserves_orphan_timer_when_its_enablement_link_cannot_be_read
+    with_scheduler_sandbox do |root, units, calls|
+      name = service_for(File.join(root, "project"))
+      _, timer, link = Scheduler.unit_paths(units, name)
+      File.write(timer, Scheduler.systemd_timer(name))
+      File.symlink("../#{File.basename(timer)}", link)
+      before = snapshot_scheduler(root)
+      with_replaced_singleton_method(File, :readlink, ->(path) { raise Errno::EACCES, path }) do
+        Scheduler.reconcile_existing!
+      end
+      assert_equal before, snapshot_scheduler(root)
+      assert_empty calls
     end
   end
 

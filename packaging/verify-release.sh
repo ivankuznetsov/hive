@@ -734,7 +734,7 @@ do
   # silently fails to flag early leaks because $PREFIX's own mtime
   # advances as the script writes child files into it.
   if [[ -e "$path" ]]; then
-    if find "$path" -newer "$START_MARKER" -print -quit 2>/dev/null | grep -q .; then
+    if grep -q . < <(find "$path" -newer "$START_MARKER" -print -quit 2>/dev/null); then
       LEAKS+=("$path")
     fi
   fi

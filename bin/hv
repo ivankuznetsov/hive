@@ -121,6 +121,7 @@ candidates=(
   "/usr/local/bin/hive"
 )
 
+selected_candidate=""
 invalid_candidates=()
 
 for candidate in "${candidates[@]}"; do
@@ -141,16 +142,21 @@ for candidate in "${candidates[@]}"; do
     continue
   fi
 
-  exec "$candidate" "$@"
+  selected_candidate="$candidate"
+  break
 done
 
-if [[ "${#invalid_candidates[@]}" -gt 0 ]]; then
-  echo "hv: hive candidate(s) were found but did not report a supported bare semantic version:" >&2
-  for invalid_candidate in "${invalid_candidates[@]}"; do
-    echo "hv:   $invalid_candidate" >&2
-  done
+if [[ -z "$selected_candidate" ]]; then
+  if [[ "${#invalid_candidates[@]}" -gt 0 ]]; then
+    echo "hv: hive candidate(s) were found but did not report a supported bare semantic version:" >&2
+    for invalid_candidate in "${invalid_candidates[@]}"; do
+      echo "hv:   $invalid_candidate" >&2
+    done
+  fi
+  echo "hv: hive binary not found in ${xdg_bin_home:-<unset XDG_BIN_HOME/HOME>}, ${HOMEBREW_PREFIX:-/opt/homebrew}/bin, or /usr/local/bin" >&2
+  echo "hv: set HIVE_BIN_OVERRIDE=<path> to point at a custom install location" >&2
+  echo "hv: install with 'brew install ivankuznetsov/hive/hive', 'yay -S hive-bin', or the pinned install.sh from install.md" >&2
+  exit 127
 fi
-echo "hv: hive binary not found in ${xdg_bin_home:-<unset XDG_BIN_HOME/HOME>}, ${HOMEBREW_PREFIX:-/opt/homebrew}/bin, or /usr/local/bin" >&2
-echo "hv: set HIVE_BIN_OVERRIDE=<path> to point at a custom install location" >&2
-echo "hv: install with 'brew install ivankuznetsov/hive/hive', 'yay -S hive-bin', or the pinned install.sh from install.md" >&2
-exit 127
+
+exec "$selected_candidate" "$@"

@@ -168,7 +168,7 @@ fi
 # 4. doctor runs (tolerate non-zero in a CI sandbox lacking LLM CLIs/skills;
 #    a crash lacks the signature report header).
 doctor_out="$("$HIVE_BIN" doctor 2>&1 || true)"
-if printf '%s\n' "$doctor_out" | grep -qE '^stage[[:space:]]+agent[[:space:]]+skill[[:space:]]+status' \
+if grep -qE '^stage[[:space:]]+agent[[:space:]]+skill[[:space:]]+status' <<<"$doctor_out" \
    || "$HIVE_BIN" doctor >/dev/null 2>&1; then
   ok "doctor produced its report"
 else
@@ -187,7 +187,7 @@ if "$HIVE_BIN" init "$project" >/dev/null 2>&1; then ok "hive init exited 0"; el
 if [[ -d "$project/.hive-state/stages/1-inbox" ]]; then ok ".hive-state/stages/1-inbox created"; else fail "init did not scaffold .hive-state"; fi
 if "$HIVE_BIN" new "$(basename "$project")" "channel verify smoke" >/dev/null 2>&1; then ok "hive new exited 0"; else fail "hive new failed"; fi
 status_json="$("$HIVE_BIN" status --json 2>/dev/null || true)"
-if printf '%s' "$status_json" | grep -q '"schema":"hive-running-status"'; then
+if grep -q '"schema":"hive-running-status"' <<<"$status_json"; then
   ok "status --json emits hive-running-status envelope"
 else
   fail "status --json did not emit a hive-running-status envelope"

@@ -12,6 +12,13 @@ module Hive
     NETWORK_TIMEOUT_SEC = 60
     POLL_INTERVAL_SEC = 0.05
     CHECK_ANNOTATIONS_MAX_BYTES = 64 * 1024
+    FAILING_CHECK_CONCLUSIONS = %w[
+      FAILURE
+      TIMED_OUT
+      CANCELLED
+      ACTION_REQUIRED
+      STARTUP_FAILURE
+    ].freeze
 
     # Leading YAML frontmatter block of a hive-authored pr.md. Capture group
     # 1 is the YAML body (used by #pr_frontmatter); #pr_body strips the whole
@@ -798,8 +805,10 @@ module Hive
         conclusion = entry["conclusion"].to_s.upcase
         status = entry["status"].to_s.upcase
         state = entry["state"].to_s.upcase
-        conclusion == "FAILURE" || conclusion == "TIMED_OUT" ||
-          conclusion == "CANCELLED" || status == "FAILURE" || state == "FAILURE"
+        FAILING_CHECK_CONCLUSIONS.include?(conclusion) ||
+          status == "FAILURE" ||
+          state == "FAILURE" ||
+          state == "ERROR"
       end
     end
 

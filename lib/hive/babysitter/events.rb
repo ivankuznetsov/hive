@@ -14,6 +14,7 @@ module Hive
         force-push
         pr-comment
         label-apply
+        label-remove
         give-up
         dry_run
       ].freeze
@@ -21,6 +22,7 @@ module Hive
       OUTCOMES = %w[
         success
         failure
+        unchanged
         conflict
         timeout
         budget_exhausted

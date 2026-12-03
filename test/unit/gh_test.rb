@@ -830,6 +830,19 @@ class GhUnitTest < Minitest::Test
     end
   end
 
+  def test_pr_state_returns_state_and_rejects_non_hash
+    status = Hive::Gh::CommandStatus.new(exitstatus: 0)
+    with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_args, **_kwargs) { [ '{"state":"MERGED"}', "", status ] }) do
+      assert_equal "MERGED", Hive::Gh.pr_state("https://example.com/pr/42")
+    end
+    with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_args, **_kwargs) { [ "[]", "", status ] }) do
+      err = assert_raises(Hive::GhError) { Hive::Gh.pr_state("https://example.com/pr/42") }
+      assert_match(/expected Hash/, err.message)
+    end
+    assert_equal({ "host" => "github.com", "repository" => "acme/demo" },
+                 Hive::Gh.repository_identity_from_remote("git@github.com:acme/demo.git"))
+  end
+
   # --- push_branch returns PushResult, push_branch! hard-fails ---------
 
   def test_push_branch_returns_push_result_on_failure
@@ -1717,6 +1730,40 @@ def test_failing_job_logs_support_check_urls_and_legacy_status_contexts
     assert_includes logs.last.fetch("log"), "no job id available"
   end
   assert calls.any? { |cmd| cmd.include?("--job") && cmd.include?("12345") }
+end
+
+def test_failing_jobs_from_rollup_includes_action_required_and_startup_failure
+  rollup = {
+    "statusCheckRollup" => [
+      { "name" => "unit", "databaseId" => 11, "conclusion" => "FAILURE" },
+      { "name" => "slow", "databaseId" => 12, "conclusion" => "TIMED_OUT" },
+      { "name" => "cancelled", "databaseId" => 13, "conclusion" => "CANCELLED" },
+      { "name" => "approval-gate", "databaseId" => 14, "conclusion" => "ACTION_REQUIRED" },
+      { "name" => "broken-yaml", "databaseId" => 15, "conclusion" => "STARTUP_FAILURE" },
+      { "name" => "status-fail", "databaseId" => 16, "status" => "FAILURE" },
+      { "context" => "legacy-fail", "state" => "FAILURE" },
+      { "context" => "legacy-error", "state" => "ERROR" },
+      { "name" => "ok", "databaseId" => 17, "conclusion" => "SUCCESS" },
+      "non-hash"
+    ]
+  }
+
+  failing = Hive::Gh.failing_jobs_from_rollup(rollup)
+  assert_equal %w[unit slow cancelled approval-gate broken-yaml status-fail legacy-fail legacy-error],
+               failing.map { |entry| entry["name"] || entry["context"] }
+
+  status = Hive::Gh::CommandStatus.new(exitstatus: 0)
+  action_rollup = {
+    "statusCheckRollup" => [
+      { "name" => "approval-gate", "databaseId" => 14, "conclusion" => "ACTION_REQUIRED" },
+      { "name" => "broken-yaml", "databaseId" => 15, "conclusion" => "STARTUP_FAILURE" }
+    ]
+  }
+  with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ "workflow error", "", status ] }) do
+    logs = Hive::Gh.failing_jobs_with_logs("/tmp/repo", action_rollup, byte_cap: 1024)
+    assert_equal %w[approval-gate broken-yaml], logs.map { |entry| entry.fetch("name") }
+    assert_equal [ 14, 15 ], logs.map { |entry| entry.fetch("job_id") }
+  end
 end
 
 def test_push_branch_rejects_conflicting_or_invalid_exact_leases

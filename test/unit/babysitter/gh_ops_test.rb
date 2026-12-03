@@ -235,8 +235,391 @@ class BabysitterGhOpsTest < Minitest::Test
     with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_kwargs) { called = true }) do
       result = Hive::Babysitter::GhOps.post_pr_comment("/tmp/wt", 42, "body", cfg: {}, dry_run: true)
       assert result.success?
+      assert_equal :dry_run, result.action
     end
     refute called
+  end
+
+  def test_viewer_login_resolves_caches_and_fails_closed
+    ok = Hive::Gh::CommandStatus.new(exitstatus: 0)
+    bad = Hive::Gh::CommandStatus.new(exitstatus: 1)
+    identity = { "host" => "ghe.example.test", "repository" => "acme/demo" }
+    calls = []
+    cache = {}
+
+    with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { identity }) do
+      with_replaced_singleton_method(Hive::Gh, :capture3, lambda { |*cmd, **kwargs|
+        calls << [ cmd, kwargs ]
+        [ "hive-bot\n", "", ok ]
+      }) do
+        assert_equal "hive-bot", Hive::Babysitter::GhOps.viewer_login(repo_root: "/tmp/wt", cfg: {}, cache: cache)
+        assert_equal "hive-bot", Hive::Babysitter::GhOps.viewer_login(repo_root: "/tmp/wt", cfg: {}, cache: cache)
+      end
+    end
+
+    assert_equal 1, calls.size, "cached viewer_login must not re-query gh api user"
+    assert_equal [ "gh", "api", "--hostname", "ghe.example.test", "user", "--jq", ".login // \"\"" ], calls.first.first
+    assert_equal Hive::Babysitter::GhOps::VIEWER_LOGIN_MAX_BYTES, calls.first.last.fetch(:max_stdout_bytes)
+
+    with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ "", "auth failed", bad ] }) do
+      error = assert_raises(Hive::GhError) do
+        Hive::Babysitter::GhOps.viewer_login(repo_root: "/tmp/wt", host: "github.com", cfg: {})
+      end
+      assert_includes error.message, "auth failed"
+    end
+
+    [ "   \n", "null\n", "bad user\n", "\xFF\xFE\n".b ].each do |invalid|
+      with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ invalid, "", ok ] }) do
+        assert_raises(Hive::GhError) do
+          Hive::Babysitter::GhOps.viewer_login(repo_root: "/tmp/wt", host: "github.com", cfg: {})
+        end
+      end
+    end
+  end
+
+  def test_find_status_comment_paginates_ignores_spoofed_logins_and_prefers_v1_over_legacy
+    ok = Hive::Gh::CommandStatus.new(exitstatus: 0)
+    identity = { "host" => "github.com", "repository" => "acme/demo" }
+    pr = { "number" => 42, "headRefName" => "feat", "baseRefName" => "main", "headRefOid" => "a" * 40 }
+    status = { "mergeable" => "MERGEABLE", "statusCheckRollup" => [ { "name" => "ci", "conclusion" => "FAILURE" } ] }
+    v1_older = Hive::Babysitter::CommentCard.render_fork_pr(pr: pr, status: status, now: Time.utc(2026, 11, 27, 8, 0, 0))
+    v1_newer = Hive::Babysitter::CommentCard.render_fork_pr(pr: pr, status: status, now: Time.utc(2026, 11, 27, 9, 0, 0))
+    legacy = "old give up\n\n<!-- hive-babysitter:give-up:2026-10-01T12:00:00Z -->"
+
+    page1 = (1..100).map { |i| { "id" => i, "login" => "other", "body" => "noise #{i}" } }
+    page1[10] = { "id" => 11, "login" => "Hive-Bot", "body" => legacy }
+    page2 = [
+      { "id" => 101, "login" => "hive-bot", "body" => v1_older },
+      { "id" => 102, "login" => "hive-bot", "body" => v1_newer },
+      { "id" => 103, "login" => "attacker", "body" => v1_newer },
+      { "id" => 104, "login" => nil, "body" => v1_newer },
+      { "id" => 0, "login" => "hive-bot", "body" => v1_newer }
+    ]
+    paginated_stdout = "#{JSON.generate(page1)}\n\n#{JSON.generate(page2)}\n"
+
+    captured_cmd = nil
+    captured_kwargs = nil
+    with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { identity }) do
+      with_replaced_singleton_method(Hive::Gh, :capture3, lambda { |*cmd, **kwargs|
+        if cmd.include?("user")
+          [ "hive-bot\n", "", ok ]
+        else
+          captured_cmd = cmd
+          captured_kwargs = kwargs
+          [ paginated_stdout, "", ok ]
+        end
+      }) do
+        found = Hive::Babysitter::GhOps.find_status_comment(repo_root: "/tmp/wt", pr_number: 42, cfg: {})
+        assert_equal 102, found.fetch(:id)
+        assert_equal false, found.fetch(:legacy)
+        assert_equal v1_newer, found.fetch(:body)
+      end
+    end
+
+    assert_includes captured_cmd, "--paginate"
+    assert_includes captured_cmd, "repos/acme/demo/issues/42/comments?per_page=100"
+    assert_equal Hive::Babysitter::GhOps::COMMENTS_MAX_BYTES, captured_kwargs.fetch(:max_stdout_bytes)
+
+    # Falls back to latest viewer-owned legacy comment when no v=1 card exists;
+    # ignores spoofed v=1 card from attacker.
+    legacy_only = [
+      { "id" => 20, "login" => "hive-bot", "body" => legacy },
+      { "id" => 21, "login" => "attacker", "body" => v1_newer },
+      { "id" => 22, "login" => "attacker", "body" => legacy }
+    ]
+    with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { identity }) do
+      with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ JSON.generate(legacy_only), "", ok ] }) do
+        found = Hive::Babysitter::GhOps.find_status_comment(
+          repo_root: "/tmp/wt", pr_number: 42, cfg: {}, viewer_login: "hive-bot"
+        )
+        assert_equal 20, found.fetch(:id)
+        assert_equal true, found.fetch(:legacy)
+      end
+    end
+
+    # Empty stdout returns nil.
+    with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { identity }) do
+      with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ "", "", ok ] }) do
+        assert_nil Hive::Babysitter::GhOps.find_status_comment(
+          repo_root: "/tmp/wt", pr_number: 42, cfg: {}, viewer_login: "hive-bot"
+        )
+      end
+    end
+
+    # Pretty-printed multi-page JSON (e.g., GH_FORCE_TTY) with nested brackets,
+    # escaped quotes/backslashes, and multi-byte UTF-8 parses cleanly.
+    pretty_page1 = JSON.pretty_generate([
+      { "id" => 1, "login" => "other", "body" => "brackets ] [ \"quoted\" \\\\ \u{1F7E2}" }
+    ])
+    pretty_page2 = JSON.pretty_generate([
+      { "id" => 205, "login" => "hive-bot", "body" => v1_newer }
+    ])
+    with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { identity }) do
+      with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ "#{pretty_page1}\n#{pretty_page2}\n", "", ok ] }) do
+        found = Hive::Babysitter::GhOps.find_status_comment(
+          repo_root: "/tmp/wt", pr_number: 42, cfg: {}, viewer_login: "hive-bot".b
+        )
+        assert_equal 205, found.fetch(:id)
+      end
+    end
+  end
+
+  def test_find_status_comment_fails_closed_on_errors_and_invalid_payloads
+    ok = Hive::Gh::CommandStatus.new(exitstatus: 0)
+    bad = Hive::Gh::CommandStatus.new(exitstatus: 1)
+    identity = { "host" => "github.com", "repository" => "acme/demo" }
+
+    assert_raises(Hive::GhError) do
+      Hive::Babysitter::GhOps.find_status_comment(repo_root: "/tmp/wt", pr_number: 0, cfg: {})
+    end
+    assert_raises(Hive::GhError) do
+      Hive::Babysitter::GhOps.find_status_comment(repo_root: "/tmp/wt", pr_number: "42/evil", cfg: {})
+    end
+
+    with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { identity }) do
+      [ "  ", "null" ].each do |bad_login|
+        assert_raises(Hive::GhError) do
+          Hive::Babysitter::GhOps.find_status_comment(repo_root: "/tmp/wt", pr_number: 42, cfg: {}, viewer_login: bad_login)
+        end
+      end
+
+      with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ "", "rate limited", bad ] }) do
+        assert_raises(Hive::GhError) do
+          Hive::Babysitter::GhOps.find_status_comment(repo_root: "/tmp/wt", pr_number: 42, cfg: {}, viewer_login: "hive-bot")
+        end
+      end
+
+      [ "not json", "{\"message\":\"Not Found\"}", "[1, 2]", "[{\"id\":1", "[invalid]" ].each do |payload|
+        with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ payload, "", ok ] }) do
+          assert_raises(Hive::GhError) do
+            Hive::Babysitter::GhOps.find_status_comment(repo_root: "/tmp/wt", pr_number: 42, cfg: {}, viewer_login: "hive-bot")
+          end
+        end
+      end
+    end
+  end
+
+  def test_upsert_pr_comment_posts_new_via_0600_tempfile_and_unlinks
+    ok = Hive::Gh::CommandStatus.new(exitstatus: 0)
+    identity = { "host" => "github.com", "repository" => "acme/demo" }
+    pr = { "number" => 42, "headRefName" => "feat", "baseRefName" => "main", "headRefOid" => "a" * 40 }
+    status = { "mergeable" => "MERGEABLE", "statusCheckRollup" => [ { "name" => "ci", "conclusion" => "FAILURE" } ] }
+    body = Hive::Babysitter::CommentCard.render_fork_pr(pr: pr, status: status, now: Time.utc(2026, 11, 27, 9, 0, 0))
+
+    post_cmd = nil
+    tempfile_path = nil
+    tempfile_mode = nil
+    tempfile_content = nil
+
+    with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { identity }) do
+      with_replaced_singleton_method(Hive::Gh, :capture3, lambda { |*cmd, **_k|
+        if cmd.include?("user")
+          [ "hive-bot\n", "", ok ]
+        elsif cmd.include?("--paginate")
+          # Spoofed comment from another login must be ignored; POST new instead of PATCH.
+          [ JSON.generate([ { "id" => 99, "login" => "attacker", "body" => body } ]), "", ok ]
+        else
+          post_cmd = cmd
+          field_arg = cmd.last
+          tempfile_path = field_arg.delete_prefix("body=@")
+          tempfile_mode = File.stat(tempfile_path).mode & 0o777
+          tempfile_content = File.read(tempfile_path)
+          [ '{"id":555}', "", ok ]
+        end
+      }) do
+        res = Hive::Babysitter::GhOps.upsert_pr_comment(
+          repo_root: "/tmp/wt", pr_number: 42, body: body, cfg: {}, dry_run: false
+        )
+        assert res.success?
+        assert_equal :created, res.action
+        assert_equal 555, res.comment_id
+        refute res.unchanged?
+      end
+    end
+
+    assert_equal [ "gh", "api", "--hostname", "github.com", "-X", "POST", "repos/acme/demo/issues/42/comments", "-F", "body=@#{tempfile_path}" ],
+                 post_cmd
+    refute_includes post_cmd, "--body"
+    assert_equal 0o600, tempfile_mode
+    assert_equal body, tempfile_content
+    refute File.exist?(tempfile_path), "comment body tempfile must be unlinked after gh api returns"
+  end
+
+  def test_upsert_pr_comment_skips_unchanged_patches_changed_and_upgrades_legacy
+    ok = Hive::Gh::CommandStatus.new(exitstatus: 0)
+    bad = Hive::Gh::CommandStatus.new(exitstatus: 1)
+    identity = { "host" => "github.com", "repository" => "acme/demo" }
+    pr = { "number" => 42, "headRefName" => "feat", "baseRefName" => "main", "headRefOid" => "a" * 40 }
+    status = { "mergeable" => "MERGEABLE", "statusCheckRollup" => [ { "name" => "ci", "conclusion" => "FAILURE" } ] }
+    card_t1 = Hive::Babysitter::CommentCard.render_fork_pr(pr: pr, status: status, now: Time.utc(2026, 11, 27, 9, 0, 0))
+    card_t2 = Hive::Babysitter::CommentCard.render_fork_pr(pr: pr, status: status, now: Time.utc(2026, 11, 27, 10, 0, 0))
+    resolved = Hive::Babysitter::CommentCard.render_resolved(pr: pr, status: status, now: Time.utc(2026, 11, 27, 11, 0, 0))
+    legacy = "old give up\n\n<!-- hive-babysitter:give-up:2026-10-01T12:00:00Z -->"
+
+    # 1. Unchanged head/verdict/content_hash short-circuits with ZERO write calls.
+    write_calls = []
+    with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { identity }) do
+      with_replaced_singleton_method(Hive::Gh, :capture3, lambda { |*cmd, **_k|
+        if cmd.include?("--paginate")
+          [ JSON.generate([ { "id" => 77, "login" => "hive-bot", "body" => card_t1 } ]), "", ok ]
+        else
+          write_calls << cmd
+          [ "", "", ok ]
+        end
+      }) do
+        res = Hive::Babysitter::GhOps.upsert_pr_comment(
+          repo_root: "/tmp/wt", pr_number: 42, body: card_t2, cfg: {}, viewer_login: "hive-bot"
+        )
+        assert res.success?
+        assert res.unchanged?
+        assert_equal 77, res.comment_id
+      end
+    end
+    assert_empty write_calls
+
+    # 1b. Pre-fetched unchanged existing_comment short-circuits BEFORE repository_identity!
+    with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { flunk "must not resolve identity on unchanged card" }) do
+      res = Hive::Babysitter::GhOps.upsert_pr_comment(
+        repo_root: "/tmp/wt", pr_number: 42, body: card_t2, cfg: {},
+        existing_comment: { id: 77, login: "hive-bot", body: card_t1, legacy: false }
+      )
+      assert res.success?
+      assert res.unchanged?
+      assert_equal 77, res.comment_id
+    end
+
+    # 2. Changed verdict PATCHes existing comment in place (also exercises pre-fetched existing_comment).
+    patch_cmds = []
+    with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { identity }) do
+      with_replaced_singleton_method(Hive::Gh, :capture3, lambda { |*cmd, **_k|
+        patch_cmds << cmd
+        [ "not-json-ok", "", ok ]
+      }) do
+        res = Hive::Babysitter::GhOps.upsert_pr_comment(
+          repo_root: "/tmp/wt", pr_number: 42, body: resolved, cfg: {},
+          existing_comment: { id: 77, login: "hive-bot", body: card_t1, legacy: false }
+        )
+        assert res.success?
+        assert_equal :updated, res.action
+        assert_equal 77, res.comment_id
+      end
+    end
+    assert_equal 1, patch_cmds.size
+    assert_includes patch_cmds.first, "PATCH"
+    assert_includes patch_cmds.first, "repos/acme/demo/issues/comments/77"
+
+    # 3. Legacy give-up comment upgrades in place via PATCH.
+    legacy_patch = nil
+    with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { identity }) do
+      with_replaced_singleton_method(Hive::Gh, :capture3, lambda { |*cmd, **_k|
+        if cmd.include?("--paginate")
+          [ JSON.generate([ { "id" => 88, "login" => "hive-bot", "body" => legacy } ]), "", ok ]
+        else
+          legacy_patch = cmd
+          [ '{"id":88}', "", ok ]
+        end
+      }) do
+        res = Hive::Babysitter::GhOps.upsert_pr_comment(
+          repo_root: "/tmp/wt", pr_number: 42, body: card_t1, cfg: {}, viewer_login: "hive-bot"
+        )
+        assert res.success?
+        assert_equal :updated, res.action
+        assert_equal 88, res.comment_id
+      end
+    end
+    assert_includes legacy_patch, "PATCH"
+    assert_includes legacy_patch, "repos/acme/demo/issues/comments/88"
+
+    # 4. Non-JSON POST stdout returns nil comment_id cleanly, non-zero exit returns :failed,
+    # and GhError fails closed without POSTing.
+    with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { identity }) do
+      with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ "plain-ok", "", ok ] }) do
+        res = Hive::Babysitter::GhOps.upsert_pr_comment(
+          repo_root: "/tmp/wt", pr_number: 42, body: card_t1, cfg: {}, existing_comment: nil
+        )
+        assert res.success?
+        assert_nil res.comment_id
+      end
+
+      with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ "", "forbidden", bad ] }) do
+        res = Hive::Babysitter::GhOps.upsert_pr_comment(
+          repo_root: "/tmp/wt", pr_number: 42, body: card_t1, cfg: {}, existing_comment: nil
+        )
+        refute res.success?
+        assert_equal :failed, res.action
+        assert_equal "forbidden", res.stderr
+      end
+    end
+
+    with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { raise Hive::GhError, "no origin" }) do
+      res = Hive::Babysitter::GhOps.upsert_pr_comment(repo_root: "/tmp/wt", pr_number: 42, body: card_t1, cfg: {})
+      refute res.success?
+      assert_equal :failed, res.action
+      assert_includes res.stderr, "no origin"
+    end
+  end
+
+  def test_remove_label_handles_dry_run_success_404_and_errors
+    ok = Hive::Gh::CommandStatus.new(exitstatus: 0)
+    bad = Hive::Gh::CommandStatus.new(exitstatus: 1)
+    identity = { "host" => "github.com", "repository" => "acme/demo" }
+
+    called = false
+    with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_a, **_k) { called = true }) do
+      res = Hive::Babysitter::GhOps.remove_label(
+        repo_root: "/tmp/wt", pr_number: 42, label: Hive::Babysitter::GhOps::GIVE_UP_LABEL, cfg: {}, dry_run: true
+      )
+      assert res.success?
+    end
+    refute called
+
+    empty_res = Hive::Babysitter::GhOps.remove_label(repo_root: "/tmp/wt", pr_number: 42, label: "  ", cfg: {})
+    refute empty_res.success?
+
+    captured_cmd = nil
+    with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { identity }) do
+      with_replaced_singleton_method(Hive::Gh, :capture3, lambda { |*cmd, **_k|
+        captured_cmd = cmd
+        [ "[]", "", ok ]
+      }) do
+        res = Hive::Babysitter::GhOps.remove_label(
+          repo_root: "/tmp/wt", pr_number: 42, label: Hive::Babysitter::GhOps::GIVE_UP_LABEL, cfg: {}
+        )
+        assert res.success?
+      end
+    end
+    assert_equal [
+      "gh", "api", "--hostname", "github.com", "-X", "DELETE",
+      "repos/acme/demo/issues/42/labels/babysitter%2Fneeds-human"
+    ], captured_cmd
+
+    with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { identity }) do
+      with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ "", "gh: Label does not exist (HTTP 404)", bad ] }) do
+        res = Hive::Babysitter::GhOps.remove_label(
+          repo_root: "/tmp/wt", pr_number: 42, label: Hive::Babysitter::GhOps::GIVE_UP_LABEL, cfg: {}
+        )
+        assert res.success?
+        assert_equal "label not present", res.stdout
+      end
+
+      [ "HTTP 403 Forbidden", "ssh: host not found", "gh: command not found" ].each do |error_output|
+        with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ "", error_output, bad ] }) do
+          res = Hive::Babysitter::GhOps.remove_label(
+            repo_root: "/tmp/wt", pr_number: 42, label: Hive::Babysitter::GhOps::GIVE_UP_LABEL, cfg: {}
+          )
+          refute res.success?, "must not swallow non-404 error as label-not-present: #{error_output.inspect}"
+          assert_includes res.stderr, error_output
+        end
+      end
+    end
+
+    with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { raise Hive::GhError, "offline" }) do
+      res = Hive::Babysitter::GhOps.remove_label(
+        repo_root: "/tmp/wt", pr_number: 42, label: Hive::Babysitter::GhOps::GIVE_UP_LABEL, cfg: {}
+      )
+      refute res.success?
+      assert_includes res.stderr, "offline"
+    end
   end
 
   PUSH_URL = "https://github.com/o/r.git".freeze

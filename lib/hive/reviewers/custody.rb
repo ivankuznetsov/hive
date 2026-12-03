@@ -1,6 +1,7 @@
 require "fileutils"
 require "hive/artifact_firewall"
 require "hive/markers"
+require "hive/stages/review/unrun_high"
 
 module Hive
   module Reviewers
@@ -40,7 +41,7 @@ module Hive
         end
         window = @mutex.synchronize do
           output_snapshot = Hive::ArtifactFirewall.capture(output_manifest)
-          current = @windows[root] ||= new_window(root)
+          current = @windows[root] ||= new_window(root, ctx)
           current.outputs << [ output_manifest, output_snapshot ]
           current.active += 1
           current
@@ -54,9 +55,9 @@ module Hive
         end
       end
 
-      def new_window(root)
+      def new_window(root, ctx)
         manifest = Hive::ArtifactFirewall::Manifest.new(
-          root: root, protected_anchors: Hive::ProtectedFiles::ORCHESTRATOR_OWNED
+          root: root, protected_anchors: Hive::ProtectedFiles::ORCHESTRATOR_OWNED + Hive::Stages::Review::UnrunHigh.anchors(ctx)
         )
         Window.new(manifest, Hive::ArtifactFirewall.capture(manifest), 0, ConditionVariable.new, [])
       end

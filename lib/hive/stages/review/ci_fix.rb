@@ -4,6 +4,7 @@ require "shellwords"
 require "digest"
 require "hive/agent_limit"
 require "hive/artifact_firewall"
+require "hive/stages/review/unrun_high"
 require "hive/output_pulse"
 require "hive/project_command_environment"
 require "hive/agent_profiles"
@@ -167,7 +168,7 @@ module Hive
             )
             custody_manifest = Hive::ArtifactFirewall::Manifest.new(
               root: ctx.task_folder,
-              protected_anchors: PROTECTED_FILES,
+              protected_anchors: PROTECTED_FILES + UnrunHigh.anchors(ctx),
               permitted_writable_roots: [ ctx.task_folder, ctx.worktree_path ]
             )
             agent_custody = Hive::ArtifactFirewall::AgentCustody.new(custody_manifest)
@@ -475,7 +476,7 @@ module Hive
           agent_custody = Hive::ArtifactFirewall::AgentCustody.new(
             Hive::ArtifactFirewall::Manifest.new(
               root: ctx.task_folder,
-              protected_anchors: PROTECTED_FILES,
+              protected_anchors: PROTECTED_FILES + UnrunHigh.anchors(ctx),
               permitted_writable_roots: [ ctx.task_folder, ctx.worktree_path ]
             )
           )

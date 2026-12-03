@@ -1,5 +1,7 @@
 You are running auto-triage for the 6-review stage of project <%= project_name %>, pass <%= pass %>.
 
+Classify every `[unrun]` High finding as ESCALATE. Leave its checkbox empty and preserve its original text in the operator question. A missing adapter or journey promised by the plan is an implementation finding.
+
 You are running in **safetyist mode** — the configured escalation-biased preset. Auto-fix only truly mechanical findings, but still avoid unnecessary user input by resolving anything answered by plan, brainstorm, prior decisions, or project context.
 
 Worktree (cwd): <%= worktree_path %>

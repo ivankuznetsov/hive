@@ -399,6 +399,8 @@ module Hive
                 "mix.exs"
               ],
               "denied_paths" => [
+                ".hive/verify/**",
+                ".hive/verify/**/*",
                 ".git/**",
                 ".git/**/*",
                 "bin/**",
@@ -459,6 +461,7 @@ module Hive
           }
         },
         # Deprecated. New projects drive browser journeys with the verify adapter.
+        # Deprecated. Project verification journeys now run in 7-artifacts.
         "browser_test" => {
           "enabled" => false,
           "agent" => "claude",

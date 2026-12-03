@@ -1,3 +1,5 @@
+require "rbconfig"
+
 module Hive
   module E2E
     module Paths
@@ -9,6 +11,11 @@ module Hive
 
       def lib_dir
         File.join(repo_root, "lib")
+      end
+
+      def hive_command(args)
+        boot = ENV.fetch("HIVE_TEST_STORAGE_BOOT") { File.join(repo_root, "test/support/non_btrfs_storage.rb") }
+        [ RbConfig.ruby, "-I#{lib_dir}", "-r", boot, hive_bin, *args ]
       end
 
       def hive_bin

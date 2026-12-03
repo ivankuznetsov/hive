@@ -7,7 +7,10 @@ class RuntimeControlPlaneQuiescenceUpgradeTest < Minitest::Test
   NOW = "2026-09-25T12:00:00.000000Z"
 
   def test_explicit_upgrade_preserves_identity_attempts_and_payload_references
-    with_tmp_dir do |root|
+    storage = Hive::RuntimeControlPlane::StorageAttributes
+    unexpected = ->(**) { flunk "low-level creation and upgrade must not inspect storage attributes" }
+    with_replaced_singleton_method(storage, :new, unexpected) do
+      root = tracked_tmp_dir
       path = Hive::Paths.runtime_control_plane_path(root)
       database = Hive::RuntimeControlPlane::Database.new(path: path).migrate!
       identity = seed_attempt_and_payload(database)

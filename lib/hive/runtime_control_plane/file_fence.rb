@@ -12,6 +12,10 @@ module Hive
 
       attr_reader :path, :mode
 
+      def self.safe_directory?(status)
+        status.directory? && !status.symlink? && status.uid == Process.uid && (status.mode & 0o022).zero?
+      end
+
       def initialize(path:, timeout_sec:, monotonic_clock: nil, sleeper: nil,
                      label: "runtime fence")
         @path = File.expand_path(path)
@@ -37,6 +41,38 @@ module Hive
         yield self
       ensure
         release! if acquired_here && acquired?
+      end
+
+      # A fresh installation may never have had a writer. All writers create
+      # this permanent inode before admission, so its appearance invalidates a
+      # copy made while it was absent.
+      def observe_exclusively
+        handle = begin
+          flags = File::RDONLY | File::NONBLOCK
+          flags |= File::NOFOLLOW if File.const_defined?(:NOFOLLOW)
+          File.open(path, flags)
+        rescue Errno::ENOENT
+          nil
+        end
+        if handle
+          validate_binding!(handle)
+          wait_for_lock!(handle, File::LOCK_EX)
+          validate_binding!(handle)
+        end
+        result = yield
+        if handle
+          validate_binding!(handle)
+        else
+          begin
+            File.lstat(path)
+            raise Busy, "#{@label} appeared during inspection"
+          rescue Errno::ENOENT
+            # Still no writer.
+          end
+        end
+        result
+      ensure
+        handle&.close
       end
 
       def release!
@@ -66,16 +102,7 @@ module Hive
         validate_binding!(handle)
         handle.chmod(0o600)
         operation = requested_mode == :shared ? File::LOCK_SH : File::LOCK_EX
-        deadline = @monotonic_clock.call + @timeout_sec
-        until handle.flock(operation | File::LOCK_NB)
-          if @monotonic_clock.call >= deadline
-            raise Busy.new(
-              "#{@label} remained busy for #{@timeout_sec}s", lock_path: path
-            )
-          end
-          remaining = [ deadline - @monotonic_clock.call, 0.0 ].max
-          @sleeper.call([ 0.05, remaining ].min)
-        end
+        wait_for_lock!(handle, operation)
         validate_binding!(handle)
         @handle = handle
         @mode = requested_mode
@@ -88,13 +115,24 @@ module Hive
         raise Hive::ConfigError, "#{@label} is unavailable (#{error.class}: #{error.message})"
       end
 
+      def wait_for_lock!(handle, operation)
+        deadline = @monotonic_clock.call + @timeout_sec
+        until handle.flock(operation | File::LOCK_NB)
+          if @monotonic_clock.call >= deadline
+            raise Busy.new(
+              "#{@label} remained busy for #{@timeout_sec}s", lock_path: path
+            )
+          end
+          remaining = [ deadline - @monotonic_clock.call, 0.0 ].max
+          @sleeper.call([ 0.05, remaining ].min)
+        end
+      end
+
       def prepare_parent!
         parent = File.dirname(path)
         FileUtils.mkdir_p(parent, mode: 0o700)
         status = File.lstat(parent)
-        valid = status.directory? && !status.symlink? && status.uid == Process.uid &&
-          (status.mode & 0o022).zero?
-        raise Hive::ConfigError, "#{@label} directory is unsafe" unless valid
+        raise Hive::ConfigError, "#{@label} directory is unsafe" unless FileFence.safe_directory?(status)
       end
 
       def validate_binding!(handle)

@@ -5,7 +5,7 @@ pending service recovery fails with a raw filesystem error or a foreground bot
 cannot be signalled. Regression tests exercise both paths with force-purge
 requested and verify that the original state remains available.
 
-See [UserService](../modules/user_service.md).
+See [[modules/user_service]].
 
 Service recovery now records removal intent before foreground stop, permits
 verified rollback for teardown callers whose configuration differs, and checks

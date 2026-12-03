@@ -3,7 +3,7 @@ title: Dependencies
 type: dependencies
 source: Gemfile, hive.gemspec, Gemfile.lock, web/Gemfile, web/Gemfile.lock, .github/workflows, install.sh, components/agent-cli-runtime/mirror, .llm-wiki/post-commit-refresh.sh
 created: 2026-04-25
-updated: 2026-11-15
+updated: 2026-12-02
 tags: [dependencies, gems, runtime, sequel, sqlite]
 ---
 
@@ -20,6 +20,10 @@ The web lockfile pins Nokogiri 1.19.6, Loofah 2.25.3, and
 rails-html-sanitizer 1.7.2 to address the November 2, 2026 HTML parsing and
 sanitization advisories. These are patch updates within the existing bundle
 constraints; CI audits both the root and web lockfiles.
+
+The web bundle uses websocket-driver 0.9.2 with websocket-extensions 0.3.0.
+The driver update addresses GHSA-pf93-24xc-xgxc in Action Cable's WebSocket
+dependency.
 
 ## Bundled secret detection
 

@@ -26,7 +26,7 @@ module Hive
       end
 
       def start
-        command = [ RbConfig.ruby, "-I#{Paths.lib_dir}", Paths.hive_bin, *@args ]
+        command = Paths.hive_command(@args)
         spawn_opts = { chdir: @sandbox_dir, pgroup: true }
         if @log_path
           FileUtils.mkdir_p(File.dirname(@log_path))

@@ -90,9 +90,9 @@ module Hive
         diagnosis = status.fetch("database")
         healthy = status.fetch("phase") == "active" && diagnosis.fetch("status") == "ok"
         [ {
-          kind: "runtime_control_plane", stage: "runtime", label: "runtime/sqlite",
+          kind: "dependency", stage: "runtime", label: "runtime/sqlite",
           agent: "hive", configured_skill: "schema #{Hive::RuntimeControlPlane::SCHEMA_VERSION}",
-          skill: "sqlite", status: healthy ? "ok" : "missing",
+          skill: "sqlite", status: healthy ? "present" : "missing",
           message: healthy ? "runtime control plane is healthy" :
             "runtime control plane is #{status.fetch('phase')} (#{diagnosis.fetch('status')})",
           remediation: healthy ? nil :
@@ -100,7 +100,7 @@ module Hive
         } ]
       rescue Hive::RuntimeControlPlane::Error => error
         [ {
-          kind: "runtime_control_plane", stage: "runtime", label: "runtime/sqlite",
+          kind: "dependency", stage: "runtime", label: "runtime/sqlite",
           agent: "hive", configured_skill: "schema #{Hive::RuntimeControlPlane::SCHEMA_VERSION}",
           skill: "sqlite", status: "missing", message: "#{error.code}: #{error.message}",
           remediation: error.action

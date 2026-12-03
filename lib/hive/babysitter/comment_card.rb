@@ -29,6 +29,7 @@ module Hive
       }.freeze
 
       PASSING_CONCLUSIONS = %w[SUCCESS NEUTRAL SKIPPED].freeze
+      FAILING_STATUS_STATES = %w[FAILURE ERROR].freeze
       PENDING_STATUSES = %w[QUEUED PENDING IN_PROGRESS].freeze
       PENDING_STATES = %w[PENDING EXPECTED].freeze
 
@@ -46,7 +47,7 @@ module Hive
         matches = body.to_s.scan(META_REGEX)
         return nil if matches.empty?
 
-        attrs = matches.last.first.to_s.scan(/([a-z_]+)=([^\s]+)/).to_h
+        attrs = matches.last.first.to_s.scan(/(?:\A|\s)([a-z_]+)=([^\s]+)/).to_h
         attrs.empty? ? nil : attrs
       end
 
@@ -64,6 +65,10 @@ module Hive
 
       def resolved_card?(body)
         babysitter_card?(body) && parse_meta(body)&.dig("verdict") == "READY_TO_MERGE"
+      end
+
+      def repair_card?(body)
+        babysitter_card?(body) && parse_meta(body)&.dig("mode") == "repair"
       end
 
       def rebase_conflict_for_head?(body, head_sha)
@@ -270,7 +275,8 @@ module Hive
           conclusion = entry["conclusion"].to_s.upcase
           status = entry["status"].to_s.upcase
           state = entry["state"].to_s.upcase
-          if Hive::Gh::FAILING_CHECK_CONCLUSIONS.include?(conclusion) || status == "FAILURE" || state == "FAILURE"
+          if Hive::Gh::FAILING_CHECK_CONCLUSIONS.include?(conclusion) ||
+             status == "FAILURE" || FAILING_STATUS_STATES.include?(state)
             failed_names << (entry["name"] || entry["context"] || "unnamed check").to_s
           elsif PENDING_STATUSES.include?(status) || PENDING_STATES.include?(state)
             pending += 1
@@ -290,8 +296,10 @@ module Hive
           parts = [ "\u{1F7E1} #{pending} pending" ]
           parts << "#{passed} passed" if passed.positive?
           { state: parts.join(" \u00b7 "), detail: "#{entries.size} total checks", failing_names: [] }
-        else
+        elsif passed == entries.size
           { state: "\u{1F7E2} #{passed}/#{entries.size} passed", detail: "All reported checks green", failing_names: [] }
+        else
+          { state: "\u26AA #{passed}/#{entries.size} passed", detail: "#{passed} of #{entries.size} checks passed", failing_names: [] }
         end
       end
 
@@ -300,7 +308,7 @@ module Hive
         redacted
           .gsub("<!--", "< !--")
           .gsub("-->", "-- >")
-          .gsub(/`{3,}/) { |ticks| ticks.chars.join(" ") }
+          .gsub(/`{3,}|~{3,}/) { |fence| fence.chars.join(" ") }
       end
 
       def inline_code(text)
@@ -391,8 +399,8 @@ module Hive
 
         content = details[(summary_end + "</summary>".length)..].to_s.sub(%r{\n*</details>\z}, "").strip
         available = max_bytes - header.bytesize - close_tag.bytesize - TRUNCATION_NOTICE.bytesize - 10
-        clipped = content.byteslice(0, available).to_s.scrub("")
-        closing_extra = clipped.include?("```text\n") ? "\n#{TRUNCATION_NOTICE}\n```" : "\n#{TRUNCATION_NOTICE}"
+        clipped = content.byteslice(0, available).to_s.scrub("").rstrip.sub(/(?:\A|\n)`{3,}[^\n]*\z/, "").rstrip
+        closing_extra = clipped.match?(/^`{3,}/) ? "\n#{TRUNCATION_NOTICE}\n```" : "\n#{TRUNCATION_NOTICE}"
         "#{header}\n\n#{clipped}#{closing_extra}#{close_tag}"
       end
 

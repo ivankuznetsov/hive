@@ -1742,13 +1742,14 @@ def test_failing_jobs_from_rollup_includes_action_required_and_startup_failure
       { "name" => "broken-yaml", "databaseId" => 15, "conclusion" => "STARTUP_FAILURE" },
       { "name" => "status-fail", "databaseId" => 16, "status" => "FAILURE" },
       { "context" => "legacy-fail", "state" => "FAILURE" },
+      { "context" => "legacy-error", "state" => "ERROR" },
       { "name" => "ok", "databaseId" => 17, "conclusion" => "SUCCESS" },
       "non-hash"
     ]
   }
 
   failing = Hive::Gh.failing_jobs_from_rollup(rollup)
-  assert_equal %w[unit slow cancelled approval-gate broken-yaml status-fail legacy-fail],
+  assert_equal %w[unit slow cancelled approval-gate broken-yaml status-fail legacy-fail legacy-error],
                failing.map { |entry| entry["name"] || entry["context"] }
 
   status = Hive::Gh::CommandStatus.new(exitstatus: 0)

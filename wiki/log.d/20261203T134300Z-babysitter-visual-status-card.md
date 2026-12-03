@@ -18,10 +18,11 @@
 - Updated `Hive::Babysitter::PrFixer`, `Events`, and `ProjectTick` so give-up,
   fork PR, and rebase-conflict explanations share one in-place card, repeat
   `rebase_conflict` ticks for the same `headRefOid` skip redundant worktree
-  materialization/rebase churn, recovered green PRs edit existing cards in place
-  to `READY_TO_MERGE` and remove stale `babysitter/needs-human` (while staying
-  100% silent on already-healthy PRs), and `#1698` operational-error silence
-  remains intact.
+  materialization/rebase churn, recovered green PRs gate lookup on
+  `babysitter/needs-human` or unresolved local `events.jsonl` history (making
+  zero comment/label API calls on healthy untouched PRs) and edit repair-owned
+  or legacy cards in place to `READY_TO_MERGE` without clobbering `mode=sweep`
+  cards while preserving `#1698` operational-error silence.
 - Fixed `Hive::Gh.failing_jobs_from_rollup` to share
   `Hive::Gh::FAILING_CHECK_CONCLUSIONS` (`ACTION_REQUIRED` and
   `STARTUP_FAILURE` included alongside `FAILURE`/`TIMED_OUT`/`CANCELLED`).

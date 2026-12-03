@@ -1,4 +1,5 @@
 require "json"
+require "strscan"
 require "tempfile"
 require "time"
 require "uri"
@@ -13,7 +14,7 @@ module Hive
       GIVE_UP_LABEL_DESCRIPTION = "Hive babysitter requires human intervention".freeze
       VIEWER_LOGIN_MAX_BYTES = 4 * 1024
       COMMENTS_MAX_BYTES = 2 * 1024 * 1024
-      LABEL_NOT_PRESENT_RE = /\b404\b|not found|does not exist|not present/i
+      LABEL_NOT_PRESENT_RE = /\(HTTP 404\)|\bHTTP\s+404\b|label does not exist/i
 
       # Outcome of an auto-rebase attempt. `status` is one of :success
       # (fetch + rebase clean), :conflict (rebase failed and was aborted —
@@ -214,7 +215,7 @@ module Hive
         return cache[validated_host] if cache && cache.key?(validated_host)
 
         out, err, status = Hive::Gh.capture3(
-          "gh", "api", "--hostname", validated_host, "user", "--jq", ".login",
+          "gh", "api", "--hostname", validated_host, "user", "--jq", ".login // \"\"",
           chdir: repo_root,
           cfg: cfg,
           max_stdout_bytes: VIEWER_LOGIN_MAX_BYTES
@@ -224,10 +225,7 @@ module Hive
           raise Hive::GhError, "`gh api user` failed: #{detail}"
         end
 
-        login = out.to_s.strip
-        if login.empty? || login.match?(/[\s\0]/)
-          raise Hive::GhError, "`gh api user` returned an invalid GitHub login"
-        end
+        login = validated_viewer_login(out, error_message: "`gh api user` returned an invalid GitHub login")
 
         cache[validated_host] = login if cache
         login
@@ -244,10 +242,10 @@ module Hive
         repo_identity = identity || Hive::Gh.repository_identity(repo_root, cfg: cfg)
         host = Hive::Gh::RepositoryIdentity.validated_github_host(repo_identity.fetch("host"))
         repository = Hive::Gh::RepositoryIdentity.validated_repository_slug(repo_identity.fetch("repository"))
-        login = (viewer_login || GhOps.viewer_login(
+        raw_login = viewer_login || GhOps.viewer_login(
           repo_root: repo_root, host: host, cfg: cfg, cache: viewer_cache
-        )).to_s.strip
-        raise Hive::GhError, "authenticated GitHub login is empty" if login.empty?
+        )
+        login = validated_viewer_login(raw_login, error_message: "authenticated GitHub login is empty")
 
         endpoint = "repos/#{repository}/issues/#{number}/comments?per_page=100"
         out, err, status = Hive::Gh.capture3(
@@ -265,7 +263,7 @@ module Hive
         comments = parse_comment_pages(out)
         owned = comments.select do |entry|
           id = Integer(entry["id"], exception: false)
-          id&.positive? && entry["login"].to_s.casecmp(login).zero?
+          id&.positive? && entry["login"].to_s.casecmp?(login)
         end
 
         card = owned.reverse.find { |entry| CommentCard.babysitter_card?(entry["body"]) }
@@ -283,6 +281,11 @@ module Hive
         return comment_result(true, :dry_run, nil, "[dry-run] gh api comment upsert skipped", "") if dry_run
 
         number = validated_positive_id(pr_number, label: "pull request number")
+        if existing_comment != :lookup && existing_comment &&
+           !existing_comment[:legacy] && CommentCard.same_state?(existing_comment[:body], body)
+          return comment_result(true, :unchanged, existing_comment[:id], "status card unchanged", "")
+        end
+
         repo_identity = identity || Hive::Gh.repository_identity(repo_root, cfg: cfg)
         host = Hive::Gh::RepositoryIdentity.validated_github_host(repo_identity.fetch("host"))
         repository = Hive::Gh::RepositoryIdentity.validated_repository_slug(repo_identity.fetch("repository"))
@@ -342,22 +345,49 @@ module Hive
         false
       end
 
+      # Parses concatenated JSON array pages emitted by `gh api --paginate --jq '[...]'`
+      # whether formatted compact (one array per line) or pretty-printed across lines
+      # (for example when GH_FORCE_TTY is set in the operator environment).
       def parse_comment_pages(stdout)
         text = stdout.to_s.strip
         return [] if text.empty?
 
-        begin
-          return validate_comment_entries(JSON.parse(text))
-        rescue JSON::ParserError
-          # `gh api --paginate --jq '[...]'` prints one JSON array per page.
-        end
-
         entries = []
-        text.each_line do |line|
-          stripped = line.strip
-          next if stripped.empty?
+        scanner = StringScanner.new(text)
+        until scanner.eos?
+          scanner.skip(/\s+/)
+          start = scanner.pos
+          raise Hive::GhError, "unexpected GitHub comment list response" unless scanner.peek(1) == "["
 
-          entries.concat(validate_comment_entries(JSON.parse(stripped)))
+          depth = 0
+          in_string = false
+          until scanner.eos?
+            if in_string
+              scanner.skip(/[^"\\]+/)
+              token = scanner.getch
+              if token == "\\"
+                scanner.getch
+              elsif token == "\""
+                in_string = false
+              end
+            else
+              scanner.skip(/[^"\[\]]+/)
+              token = scanner.getch
+              if token == "\""
+                in_string = true
+              elsif token == "["
+                depth += 1
+              elsif token == "]"
+                depth -= 1
+                break if depth.zero?
+              end
+            end
+          end
+
+          raise Hive::GhError, "invalid GitHub comment list response: truncated JSON" unless depth.zero? && !in_string
+
+          page = JSON.parse(text.byteslice(start, scanner.pos - start))
+          entries.concat(validate_comment_entries(page))
         end
         entries
       rescue JSON::ParserError => e
@@ -395,6 +425,18 @@ module Hive
         id&.positive? ? id : nil
       rescue JSON::ParserError
         nil
+      end
+
+      def validated_viewer_login(raw, error_message:)
+        utf8 = raw.to_s.dup.force_encoding(Encoding::UTF_8)
+        raise Hive::GhError, error_message unless utf8.valid_encoding?
+
+        login = utf8.strip
+        if login.empty? || login == "null" || login.match?(/[\s\0]/)
+          raise Hive::GhError, error_message
+        end
+
+        login
       end
 
       def validated_positive_id(value, label:)

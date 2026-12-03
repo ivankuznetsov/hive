@@ -57,6 +57,7 @@ class BabysitterCommentCardTest < Minitest::Test
     )
 
     assert Hive::Babysitter::CommentCard.babysitter_card?(card1)
+    assert Hive::Babysitter::CommentCard.repair_card?(card1)
     refute Hive::Babysitter::CommentCard.legacy_give_up_comment?(card1)
     assert card1.start_with?(Hive::Babysitter::CommentCard::STATUS_MARKER)
     assert_includes card1, "### \u{1F534} Hive Babysitter \u00b7 `NEEDS_POLISH` \u2014 Automatic repair stopped"
@@ -93,6 +94,8 @@ class BabysitterCommentCardTest < Minitest::Test
     refute Hive::Babysitter::CommentCard.babysitter_card?(legacy)
     assert_nil Hive::Babysitter::CommentCard.parse_meta(legacy)
     assert_nil Hive::Babysitter::CommentCard.parse_meta("<!-- hive-babysitter:meta !!! -->")
+    assert_equal({ "head" => "abc123" },
+                 Hive::Babysitter::CommentCard.parse_meta("<!-- hive-babysitter:meta head=abc123 foo-bar=1 -->"))
     refute Hive::Babysitter::CommentCard.same_state?(legacy, legacy)
 
     card_without_meta = "#{Hive::Babysitter::CommentCard::STATUS_MARKER}\n\nbody"
@@ -115,6 +118,7 @@ class BabysitterCommentCardTest < Minitest::Test
       spoof_meta,
       "```ruby\nputs 'escaped'\n```",
       "````bash\nrm -rf /\n````",
+      "~~~ruby\nputs 'tilde'\n~~~",
       "</details><script>alert(1)</script>",
       "invalid bytes \xFF\xFE".b
     ].join("\n")
@@ -153,8 +157,10 @@ class BabysitterCommentCardTest < Minitest::Test
     refute_includes inner, "<!--"
     refute_includes inner, "-->"
 
-    # Exactly one opening ```text fence and one closing ``` fence inside details.
+    # Exactly one opening ```text fence and one closing ``` fence inside details,
+    # and zero CommonMark tilde fences anywhere in the rendered body.
     assert_equal 2, inner.scan(/`{3,}/).size
+    refute_match(/~{3,}/, inner)
 
     # Spoofed meta inside logs must not hijack parse_meta.
     meta = Hive::Babysitter::CommentCard.parse_meta(card)
@@ -204,6 +210,29 @@ class BabysitterCommentCardTest < Minitest::Test
     assert_includes huge_details, Hive::Babysitter::CommentCard::TRUNCATION_NOTICE
     assert_equal "UNSAFE_DEP", Hive::Babysitter::CommentCard.parse_meta(huge_details).fetch("verdict")
     assert_equal "sweep", Hive::Babysitter::CommentCard.parse_meta(huge_details).fetch("mode")
+    refute Hive::Babysitter::CommentCard.repair_card?(huge_details)
+
+    # Slicing inside every byte offset around the 8-byte ```text\n fence opener
+    # must never leave an unclosed triple-backtick fence swallowing </details> or meta.
+    (15_760..15_795).each do |prose_len|
+      boundary_card = Hive::Babysitter::CommentCard.render_sweep(
+        verdict: "UNSAFE_DEP",
+        headline: "Sensitive workflow changed",
+        summary: "Touches release workflow",
+        rows: [ [ "**CI checks**", "37/37 passed", "Blind spot" ] ],
+        next_action: "Audit workflow diff",
+        head_sha: HEAD_SHA,
+        details_summary: "Evidence",
+        details_body: "a" * prose_len,
+        details_code: "code " * 200,
+        now: Time.utc(2026, 11, 27, 9, 30, 0)
+      )
+      assert_operator boundary_card.bytesize, :<=, Hive::Babysitter::CommentCard::MAX_BODY_BYTES
+      assert_equal 0, boundary_card.scan(/^`{3,}/).size % 2,
+                   "fence count must stay balanced for prose_len=#{prose_len}"
+      assert_includes boundary_card, "</details>"
+      assert_equal "UNSAFE_DEP", Hive::Babysitter::CommentCard.parse_meta(boundary_card).fetch("verdict")
+    end
 
     # Huge details prose WITHOUT code fence shrinks cleanly without adding ```
     prose_only_huge = Hive::Babysitter::CommentCard.render_sweep(
@@ -339,6 +368,17 @@ class BabysitterCommentCardTest < Minitest::Test
     assert_includes resolved_card, "### \u{1F7E2} Hive Babysitter \u00b7 `READY_TO_MERGE` \u2014 Checks green & up to date"
     assert_includes resolved_card, "1/1 passed"
     assert_equal "READY_TO_MERGE", Hive::Babysitter::CommentCard.parse_meta(resolved_card).fetch("verdict")
+
+    # Legacy StatusContext state == ERROR is treated as failing, and unknown
+    # non-passing conclusions must not report "All reported checks green".
+    error_summary = Hive::Babysitter::CommentCard.summarize_checks([ { "context" => "legacy-ci", "state" => "ERROR" } ])
+    assert_includes error_summary.fetch(:state), "1 failed"
+    assert_equal [ "legacy-ci" ], error_summary.fetch(:failing_names)
+
+    unknown_summary = Hive::Babysitter::CommentCard.summarize_checks([ { "name" => "stale-check", "conclusion" => "STALE" } ])
+    assert_includes unknown_summary.fetch(:state), "0/1 passed"
+    assert_equal "0 of 1 checks passed", unknown_summary.fetch(:detail)
+    refute_includes unknown_summary.fetch(:detail), "All reported checks green"
 
     # Empty details with summary present produces no <details>
     no_details = Hive::Babysitter::CommentCard.render(

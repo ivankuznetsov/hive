@@ -807,7 +807,8 @@ module Hive
         state = entry["state"].to_s.upcase
         FAILING_CHECK_CONCLUSIONS.include?(conclusion) ||
           status == "FAILURE" ||
-          state == "FAILURE"
+          state == "FAILURE" ||
+          state == "ERROR"
       end
     end
 

@@ -258,7 +258,7 @@ class BabysitterGhOpsTest < Minitest::Test
     end
 
     assert_equal 1, calls.size, "cached viewer_login must not re-query gh api user"
-    assert_equal [ "gh", "api", "--hostname", "ghe.example.test", "user", "--jq", ".login" ], calls.first.first
+    assert_equal [ "gh", "api", "--hostname", "ghe.example.test", "user", "--jq", ".login // \"\"" ], calls.first.first
     assert_equal Hive::Babysitter::GhOps::VIEWER_LOGIN_MAX_BYTES, calls.first.last.fetch(:max_stdout_bytes)
 
     with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ "", "auth failed", bad ] }) do
@@ -268,7 +268,7 @@ class BabysitterGhOpsTest < Minitest::Test
       assert_includes error.message, "auth failed"
     end
 
-    [ "   \n", "bad user\n" ].each do |invalid|
+    [ "   \n", "null\n", "bad user\n", "\xFF\xFE\n".b ].each do |invalid|
       with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ invalid, "", ok ] }) do
         assert_raises(Hive::GhError) do
           Hive::Babysitter::GhOps.viewer_login(repo_root: "/tmp/wt", host: "github.com", cfg: {})
@@ -345,6 +345,23 @@ class BabysitterGhOpsTest < Minitest::Test
         )
       end
     end
+
+    # Pretty-printed multi-page JSON (e.g., GH_FORCE_TTY) with nested brackets,
+    # escaped quotes/backslashes, and multi-byte UTF-8 parses cleanly.
+    pretty_page1 = JSON.pretty_generate([
+      { "id" => 1, "login" => "other", "body" => "brackets ] [ \"quoted\" \\\\ \u{1F7E2}" }
+    ])
+    pretty_page2 = JSON.pretty_generate([
+      { "id" => 205, "login" => "hive-bot", "body" => v1_newer }
+    ])
+    with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { identity }) do
+      with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ "#{pretty_page1}\n#{pretty_page2}\n", "", ok ] }) do
+        found = Hive::Babysitter::GhOps.find_status_comment(
+          repo_root: "/tmp/wt", pr_number: 42, cfg: {}, viewer_login: "hive-bot".b
+        )
+        assert_equal 205, found.fetch(:id)
+      end
+    end
   end
 
   def test_find_status_comment_fails_closed_on_errors_and_invalid_payloads
@@ -360,8 +377,10 @@ class BabysitterGhOpsTest < Minitest::Test
     end
 
     with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { identity }) do
-      assert_raises(Hive::GhError) do
-        Hive::Babysitter::GhOps.find_status_comment(repo_root: "/tmp/wt", pr_number: 42, cfg: {}, viewer_login: "  ")
+      [ "  ", "null" ].each do |bad_login|
+        assert_raises(Hive::GhError) do
+          Hive::Babysitter::GhOps.find_status_comment(repo_root: "/tmp/wt", pr_number: 42, cfg: {}, viewer_login: bad_login)
+        end
       end
 
       with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ "", "rate limited", bad ] }) do
@@ -370,7 +389,7 @@ class BabysitterGhOpsTest < Minitest::Test
         end
       end
 
-      [ "not json", "{\"message\":\"Not Found\"}", "[1, 2]" ].each do |payload|
+      [ "not json", "{\"message\":\"Not Found\"}", "[1, 2]", "[{\"id\":1", "[invalid]" ].each do |payload|
         with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ payload, "", ok ] }) do
           assert_raises(Hive::GhError) do
             Hive::Babysitter::GhOps.find_status_comment(repo_root: "/tmp/wt", pr_number: 42, cfg: {}, viewer_login: "hive-bot")
@@ -457,6 +476,17 @@ class BabysitterGhOpsTest < Minitest::Test
       end
     end
     assert_empty write_calls
+
+    # 1b. Pre-fetched unchanged existing_comment short-circuits BEFORE repository_identity!
+    with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { flunk "must not resolve identity on unchanged card" }) do
+      res = Hive::Babysitter::GhOps.upsert_pr_comment(
+        repo_root: "/tmp/wt", pr_number: 42, body: card_t2, cfg: {},
+        existing_comment: { id: 77, login: "hive-bot", body: card_t1, legacy: false }
+      )
+      assert res.success?
+      assert res.unchanged?
+      assert_equal 77, res.comment_id
+    end
 
     # 2. Changed verdict PATCHes existing comment in place (also exercises pre-fetched existing_comment).
     patch_cmds = []
@@ -572,12 +602,14 @@ class BabysitterGhOpsTest < Minitest::Test
         assert_equal "label not present", res.stdout
       end
 
-      with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ "", "HTTP 403 Forbidden", bad ] }) do
-        res = Hive::Babysitter::GhOps.remove_label(
-          repo_root: "/tmp/wt", pr_number: 42, label: Hive::Babysitter::GhOps::GIVE_UP_LABEL, cfg: {}
-        )
-        refute res.success?
-        assert_includes res.stderr, "403"
+      [ "HTTP 403 Forbidden", "ssh: host not found", "gh: command not found" ].each do |error_output|
+        with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ "", error_output, bad ] }) do
+          res = Hive::Babysitter::GhOps.remove_label(
+            repo_root: "/tmp/wt", pr_number: 42, label: Hive::Babysitter::GhOps::GIVE_UP_LABEL, cfg: {}
+          )
+          refute res.success?, "must not swallow non-404 error as label-not-present: #{error_output.inspect}"
+          assert_includes res.stderr, error_output
+        end
       end
     end
 

@@ -23,6 +23,7 @@ module Hive
     class PrFixer
       LIMIT_HOLD_FILE = "agent-limit-hold.json".freeze
       TRANSIENT_HOLD_COOLDOWN_SEC = 300
+      COMMENT_HISTORY_TAIL_BYTES = 512 * 1024
 
       def self.run(pr, project, cfg, detail_sink: nil, **options)
         fixer = new(pr, project, cfg, **options)
@@ -188,7 +189,7 @@ module Hive
           dry_run: @dry_run,
           viewer_cache: @viewer_cache
         )
-        emit_comment_event(comment_result)
+        emit_comment_event(comment_result, verdict: "NEEDS_POLISH")
 
         Hive::Babysitter::Events.emit(
           project: @project,
@@ -208,9 +209,10 @@ module Hive
       # is BEHIND main can never merge until rebased. When auto-rebase is on
       # (default), rebase onto the base and force-push so the PR becomes
       # CLEAN/mergeable; conflicts are left for a human (no force-push).
-      # When a PR is green and up-to-date, stay silent unless it already carries
-      # a viewer-owned babysitter status card or `babysitter/needs-human`, in
-      # which case edit the existing card to READY_TO_MERGE and clear the label.
+      # When a PR is green and up-to-date, stay silent unless it carries
+      # `babysitter/needs-human` or local history records an unresolved repair
+      # card, in which case edit a repair-owned card to READY_TO_MERGE (never
+      # clobbering `mode=sweep` cards) and clear the label.
       def handle_green(status, started)
         return auto_rebase(status, started) if behind?(status) && auto_rebase_enabled?
 
@@ -227,12 +229,15 @@ module Hive
       end
 
       def resolve_recovered_pr(status)
+        has_label = pr_carries_needs_human_label?
+        return unless has_label || unresolved_local_card_history?
+
         repo_root = @project.fetch("path")
         _ok, existing = lookup_existing_status_card(repo_root)
-        has_label = pr_carries_needs_human_label?
-        return unless existing || has_label
+        repair_owned = existing && (existing[:legacy] || Hive::Babysitter::CommentCard.repair_card?(existing[:body]))
+        return unless repair_owned || has_label
 
-        if has_label || (existing && @pr["labels"].nil? && !Hive::Babysitter::CommentCard.resolved_card?(existing[:body]))
+        if has_label || (repair_owned && @pr["labels"].nil? && !Hive::Babysitter::CommentCard.resolved_card?(existing[:body]))
           remove_result = Hive::Babysitter::GhOps.remove_label(
             repo_root: repo_root,
             pr_number: number,
@@ -243,7 +248,7 @@ module Hive
           emit_label_event("label-remove", remove_result)
         end
 
-        return unless existing
+        return unless repair_owned
 
         body = Hive::Babysitter::CommentCard.render_resolved(
           pr: @pr,
@@ -259,7 +264,32 @@ module Hive
           viewer_cache: @viewer_cache,
           existing_comment: existing
         )
-        emit_comment_event(comment_result) unless comment_result.unchanged?
+        emit_comment_event(comment_result, verdict: "READY_TO_MERGE")
+      end
+
+      def unresolved_local_card_history?
+        path = File.join(@project.fetch("hive_state_path"), "babysitter", "events.jsonl")
+        return false unless File.file?(path)
+
+        tail = File.open(path, "rb") do |file|
+          file.seek([ file.size - COMMENT_HISTORY_TAIL_BYTES, 0 ].max)
+          file.read
+        end
+        last_record = nil
+        pr_id = number.to_i
+        tail.each_line do |line|
+          record = JSON.parse(line)
+          next unless record.is_a?(Hash) && record["pr"].to_i == pr_id &&
+                      record["action"] == "pr-comment" &&
+                      %w[success unchanged].include?(record["outcome"])
+
+          last_record = record
+        rescue JSON::ParserError
+          next
+        end
+        !last_record.nil? && last_record["verdict"].to_s != "READY_TO_MERGE"
+      rescue SystemCallError, IOError
+        false
       end
 
       def lookup_existing_status_card(repo_root)
@@ -309,19 +339,23 @@ module Hive
 
         repo_root = @project.fetch("path")
         head_sha = status["headRefOid"] || @pr["headRefOid"]
-        lookup_ok, existing = lookup_existing_status_card(repo_root)
-        if existing && Hive::Babysitter::CommentCard.rebase_conflict_for_head?(existing[:body], head_sha)
-          Hive::Babysitter::Events.emit(
-            project: @project,
-            pr: number,
-            action: "rebase",
-            outcome: "conflict",
-            reason: "rebase_conflict_already_reported",
-            duration_ms: duration_ms(started)
-          )
-          return :rebase_conflict
+        lookup_ok = false
+        existing = nil
+        if unresolved_local_card_history?
+          lookup_ok, existing = lookup_existing_status_card(repo_root)
+          if existing && Hive::Babysitter::CommentCard.rebase_conflict_for_head?(existing[:body], head_sha)
+            Hive::Babysitter::Events.emit(
+              project: @project,
+              pr: number,
+              action: "rebase",
+              outcome: "conflict",
+              reason: "rebase_conflict_already_reported",
+              duration_ms: duration_ms(started)
+            )
+            return :rebase_conflict
+          end
+          return :shutdown unless admission_open?
         end
-        return :shutdown unless admission_open?
 
         worktree = Hive::Babysitter::Worktree.materialize(@project, @pr)
         return :shutdown unless admission_open?
@@ -392,7 +426,7 @@ module Hive
           viewer_cache: @viewer_cache,
           existing_comment: lookup_ok ? existing : :lookup
         )
-        emit_comment_event(comment_result)
+        emit_comment_event(comment_result, verdict: "NEEDS_POLISH")
       end
 
       def checks_green_or_queued?(checks)
@@ -678,7 +712,7 @@ module Hive
           dry_run: @dry_run,
           viewer_cache: @viewer_cache
         )
-        emit_comment_event(comment_result)
+        emit_comment_event(comment_result, verdict: "NEEDS_POLISH")
 
         give_up_outcome =
           if @dry_run
@@ -709,11 +743,11 @@ module Hive
           pr: number,
           action: action,
           outcome: @dry_run ? "dry_run" : (label_result.success? ? "success" : "failure"),
-          message: label_result.success? ? nil : Hive::SecretPatterns.redact(label_error).byteslice(0, 500)
+          message: label_result.success? ? nil : bounded_event_message(label_error)
         )
       end
 
-      def emit_comment_event(comment_result)
+      def emit_comment_event(comment_result, verdict: nil)
         outcome = if @dry_run
           "dry_run"
         elsif comment_result.respond_to?(:unchanged?) && comment_result.unchanged?
@@ -729,8 +763,13 @@ module Hive
           pr: number,
           action: "pr-comment",
           outcome: outcome,
-          message: comment_result.success? ? nil : Hive::SecretPatterns.redact(comment_error).byteslice(0, 500)
+          verdict: @dry_run || !comment_result.success? ? nil : verdict,
+          message: comment_result.success? ? nil : bounded_event_message(comment_error)
         )
+      end
+
+      def bounded_event_message(error)
+        error && Hive::SecretPatterns.redact(error).byteslice(0, 500).to_s.scrub("")
       end
 
       def budget_minutes

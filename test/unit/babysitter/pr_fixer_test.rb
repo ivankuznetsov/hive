@@ -1289,19 +1289,16 @@ class BabysitterPrFixerTest < Minitest::Test
       assert events.any? { |e| e["action"] == "noop" && e["outcome"] == "already-green" }
 
       # Second green tick with label already removed and card already READY_TO_MERGE:
-      # zero label removals and unchanged comment short-circuit (no extra pr-comment event).
+      # local history sees verdict=READY_TO_MERGE and skips all GitHub comment/label calls!
       removed_labels.clear
       upserts.clear
       clean_pr = pr.merge("headRefOid" => head_sha, "labels" => [])
       with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(*_a, **_k) { status }) do
         with_replaced_singleton_method(Hive::Babysitter::GhOps, :find_status_comment, ->(**_k) {
-          { id: 77, login: "hive-bot", body: body, legacy: false }
+          flunk "must not re-fetch comments once resolved card is recorded locally"
         }) do
           with_replaced_singleton_method(Hive::Babysitter::GhOps, :remove_label, ->(**kwargs) { removed_labels << kwargs }) do
-            with_replaced_singleton_method(Hive::Babysitter::GhOps, :upsert_pr_comment, lambda { |**kwargs|
-              upserts << kwargs
-              Hive::Babysitter::GhOps::CommentResult.new(success: true, action: :unchanged, comment_id: 77, stdout: "", stderr: "")
-            }) do
+            with_replaced_singleton_method(Hive::Babysitter::GhOps, :upsert_pr_comment, ->(**kwargs) { upserts << kwargs }) do
               assert_equal :already_green,
                            Hive::Babysitter::PrFixer.run(clean_pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
             end
@@ -1309,8 +1306,154 @@ class BabysitterPrFixerTest < Minitest::Test
         end
       end
       assert_empty removed_labels
-      assert_equal 1, upserts.size
+      assert_empty upserts
       assert_equal 1, read_events(project).count { |e| e["action"] == "pr-comment" }
+    end
+  end
+
+  def test_already_green_never_clobbers_sweep_mode_cards
+    with_tmp_dir do |dir|
+      project = project_entry(dir)
+      head_sha = "e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6"
+      status = {
+        "mergeable" => "MERGEABLE",
+        "mergeStateStatus" => "CLEAN",
+        "headRefOid" => head_sha,
+        "statusCheckRollup" => [ { "name" => "ci", "conclusion" => "SUCCESS" } ]
+      }
+      sweep_card = Hive::Babysitter::CommentCard.render_sweep(
+        verdict: "UNSAFE_DEP",
+        headline: "Needs maintainer review",
+        summary: "Modifies release workflow",
+        rows: [ [ "**CI checks**", "1/1 passed", "Blind spot" ] ],
+        next_action: "Audit manually",
+        head_sha: head_sha
+      )
+      flagged_pr = pr.merge("headRefOid" => head_sha, "labels" => [ { "name" => "babysitter/needs-human" } ])
+      removed_labels = []
+      upserts = []
+
+      with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(*_a, **_k) { status }) do
+        with_replaced_singleton_method(Hive::Babysitter::GhOps, :find_status_comment, ->(**_k) {
+          { id: 91, login: "hive-bot", body: sweep_card, legacy: false }
+        }) do
+          with_replaced_singleton_method(Hive::Babysitter::GhOps, :remove_label, lambda { |**kwargs|
+            removed_labels << kwargs.fetch(:label)
+            Hive::Gh::PushResult.new(success: true, stdout: "", stderr: "")
+          }) do
+            with_replaced_singleton_method(Hive::Babysitter::GhOps, :upsert_pr_comment, ->(**kwargs) { upserts << kwargs }) do
+              assert_equal :already_green,
+                           Hive::Babysitter::PrFixer.run(flagged_pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
+            end
+          end
+        end
+      end
+
+      assert_equal [ "babysitter/needs-human" ], removed_labels
+      assert_empty upserts, "green repair pass must never overwrite a mode=sweep status card"
+
+      # A transient GhError during status-card lookup on a labelled green PR
+      # must fail gracefully (still removing the stale label without crashing).
+      removed_labels.clear
+      with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(*_a, **_k) { status }) do
+        with_replaced_singleton_method(Hive::Babysitter::GhOps, :find_status_comment, ->(**_k) {
+          raise Hive::GhError, "transient comment lookup error"
+        }) do
+          with_replaced_singleton_method(Hive::Babysitter::GhOps, :remove_label, lambda { |**kwargs|
+            removed_labels << kwargs.fetch(:label)
+            Hive::Gh::PushResult.new(success: true, stdout: "", stderr: "")
+          }) do
+            assert_equal :already_green,
+                         Hive::Babysitter::PrFixer.run(flagged_pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
+          end
+        end
+      end
+      assert_equal [ "babysitter/needs-human" ], removed_labels
+    end
+  end
+
+  def test_already_green_healthy_pr_in_real_git_repo_makes_zero_comment_or_label_api_calls
+    with_tmp_git_repo do |dir|
+      run!("git", "-C", dir, "remote", "add", "origin", "https://github.com/acme/demo.git")
+      project = project_entry(dir)
+      status = {
+        "mergeable" => "MERGEABLE", "mergeStateStatus" => "CLEAN",
+        "statusCheckRollup" => [ { "name" => "ci", "conclusion" => "SUCCESS" } ]
+      }
+      gh_calls = []
+
+      with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(*_a, **_k) { status }) do
+        with_replaced_singleton_method(Hive::Gh, :capture3, ->(*cmd, **_k) { gh_calls << cmd; flunk "unexpected gh/git call: #{cmd.inspect}" }) do
+          assert_equal :already_green,
+                       Hive::Babysitter::PrFixer.run(pr.merge("labels" => []), project, cfg, dry_run: false, logger: nil, inflight: Set.new)
+        end
+      end
+      assert_empty gh_calls
+
+      # Legacy events.jsonl history (pr-comment without verdict) triggers one
+      # lookup & in-place upgrade, even when labels=[] and an unreadable/corrupt
+      # line precedes it; then the next tick returns to zero API calls.
+      events_path = File.join(project.fetch("hive_state_path"), "babysitter", "events.jsonl")
+      File.open(events_path, "a") do |f|
+        f.puts "not-json"
+        f.puts JSON.generate("pr" => 42, "action" => "pr-comment", "outcome" => "success")
+      end
+      legacy = "old give up\n\n<!-- hive-babysitter:give-up:2026-10-01T12:00:00Z -->"
+      upgraded = []
+      with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(*_a, **_k) { status }) do
+        with_replaced_singleton_method(Hive::Babysitter::GhOps, :find_status_comment, ->(**_k) {
+          { id: 12, login: "hive-bot", body: legacy, legacy: true }
+        }) do
+          with_replaced_singleton_method(Hive::Babysitter::GhOps, :upsert_pr_comment, lambda { |**kwargs|
+            upgraded << kwargs
+            Hive::Babysitter::GhOps::CommentResult.new(success: true, action: :updated, comment_id: 12, stdout: "", stderr: "")
+          }) do
+            assert_equal :already_green,
+                         Hive::Babysitter::PrFixer.run(pr.merge("labels" => []), project, cfg, dry_run: false, logger: nil, inflight: Set.new)
+          end
+        end
+      end
+      assert_equal 1, upgraded.size
+      assert Hive::Babysitter::CommentCard.resolved_card?(upgraded.first.fetch(:body))
+
+      # Unreadable events.jsonl fails closed to false without raising.
+      fixer = Hive::Babysitter::PrFixer.new(pr.merge("labels" => []), project, cfg, dry_run: false, logger: nil, inflight: Set.new)
+      with_replaced_singleton_method(File, :open, ->(*) { raise Errno::EACCES, "denied" }) do
+        refute fixer.send(:unresolved_local_card_history?)
+      end
+    end
+  end
+
+  def test_give_up_multibyte_utf8_errors_at_500_byte_boundary_emit_valid_json_without_aborting
+    with_tmp_dir do |dir|
+      project = project_entry(dir)
+      worktree_path = File.join(dir, "wt")
+      FileUtils.mkdir_p(worktree_path)
+      multibyte_err = ("a" * 499) + "\u{1F534} trailing"
+      comment_calls = 0
+
+      stub_non_green_context(project, worktree_path) do
+        with_replaced_singleton_method(Hive::Stages::Base, :spawn_agent, ->(*_a, **_k) { { status: :error, final_message: "red" } }) do
+          with_replaced_singleton_method(Hive::Babysitter::GhOps, :add_label, ->(*_a, **_k) {
+            Hive::Gh::PushResult.new(success: false, stdout: "", stderr: multibyte_err)
+          }) do
+            with_replaced_singleton_method(Hive::Babysitter::GhOps, :upsert_pr_comment, lambda { |**_k|
+              comment_calls += 1
+              Hive::Babysitter::GhOps::CommentResult.new(success: false, action: :failed, comment_id: nil, stdout: "", stderr: multibyte_err)
+            }) do
+              assert_equal :failure, Hive::Babysitter::PrFixer.run(pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
+            end
+          end
+        end
+      end
+
+      assert_equal 1, comment_calls, "multibyte UTF-8 label error must not abort give_up before comment upsert"
+      events = read_events(project)
+      label_ev = events.find { |e| e["action"] == "label-apply" }
+      comment_ev = events.find { |e| e["action"] == "pr-comment" }
+      assert_equal "a" * 499, label_ev.fetch("message")
+      assert_equal "a" * 499, comment_ev.fetch("message")
+      assert events.any? { |e| e["action"] == "give-up" && e["outcome"] == "failure" }
     end
   end
 
@@ -1499,6 +1642,9 @@ class BabysitterPrFixerTest < Minitest::Test
   def test_shutdown_after_rebase_card_lookup_prevents_materialization
     with_tmp_dir do |dir|
       project = project_entry(dir)
+      Hive::Babysitter::Events.emit(
+        project: project, pr: 42, action: "pr-comment", outcome: "success", verdict: "NEEDS_POLISH"
+      )
       status = green_behind_status
       admission_open = true
       materialized = false

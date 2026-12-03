@@ -351,7 +351,25 @@ module Hive
         return :shutdown unless admission_open?
 
         repo_root = @project.fetch("path")
-        blocked_paths = unsafe_dep_auto_rebase_paths(repo_root, status)
+        blocked_paths = begin
+          unsafe_dep_auto_rebase_paths(repo_root, status)
+        rescue Hive::GhError => e
+          Hive::Babysitter::Events.emit(
+            project: @project,
+            pr: number,
+            action: "rebase",
+            outcome: "gh-error",
+            message: bounded_event_message(e.message),
+            duration_ms: duration_ms(started)
+          )
+          @logger&.event(
+            :fatal,
+            project: @project["name"],
+            pr: number,
+            message: "auto-rebase changed-files check failed: #{e.message}"
+          )
+          return :failure
+        end
         if blocked_paths.any?
           Hive::Babysitter::Events.emit(
             project: @project,

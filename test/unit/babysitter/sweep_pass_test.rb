@@ -75,22 +75,25 @@ class BabysitterSweepPassTest < Minitest::Test
       upserts = []
       make_status = method(:green_status)
 
+      repo_id = { "host" => "github.com", "repository" => "acme/demo" }
       with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(_p, n, **_k) { make_status.call(n) }) do
         with_replaced_singleton_method(Hive::Gh, :pr_changed_files, ->(_p, _n, **_k) { [ ".github/workflows/release.yml" ] }) do
-          with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(_p, **_k) { { "host" => "github.com", "repository" => "acme/demo" } }) do
-            with_replaced_singleton_method(Hive::Gh, :required_status_check_contexts, ->(**_k) { [] }) do
-              with_replaced_singleton_method(Hive::Babysitter::GhOps, :upsert_pr_comment, ->(**k) { upserts << k }) do
-                summary = Hive::Babysitter::SweepPass.run(
-                  project,
-                  cfg("enabled" => true),
-                  open_prs: [ pr ],
-                  now: NOW
-                )
-                assert summary[:ran]
-                assert summary[:dry_run]
-                assert_equal 1, summary[:evaluated]
-                assert_equal({ "UNSAFE_DEP" => 1 }, summary[:counts])
-                assert_equal :dry_run, summary[:prs].first[:comment_action]
+          with_replaced_singleton_method(Hive::Gh, :pr_file_content, ->(*_a, **_k) { "on:\n  push:\n    tags: [\"v*\"]\n" }) do
+            with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(_p, **_k) { repo_id }) do
+              with_replaced_singleton_method(Hive::Gh, :required_status_check_contexts, ->(**_k) { [] }) do
+                with_replaced_singleton_method(Hive::Babysitter::GhOps, :upsert_pr_comment, ->(**k) { upserts << k }) do
+                  summary = Hive::Babysitter::SweepPass.run(
+                    project,
+                    cfg("enabled" => true),
+                    open_prs: [ pr ],
+                    now: NOW
+                  )
+                  assert summary[:ran]
+                  assert summary[:dry_run]
+                  assert_equal 1, summary[:evaluated]
+                  assert_equal({ "UNSAFE_DEP" => 1 }, summary[:counts])
+                  assert_equal :dry_run, summary[:prs].first[:comment_action]
+                end
               end
             end
           end
@@ -169,49 +172,60 @@ class BabysitterSweepPassTest < Minitest::Test
     end
   end
 
-  def test_live_mode_upserts_non_ready_cards_and_respects_post_ready_cards_false
+  def test_live_mode_upserts_non_ready_cards_respects_post_ready_cards_and_preserves_repair_cards
     with_tmp_dir do |dir|
       project = project_entry(dir)
       pr_unsafe = sample_pr(20)
       pr_ready_no_card = sample_pr(21)
       pr_ready_with_card = sample_pr(22)
       pr_ready_lookup_err = sample_pr(23)
+      pr_repair_preserved = sample_pr(24, "reviewDecision" => "CHANGES_REQUESTED")
       upserts = []
       live_cfg = cfg("enabled" => true, "dry_run" => false, "post_comments" => true, "post_ready_cards" => false)
       make_status = method(:green_status)
+      repair_card_body = Hive::Babysitter::CommentCard.render_rebase_conflict(
+        pr: pr_repair_preserved,
+        status: make_status.call(24),
+        now: NOW
+      )
 
+      repo_id = { "host" => "github.com", "repository" => "acme/demo" }
       with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(_p, n, **_k) { make_status.call(n) }) do
         with_replaced_singleton_method(Hive::Gh, :pr_changed_files, lambda { |_p, n, **_k|
-          n == 20 ? [ ".github/workflows/release.yml" ] : [ "lib/ok.rb" ]
+          n == 20 ? [ "packaging/arch/PKGBUILD" ] : [ "lib/ok.rb" ]
         }) do
-          with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(_p, **_k) { { "host" => "github.com", "repository" => "acme/demo" } }) do
-            with_replaced_singleton_method(Hive::Gh, :required_status_check_contexts, ->(**_k) { [] }) do
-              with_replaced_singleton_method(Hive::Babysitter::GhOps, :find_status_comment, lambda { |pr_number:, **_k|
-                case pr_number
-                when 21 then nil
-                when 22 then { id: 88, login: "hive-bot", body: "<!-- hive-babysitter:status v=1 -->", legacy: false }
-                when 23 then raise Hive::GhError, "lookup failed"
-                end
-              }) do
-                with_replaced_singleton_method(Hive::Babysitter::GhOps, :upsert_pr_comment, lambda { |**kwargs|
-                  upserts << kwargs
-                  if kwargs[:pr_number] == 22
-                    Hive::Babysitter::GhOps::CommentResult.new(success: true, action: :unchanged, comment_id: 88, stdout: "", stderr: "")
-                  else
-                    Hive::Babysitter::GhOps::CommentResult.new(success: true, action: :created, comment_id: 99, stdout: "", stderr: "")
+          with_replaced_singleton_method(Hive::Gh, :pr_file_content, ->(*_a, **_k) { "on:\n  push:\n    tags: [\"v*\"]\n" }) do
+            with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(_p, **_k) { repo_id }) do
+              with_replaced_singleton_method(Hive::Gh, :required_status_check_contexts, ->(**_k) { [] }) do
+                with_replaced_singleton_method(Hive::Babysitter::GhOps, :find_status_comment, lambda { |pr_number:, **_k|
+                  case pr_number
+                  when 20, 21 then nil
+                  when 22 then { id: 88, login: "hive-bot", body: "<!-- hive-babysitter:status v=1 -->", legacy: false }
+                  when 23 then raise Hive::GhError, "lookup failed"
+                  when 24 then { id: 90, login: "hive-bot", body: repair_card_body, legacy: false }
                   end
                 }) do
-                  summary = Hive::Babysitter::SweepPass.run(
-                    project,
-                    live_cfg,
-                    open_prs: [ pr_unsafe, pr_ready_no_card, pr_ready_with_card, pr_ready_lookup_err ],
-                    now: NOW
-                  )
-                  by_num = summary[:prs].to_h { |row| [ row[:number], row ] }
-                  assert_equal :created, by_num.fetch(20)[:comment_action]
-                  assert_equal :skipped_ready, by_num.fetch(21)[:comment_action]
-                  assert_equal :unchanged, by_num.fetch(22)[:comment_action]
-                  assert_equal :failed, by_num.fetch(23)[:comment_action]
+                  with_replaced_singleton_method(Hive::Babysitter::GhOps, :upsert_pr_comment, lambda { |**kwargs|
+                    upserts << kwargs
+                    if kwargs[:pr_number] == 22
+                      Hive::Babysitter::GhOps::CommentResult.new(success: true, action: :unchanged, comment_id: 88, stdout: "", stderr: "")
+                    else
+                      Hive::Babysitter::GhOps::CommentResult.new(success: true, action: :created, comment_id: 99, stdout: "", stderr: "")
+                    end
+                  }) do
+                    summary = Hive::Babysitter::SweepPass.run(
+                      project,
+                      live_cfg,
+                      open_prs: [ pr_unsafe, pr_ready_no_card, pr_ready_with_card, pr_ready_lookup_err, pr_repair_preserved ],
+                      now: NOW
+                    )
+                    by_num = summary[:prs].to_h { |row| [ row[:number], row ] }
+                    assert_equal :created, by_num.fetch(20)[:comment_action]
+                    assert_equal :skipped_ready, by_num.fetch(21)[:comment_action]
+                    assert_equal :unchanged, by_num.fetch(22)[:comment_action]
+                    assert_equal :failed, by_num.fetch(23)[:comment_action]
+                    assert_equal :preserved_repair, by_num.fetch(24)[:comment_action]
+                  end
                 end
               end
             end
@@ -224,6 +238,38 @@ class BabysitterSweepPassTest < Minitest::Test
       assert events.any? { |e| e["pr"] == 20 && e["action"] == "sweep-card" && e["outcome"] == "success" }
       assert events.any? { |e| e["pr"] == 22 && e["action"] == "sweep-card" && e["outcome"] == "unchanged" }
       assert events.any? { |e| e["pr"] == 23 && e["action"] == "sweep-card" && e["outcome"] == "failure" }
+    end
+  end
+
+  def test_top_level_babysitter_dry_run_overrides_sweep_dry_run_false_and_sanitizes_report
+    with_tmp_dir do |dir|
+      project = project_entry(dir)
+      pr = sample_pr(
+        29,
+        "url" => "https://ghp_123456789012345678901234567890123456@github.com/acme/demo/pull/29\nInjected",
+        "headRefName" => "feat/bad\xFFbranch\nline"
+      )
+      upserts = []
+      top_dry_cfg = cfg("enabled" => true, "dry_run" => false, "post_comments" => true)
+      top_dry_cfg["babysitter"]["dry_run"] = true
+      make_status = method(:green_status)
+
+      with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(_p, n, **_k) { make_status.call(n) }) do
+        with_replaced_singleton_method(Hive::Gh, :pr_changed_files, ->(_p, _n, **_k) { [ "lib/a.rb" ] }) do
+          with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(_p, **_k) { nil }) do
+            with_replaced_singleton_method(Hive::Babysitter::GhOps, :upsert_pr_comment, ->(**k) { upserts << k }) do
+              summary = Hive::Babysitter::SweepPass.run(project, top_dry_cfg, open_prs: [ pr ], now: NOW)
+              assert summary[:dry_run], "top-level babysitter.dry_run: true must force sweep dry_run"
+              assert_equal :dry_run, summary[:prs].first[:comment_action]
+            end
+          end
+        end
+      end
+
+      assert_empty upserts
+      report = File.read(File.join(project.fetch("hive_state_path"), "babysitter", "sweep-reports", "pr-29.md"))
+      refute_includes report, "ghp_123456789012345678901234567890123456"
+      refute_includes report, "\nInjected"
     end
   end
 
@@ -251,20 +297,25 @@ class BabysitterSweepPassTest < Minitest::Test
       refute_path_exists File.join(dir, ".hive-state", "babysitter", "events.jsonl")
 
       # Live comment failure records failure event
+      repo_id = { "host" => "github.com", "repository" => "acme/demo" }
       with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(_p, n, **_k) { make_status.call(n) }) do
         with_replaced_singleton_method(Hive::Gh, :pr_changed_files, ->(_p, _n, **_k) { [ ".github/workflows/release.yml" ] }) do
-          with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(_p, **_k) { { "host" => "github.com", "repository" => "acme/demo" } }) do
-            with_replaced_singleton_method(Hive::Gh, :required_status_check_contexts, ->(**_k) { raise Hive::GhError, "403" }) do
-              with_replaced_singleton_method(Hive::Babysitter::GhOps, :upsert_pr_comment, lambda { |**_k|
-                Hive::Babysitter::GhOps::CommentResult.new(success: false, action: :failed, comment_id: nil, stdout: "", stderr: "HTTP 500")
-              }) do
-                summary = Hive::Babysitter::SweepPass.run(
-                  project,
-                  cfg("enabled" => true, "dry_run" => false, "post_comments" => true),
-                  open_prs: [ sample_pr(31) ],
-                  now: NOW
-                )
-                assert_equal :failed, summary[:prs].first[:comment_action]
+          with_replaced_singleton_method(Hive::Gh, :pr_file_content, ->(*_a, **_k) { "on:\n  push:\n    tags: [\"v*\"]\n" }) do
+            with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(_p, **_k) { repo_id }) do
+              with_replaced_singleton_method(Hive::Gh, :required_status_check_contexts, ->(**_k) { raise Hive::GhError, "403" }) do
+                with_replaced_singleton_method(Hive::Babysitter::GhOps, :find_status_comment, ->(**_k) { nil }) do
+                  with_replaced_singleton_method(Hive::Babysitter::GhOps, :upsert_pr_comment, lambda { |**_k|
+                    Hive::Babysitter::GhOps::CommentResult.new(success: false, action: :failed, comment_id: nil, stdout: "", stderr: "HTTP 500")
+                  }) do
+                    summary = Hive::Babysitter::SweepPass.run(
+                      project,
+                      cfg("enabled" => true, "dry_run" => false, "post_comments" => true),
+                      open_prs: [ sample_pr(31) ],
+                      now: NOW
+                    )
+                    assert_equal :failed, summary[:prs].first[:comment_action]
+                  end
+                end
               end
             end
           end
@@ -328,6 +379,17 @@ class BabysitterSweepPassTest < Minitest::Test
       # Interrupted run preserves nil last_sweep_at so next tick finishes
       state = JSON.parse(File.read(File.join(project.fetch("hive_state_path"), "babysitter", "sweep-state.json")))
       assert_nil state["last_sweep_at"]
+
+      # All-error run (selected.any? && evaluated == 0) also preserves last_sweep_at for immediate retry
+      with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(*_a, **_k) { raise Hive::GhError, "boom" }) do
+        with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(_p, **_k) { nil }) do
+          err_only = Hive::Babysitter::SweepPass.run(project, cfg("enabled" => true), open_prs: [ sample_pr(99) ], now: NOW)
+          assert_equal 0, err_only[:evaluated]
+          refute err_only[:interrupted]
+        end
+      end
+      state_after_err = JSON.parse(File.read(File.join(project.fetch("hive_state_path"), "babysitter", "sweep-state.json")))
+      assert_nil state_after_err["last_sweep_at"]
     end
   end
 
@@ -365,7 +427,8 @@ class BabysitterSweepPassTest < Minitest::Test
         sample_pr(41, "headRefName" => "feat/stalled"),
         sample_pr(42, "headRefName" => "feat/borrowed"),
         sample_pr(43, "headRefName" => "feat/final"),
-        sample_pr(44, "headRefName" => "feat/done")
+        sample_pr(44, "headRefName" => "feat/done"),
+        sample_pr(45, "headRefName" => "feat/truncated", "changedFiles" => 200)
       ]
 
       make_status = method(:green_status)
@@ -373,7 +436,7 @@ class BabysitterSweepPassTest < Minitest::Test
         if n == 40
           make_status.call(n, "headRefOid" => head_oid)
         else
-          rollup = n == 42 ? [] : [ { "name" => "ci", "conclusion" => "SUCCESS" } ]
+          rollup = n == 42 ? [ { "name" => "lint", "conclusion" => "SUCCESS" } ] : [ { "name" => "ci", "conclusion" => "SUCCESS" } ]
           make_status.call(n, "statusCheckRollup" => rollup)
         end
       }) do
@@ -385,7 +448,7 @@ class BabysitterSweepPassTest < Minitest::Test
               [ "ci" ]
             }) do
               summary = Hive::Babysitter::SweepPass.run(project, cfg("enabled" => true), open_prs: prs, now: NOW)
-              assert_equal 5, summary[:evaluated]
+              assert_equal 6, summary[:evaluated]
             end
           end
         end
@@ -396,6 +459,7 @@ class BabysitterSweepPassTest < Minitest::Test
       report_42 = File.read(File.join(project.fetch("hive_state_path"), "babysitter", "sweep-reports", "pr-42.md"))
       report_43 = File.read(File.join(project.fetch("hive_state_path"), "babysitter", "sweep-reports", "pr-43.md"))
       report_44 = File.read(File.join(project.fetch("hive_state_path"), "babysitter", "sweep-reports", "pr-44.md"))
+      report_45 = File.read(File.join(project.fetch("hive_state_path"), "babysitter", "sweep-reports", "pr-45.md"))
 
       assert_includes report_40, "Blind spot:"
       assert_includes report_40, "ahead of `main`"
@@ -404,6 +468,7 @@ class BabysitterSweepPassTest < Minitest::Test
       assert_includes report_42, "Missing required check(s)"
       assert_includes report_43, "Task `final-slug`"
       assert_includes report_44, "Eligible verdict (auto-close disabled in deterministic sweep)."
+      assert_includes report_45, "Truncated file list (1/200 inspected)"
     end
   end
 end

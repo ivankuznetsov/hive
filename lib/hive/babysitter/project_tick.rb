@@ -143,7 +143,7 @@ module Hive
             break
           end
 
-          status_by_pr[pr["number"].to_i] = status if status
+          status_by_pr[pr["number"].to_i] = status if status && !%i[success rebased].include?(outcome)
           summary[:total] += 1
           summary[:prs] << pr_result(pr, outcome, status: status)
           case outcome

@@ -1,3 +1,4 @@
+require "date"
 require "json"
 require "time"
 require "yaml"
@@ -40,7 +41,7 @@ module Hive
 
       WORKFLOW_PATH_RE = %r{\A\.github/workflows/[^/]+\.ya?ml\z}i
       FULL_OID_RE = /\A[0-9a-f]{40,64}\z/i
-      PR_TRIGGER_KEYS = %w[pull_request pull_request_target].freeze
+      PR_TRIGGER_KEYS = %w[pull_request].freeze
       CLEAN_MERGE_STATES = %w[CLEAN HAS_HOOKS].freeze
       GLOB_FLAGS = File::FNM_PATHNAME | File::FNM_EXTGLOB | File::FNM_DOTMATCH
       SIZE_EXEMPT_LABEL = "size/accepted-large".freeze
@@ -81,8 +82,10 @@ module Hive
         end
 
         def unsafe_dep_findings(pr:, status:, changed_files:, repo_root:, sweep_cfg:,
-                                required_checks: [], cfg: nil, head_commit: nil)
+                                required_checks: [], cfg: nil, head_commit: nil, identity: nil)
           files = Array(changed_files).map { |path| path.to_s.strip }.reject(&:empty?).uniq
+          reported_changed_files = pr["changedFiles"].to_i
+          changed_files_truncated = reported_changed_files > files.size
           patterns = Array(
             sweep_cfg&.dig("sensitive_paths") ||
             Hive::Config::DEFAULTS.dig("babysitter", "sweep", "sensitive_paths")
@@ -92,7 +95,13 @@ module Hive
           tag_only = files.filter_map do |path|
             next unless WORKFLOW_PATH_RE.match?(path)
 
-            inspect_workflow_blind_spot(path, repo_root: repo_root, head_commit: head_commit, cfg: cfg)
+            inspect_workflow_blind_spot(
+              path,
+              repo_root: repo_root,
+              head_commit: head_commit,
+              cfg: cfg,
+              identity: identity
+            )
           end
           bot_paths = if bot_author?(pr)
             files.select { |path| SUPPLY_CHAIN_PATHS.any? { |pat| path_matches_glob?(pat, path) } }
@@ -109,14 +118,15 @@ module Hive
             tag_only_workflows: tag_only,
             bot_supply_chain_paths: bot_paths,
             missing_required_checks: missing_required,
+            changed_files_truncated: changed_files_truncated,
             all_paths: (sensitive + tag_only.map { |entry| entry[:path] } + bot_paths).uniq
           }
         end
 
-        def auto_rebase_blocked_paths(pr:, status:, changed_files:, repo_root:, sweep_cfg:, cfg: nil)
+        def auto_rebase_blocked_paths(pr:, status:, changed_files:, repo_root:, sweep_cfg:, cfg: nil, identity: nil)
           head_oid = (status && status["headRefOid"]) || pr["headRefOid"]
           head_commit = FULL_OID_RE.match?(head_oid.to_s) ? head_oid.to_s : nil
-          unsafe_dep_findings(
+          findings = unsafe_dep_findings(
             pr: pr,
             status: status,
             changed_files: changed_files,
@@ -124,8 +134,16 @@ module Hive
             sweep_cfg: sweep_cfg,
             required_checks: [],
             cfg: cfg,
-            head_commit: head_commit
-          ).fetch(:all_paths)
+            head_commit: head_commit,
+            identity: identity
+          )
+          paths = findings.fetch(:all_paths)
+          if findings[:changed_files_truncated]
+            inspected = Array(changed_files).map { |path| path.to_s.strip }.reject(&:empty?).uniq.size
+            reported = pr["changedFiles"].to_i
+            paths = (paths + [ "(truncated file list: #{inspected}/#{reported} files)" ]).uniq
+          end
+          paths
         end
 
         def rollup_entries(status, pr = nil)
@@ -135,37 +153,49 @@ module Hive
 
         private
 
-        def inspect_workflow_blind_spot(path, repo_root:, head_commit:, cfg:)
-          content = read_workflow_content(path, repo_root: repo_root, head_commit: head_commit, cfg: cfg)
-          return nil if content.nil?
+        def inspect_workflow_blind_spot(path, repo_root:, head_commit:, cfg:, identity:)
+          content = read_workflow_content(
+            path,
+            repo_root: repo_root,
+            head_commit: head_commit,
+            cfg: cfg,
+            identity: identity
+          )
+          return { path: path, triggers: [ "unreadable" ] } if content.nil?
 
-          doc = YAML.safe_load(content)
-          return nil unless doc.is_a?(Hash)
+          doc = YAML.safe_load(content, permitted_classes: [ Date, Time ], aliases: true)
+          return { path: path, triggers: [ "unreadable" ] } unless doc.is_a?(Hash)
 
           triggers = doc.key?("on") ? doc["on"] : doc[true]
-          return nil if triggers.nil?
+          return { path: path, triggers: [ "unreadable" ] } if triggers.nil?
 
           trigger_names = extract_trigger_names(triggers)
           return nil if trigger_names.any? { |name| PR_TRIGGER_KEYS.include?(name) }
 
+          trigger_names = [ "none" ] if trigger_names.empty?
           { path: path, triggers: trigger_names }
         rescue Psych::Exception
-          nil
+          { path: path, triggers: [ "unreadable" ] }
         end
 
-        def read_workflow_content(path, repo_root:, head_commit:, cfg:)
-          if FULL_OID_RE.match?(head_commit.to_s)
-            out, _err, status = Hive::Gh.capture3(
-              "git", "show", "#{head_commit}:#{path}",
-              chdir: repo_root,
-              cfg: cfg
-            )
-            return out if status.success?
-          end
+        def read_workflow_content(path, repo_root:, head_commit:, cfg:, identity:)
+          return nil unless FULL_OID_RE.match?(head_commit.to_s)
 
-          disk_path = File.join(repo_root, path)
-          File.file?(disk_path) ? File.read(disk_path) : nil
-        rescue Hive::GhError, SystemCallError, IOError
+          out, _err, status = Hive::Gh.capture3(
+            "git", "show", "#{head_commit}:#{path}",
+            chdir: repo_root,
+            cfg: cfg
+          )
+          return out if status.success?
+
+          Hive::Gh.pr_file_content(
+            repo_root,
+            path: path,
+            ref: head_commit,
+            cfg: cfg,
+            identity: identity
+          )
+        rescue Hive::GhError
           nil
         end
 
@@ -192,12 +222,16 @@ module Hive
         end
       end
 
-      def initialize(project_entry:, cfg:, now: Time.now.utc)
+      def initialize(project_entry:, cfg:, now: Time.now.utc, identity: nil)
         @project_entry = project_entry
         @repo_root = project_entry.fetch("path")
         @cfg = cfg || {}
-        @sweep_cfg = default_sweep_cfg.merge(@cfg.dig("babysitter", "sweep") || {})
+        @sweep_cfg = Hive::Config.deep_merge(
+          Hive::Config.deep_dup(default_sweep_cfg),
+          @cfg.dig("babysitter", "sweep") || {}
+        )
         @now = now.utc
+        @identity = identity
       end
 
       def evaluate(pr:, status: nil, changed_files: [], correlation: nil, required_checks: [])
@@ -231,12 +265,19 @@ module Hive
         merge_state = ((status && status["mergeStateStatus"]) || pr["mergeStateStatus"]).to_s.upcase
         rollup = self.class.rollup_entries(status, pr)
         checks = CommentCard.summarize_checks(rollup)
+        additions = pr["additions"].to_i
+        deletions = pr["deletions"].to_i
+        changed_lines = additions + deletions
+        files_count = pr["changedFiles"].nil? ? Array(changed_files).size : pr["changedFiles"].to_i
         git_info = inspect_git(
           base_ref: base_ref,
           head_ref: pr["headRefName"].to_s,
           head_oid: head_sha,
-          pr_number: pr["number"]
+          pr_number: pr["number"],
+          changed_files_count: files_count,
+          changed_lines: changed_lines
         )
+        workflow_head_commit = git_info[:head_commit] || (FULL_OID_RE.match?(head_sha.to_s) ? head_sha.to_s : nil)
         unsafe = self.class.unsafe_dep_findings(
           pr: pr,
           status: status,
@@ -245,7 +286,8 @@ module Hive
           sweep_cfg: @sweep_cfg,
           required_checks: required_checks,
           cfg: @cfg,
-          head_commit: git_info[:head_commit]
+          head_commit: workflow_head_commit,
+          identity: @identity
         )
         superseded_proof = if correlation&.archived_superseded?
           {
@@ -259,9 +301,6 @@ module Hive
         end
 
         labels = extract_labels(pr)
-        additions = pr["additions"].to_i
-        deletions = pr["deletions"].to_i
-        files_count = pr["changedFiles"].nil? ? Array(changed_files).size : pr["changedFiles"].to_i
 
         {
           pr: pr,
@@ -284,7 +323,7 @@ module Hive
           changed_files_count: files_count,
           additions: additions,
           deletions: deletions,
-          changed_lines: additions + deletions,
+          changed_lines: changed_lines,
           age_days: compute_age_days(pr["updatedAt"] || pr["createdAt"]),
           give_up_count: count_give_ups(pr["number"]),
           behind: git_info[:behind],
@@ -301,10 +340,10 @@ module Hive
         unsafe[:sensitive_paths].any? ||
           unsafe[:tag_only_workflows].any? ||
           unsafe[:bot_supply_chain_paths].any? ||
-          unsafe[:missing_required_checks].any?
+          unsafe[:changed_files_truncated]
       end
 
-      def build_unsafe_dep(signals, zero_checks_only: false)
+      def build_unsafe_dep(signals, zero_checks_only: false, missing_required_only: false)
         unsafe = signals[:unsafe]
         evidence = []
         detail_parts = []
@@ -333,7 +372,18 @@ module Hive
           evidence << "**Bot supply-chain edit:** `#{signals[:author]}` modifies #{paths_str}."
         end
 
-        if unsafe[:missing_required_checks].any?
+        if unsafe[:changed_files_truncated]
+          inspected = signals[:changed_files].size
+          reported = signals[:changed_files_count]
+          if detail_parts.empty?
+            detail_parts << "Changed-file list truncated (#{inspected}/#{reported} files inspected); failing closed."
+          end
+          evidence << "**Truncated file list:** Inspected #{inspected} of #{reported} changed files; " \
+                      "cannot rule out sensitive or workflow paths."
+        end
+
+        if (missing_required_only || (!signals[:is_draft] && !signals[:checks_pending] && signals[:rollup].any?)) &&
+           unsafe[:missing_required_checks].any?
           missing_str = unsafe[:missing_required_checks].first(5).map { |c| "`#{c}`" }.join(", ")
           detail_parts << "Missing required status check(s): #{missing_str}." if detail_parts.empty?
           evidence << "**Missing required checks:** #{missing_str} not present in `statusCheckRollup`."
@@ -526,6 +576,9 @@ module Hive
         return build_stale_wait(signals, fallback_reason: "Draft PR is still in progress.") if signals[:is_draft]
         return build_stale_wait(signals, fallback_reason: "CI checks are still pending.") if signals[:checks_pending]
         return build_unsafe_dep(signals, zero_checks_only: true) if signals[:rollup].empty?
+        if signals[:unsafe][:missing_required_checks].any?
+          return build_unsafe_dep(signals, missing_required_only: true)
+        end
 
         if signals[:mergeable] == "MERGEABLE" &&
            CLEAN_MERGE_STATES.include?(signals[:merge_state]) &&
@@ -574,7 +627,7 @@ module Hive
         )
       end
 
-      def inspect_git(base_ref:, head_ref:, head_oid:, pr_number:)
+      def inspect_git(base_ref:, head_ref:, head_oid:, pr_number:, changed_files_count: nil, changed_lines: nil)
         empty = { base_commit: nil, head_commit: nil, behind: nil, ahead: nil, superseded_proof: nil }
         return empty unless File.directory?(@repo_root)
 
@@ -585,7 +638,12 @@ module Hive
         end
 
         behind, ahead = rev_list_counts(base_commit, head_commit)
-        proof = git_superseded_proof(base_commit, head_commit)
+        proof = git_superseded_proof(
+          base_commit,
+          head_commit,
+          changed_files_count: changed_files_count,
+          changed_lines: changed_lines
+        )
         {
           base_commit: base_commit,
           head_commit: head_commit,
@@ -653,7 +711,7 @@ module Hive
         [ nil, nil ]
       end
 
-      def git_superseded_proof(base_commit, head_commit)
+      def git_superseded_proof(base_commit, head_commit, changed_files_count: nil, changed_lines: nil)
         _out, _err, anc_status = Hive::Gh.capture3(
           "git", "merge-base", "--is-ancestor", head_commit, base_commit,
           chdir: @repo_root,
@@ -662,6 +720,26 @@ module Hive
         if anc_status.success?
           return { kind: "git_ancestor", base_commit: base_commit, head_commit: head_commit }
         end
+
+        # Require `git merge-tree --write-tree` to cleanly equal `base^{tree}` before
+        # trusting any supersession proof. This prevents false positives when a
+        # cherry-picked commit was later reverted on `base` or when a PR contains
+        # a merge commit carrying unique changes that `git cherry` ignores.
+        tree_out, _tree_err, tree_status = Hive::Gh.capture3(
+          "git", "merge-tree", "--write-tree", base_commit, head_commit,
+          chdir: @repo_root,
+          cfg: @cfg
+        )
+        return nil unless tree_status.success?
+
+        merged_tree = tree_out.lines.first.to_s.strip
+        base_tree_out, _bt_err, bt_status = Hive::Gh.capture3(
+          "git", "rev-parse", "--verify", "--quiet", "#{base_commit}^{tree}",
+          chdir: @repo_root,
+          cfg: @cfg
+        )
+        base_tree = base_tree_out.to_s.strip
+        return nil unless bt_status.success? && FULL_OID_RE.match?(merged_tree) && merged_tree == base_tree
 
         cherry_out, _cherry_err, cherry_status = Hive::Gh.capture3(
           "git", "cherry", base_commit, head_commit,
@@ -675,35 +753,22 @@ module Hive
               kind: "git_cherry",
               base_commit: base_commit,
               head_commit: head_commit,
-              matched_commits: lines.size
-            }
-          end
-        end
-
-        tree_out, _tree_err, tree_status = Hive::Gh.capture3(
-          "git", "merge-tree", "--write-tree", base_commit, head_commit,
-          chdir: @repo_root,
-          cfg: @cfg
-        )
-        if tree_status.success?
-          merged_tree = tree_out.lines.first.to_s.strip
-          base_tree_out, _bt_err, bt_status = Hive::Gh.capture3(
-            "git", "rev-parse", "--verify", "--quiet", "#{base_commit}^{tree}",
-            chdir: @repo_root,
-            cfg: @cfg
-          )
-          base_tree = base_tree_out.to_s.strip
-          if bt_status.success? && FULL_OID_RE.match?(merged_tree) && merged_tree == base_tree
-            return {
-              kind: "git_merge_tree",
-              base_commit: base_commit,
-              head_commit: head_commit,
+              matched_commits: lines.size,
               tree_oid: base_tree
             }
           end
         end
 
-        nil
+        # Do not mistake an empty-commit WIP PR (0 files, 0 lines changed) for a
+        # superseded PR just because its merged tree equals `base^{tree}`.
+        return nil if changed_files_count.to_i.zero? && changed_lines.to_i.zero?
+
+        {
+          kind: "git_merge_tree",
+          base_commit: base_commit,
+          head_commit: head_commit,
+          tree_oid: base_tree
+        }
       rescue Hive::GhError
         nil
       end

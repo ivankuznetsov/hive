@@ -59,7 +59,7 @@ class BabysitterStateCorrelatorTest < Minitest::Test
         dir,
         stage: "5-open-pr",
         slug: "open-pr-task",
-        pr_md: "---\npr_number: 42\npr_url: https://github.com/acme/demo/pull/42\n---\n<!-- COMPLETE -->\n"
+        pr_md: "---\npr_number: 42\ncreated: 2026-12-03\n---\n<!-- COMPLETE -->\n"
       )
       create_task(
         dir,
@@ -83,15 +83,129 @@ class BabysitterStateCorrelatorTest < Minitest::Test
       assert_equal :agent_working, by_branch.marker
       refute by_branch.borrowed_pr?
 
+      # Unquoted YAML date in frontmatter does not fail closed as ownership_unreadable
       by_number = correlator.correlate("number" => 42, "headRefName" => "other")
       assert_equal :active, by_number.status
       assert_equal :pr_number, by_number.matched_by
       assert_equal "open-pr-task", by_number.slug
+      refute by_number.borrowed_pr?
+      refute by_number.ownership_unreadable
 
       by_url = correlator.correlate("number" => 0, "headRefName" => "other", "url" => "https://example.test/custom/pull/77")
       assert_equal :active, by_url.status
       assert_equal :pr_url, by_url.matched_by
       assert_equal "url-only-task", by_url.slug
+    end
+  end
+
+  def test_rejects_cross_repo_fork_and_reused_branch_false_correlations
+    with_tmp_dir do |dir|
+      # Archived task for OTHER repo #42 must NEVER match THIS repo's #42
+      create_task(
+        dir,
+        stage: "9-done",
+        slug: "other-repo-42",
+        branch: "feat/shared",
+        pr_md: "---\npr_number: 42\npr_url: https://github.com/other/repo/pull/42\n---\n",
+        closure_json: JSON.generate("reason" => "superseded")
+      )
+      # Archived branch-only task must NEVER match a fork PR with the same branch name
+      create_task(
+        dir,
+        stage: "9-done",
+        slug: "branch-only-done",
+        branch: "feat/fork-name",
+        closure_json: JSON.generate("reason" => "already_delivered")
+      )
+      # Archived task bound to PR #90 must NEVER match a recreated PR #99 sharing its branch
+      create_task(
+        dir,
+        stage: "9-done",
+        slug: "bound-pr-90",
+        branch: "feat/reused",
+        pr_md: "---\npr_number: 90\npr_url: https://github.com/acme/demo/pull/90\n---\n",
+        closure_json: JSON.generate("reason" => "already_delivered")
+      )
+      # Task bound to same repo PR #55 with URL matches when URL is present, and by pr_number when repo matches
+      create_task(
+        dir,
+        stage: "5-open-pr",
+        slug: "same-repo-55",
+        pr_md: "---\npr_number: 55\npr_url: https://github.com/acme/demo/pull/55\n---\n"
+      )
+
+      correlator = Hive::Babysitter::StateCorrelator.new(project_entry(dir))
+
+      cross_repo = correlator.correlate(
+        "number" => 42, "headRefName" => "feat/shared", "url" => "https://github.com/acme/demo/pull/42"
+      )
+      refute cross_repo.tracked?, "must not match a task bound to another repository's PR #42"
+
+      fork_pr = correlator.correlate(
+        "number" => 101, "headRefName" => "feat/fork-name", "isCrossRepository" => true,
+        "url" => "https://github.com/acme/demo/pull/101"
+      )
+      refute fork_pr.tracked?, "must not match fork PR by bare branch name"
+
+      reused_branch = correlator.correlate(
+        "number" => 99, "headRefName" => "feat/reused", "url" => "https://github.com/acme/demo/pull/99"
+      )
+      refute reused_branch.tracked?, "must not match recreated PR by branch when task is bound to PR #90"
+
+      # Same repo URL match (highest priority) and same-repo pr_number match when URL differs in case/path
+      exact = correlator.correlate(
+        "number" => 55, "headRefName" => "other", "url" => "https://github.com/acme/demo/pull/55"
+      )
+      assert_equal :pr_url, exact.matched_by
+      assert_equal "same-repo-55", exact.slug
+
+      same_repo_num = correlator.correlate(
+        "number" => 55, "headRefName" => "other", "url" => "https://github.com/ACME/DEMO/pull/56"
+      )
+      assert_equal :pr_number, same_repo_num.matched_by
+      assert_equal "same-repo-55", same_repo_num.slug
+    end
+  end
+
+  def test_rejects_symlinks_and_handles_scan_system_call_errors
+    with_tmp_dir do |dir|
+      outside_dir = File.join(dir, "outside")
+      FileUtils.mkdir_p(outside_dir)
+      File.write(File.join(outside_dir, "secret.md"), "---\nsource: coding\n---\n")
+
+      stages_root = File.join(dir, ".hive-state", "stages")
+      FileUtils.mkdir_p(File.join(stages_root, "6-review"))
+      # Symlink stage dir and symlink task dir must be skipped
+      File.symlink(outside_dir, File.join(stages_root, "symlink-stage"))
+      File.symlink(outside_dir, File.join(stages_root, "6-review", "symlink-task"))
+
+      # Symlinked pr.md inside a real task folder fails closed (ownership_unreadable -> borrowed_pr)
+      real_task = create_task(dir, stage: "5-open-pr", slug: "symlink-file-task", branch: "feat/sym")
+      File.symlink(File.join(outside_dir, "secret.md"), File.join(real_task, "pr.md"))
+
+      correlator = Hive::Babysitter::StateCorrelator.new(project_entry(dir))
+      assert_equal [ "symlink-file-task" ], correlator.records.map { |r| r[:slug] }
+      corr = correlator.correlate("number" => 200, "headRefName" => "feat/sym")
+      assert_equal :borrowed, corr.status
+      assert corr.ownership_unreadable
+
+      # Symlink stages root itself is rejected cleanly
+      sym_proj = File.join(dir, "sym-proj")
+      FileUtils.mkdir_p(File.join(sym_proj, ".hive-state"))
+      File.symlink(outside_dir, File.join(sym_proj, ".hive-state", "stages"))
+      sym_corr = Hive::Babysitter::StateCorrelator.new(project_entry(sym_proj))
+      assert_empty sym_corr.records
+
+      # Dir.children / File.lstat SystemCallError rescued safely
+      with_replaced_singleton_method(Dir, :children, ->(_p) { raise Errno::EACCES, "denied" }) do
+        assert_empty Hive::Babysitter::StateCorrelator.new(project_entry(dir)).records
+      end
+      with_replaced_singleton_method(File, :realpath, ->(_p) { raise Errno::ENOENT, "gone" }) do
+        assert_empty Hive::Babysitter::StateCorrelator.new(project_entry(dir)).records
+        c = Hive::Babysitter::StateCorrelator.new(project_entry(dir))
+        refute c.send(:confined_directory?, real_task, dir)
+        refute c.send(:confined_regular_file?, File.join(outside_dir, "secret.md"), outside_dir)
+      end
     end
   end
 
@@ -220,7 +334,9 @@ class BabysitterStateCorrelatorTest < Minitest::Test
 
       correlator = Hive::Babysitter::StateCorrelator.new(project_entry(dir))
 
-      delivered = correlator.correlate("number" => 60, "headRefName" => "feat/delivered")
+      delivered = correlator.correlate(
+        "number" => 60, "headRefName" => "feat/delivered", "url" => "https://github.com/acme/demo/pull/60"
+      )
       assert_equal :archived_done, delivered.status
       assert delivered.archived_superseded?
       assert_equal "already_delivered", delivered.closure_reason
@@ -358,15 +474,13 @@ class BabysitterStateCorrelatorTest < Minitest::Test
       assert_equal :active, corr.status
       assert_equal :complete, corr.marker
 
-      # Exercise SystemCallError rescue on File.mtime and Worktree.read_pointer rescue
-      with_replaced_singleton_method(File, :mtime, ->(_p) { raise Errno::EACCES, "denied" }) do
-        with_replaced_singleton_method(Hive::Worktree, :read_pointer, ->(_f) { raise StandardError, "boom" }) do
-          c2 = Hive::Babysitter::StateCorrelator.new(project_entry(dir))
-          r2 = c2.correlate("number" => 80, "headRefName" => "feat/custom")
-          assert_equal :active, r2.status
-          assert_nil r2.last_activity_at
-          assert_equal folder, r2.folder
-        end
+      # Exercise SystemCallError rescue on latest_mtime and Worktree.read_pointer rescue
+      with_replaced_singleton_method(Hive::Worktree, :read_pointer, ->(_f) { raise StandardError, "boom" }) do
+        c2 = Hive::Babysitter::StateCorrelator.new(project_entry(dir))
+        r2 = c2.correlate("number" => 80, "headRefName" => "feat/custom")
+        assert_equal :active, r2.status
+        assert_equal File.realpath(folder), r2.folder
+        assert_nil c2.send(:latest_mtime, File.join(folder, "does-not-exist"), root: File.realpath(folder))
       end
     end
   end

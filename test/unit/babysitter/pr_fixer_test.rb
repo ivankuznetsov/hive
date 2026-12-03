@@ -1787,6 +1787,27 @@ class BabysitterPrFixerTest < Minitest::Test
     end
   end
 
+  def test_green_but_behind_auto_rebase_handles_changed_files_gh_error_cleanly
+    with_tmp_dir do |dir|
+      project = project_entry(dir)
+      materialized = false
+      status = green_behind_status
+
+      with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(_p, _n, **_k) { status }) do
+        with_replaced_singleton_method(Hive::Gh, :pr_changed_files, ->(*_a, **_k) { raise Hive::GhError, "api 502" }) do
+          with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(*_a) { materialized = true }) do
+            outcome = Hive::Babysitter::PrFixer.run(pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
+            assert_equal :failure, outcome
+          end
+        end
+      end
+
+      refute materialized, "GhError during changed-files check must fail closed without materializing worktree"
+      events = read_events(project)
+      assert events.any? { |e| e["action"] == "rebase" && e["outcome"] == "gh-error" && e["message"] == "api 502" }
+    end
+  end
+
   def read_events(project)
     File.readlines(File.join(project.fetch("hive_state_path"), "babysitter", "events.jsonl")).map { |line| JSON.parse(line) }
   end

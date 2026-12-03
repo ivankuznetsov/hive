@@ -89,11 +89,12 @@ class BabysitterSweepEvaluatorTest < Minitest::Test
       YAML
       run!("git", "-C", dir, "add", ".")
       run!("git", "-C", dir, "commit", "-m", "add release workflow", "--quiet")
+      head_oid = run!("git", "-C", dir, "rev-parse", "HEAD").strip
 
-      pr = base_pr("author" => { "login" => "dependabot[bot]" })
+      pr = base_pr("author" => { "login" => "dependabot[bot]" }, "headRefOid" => head_oid)
       result = evaluator_for(dir).evaluate(
         pr: pr,
-        status: green_status,
+        status: green_status("headRefOid" => head_oid),
         changed_files: [ ".github/workflows/release.yml" ]
       )
 
@@ -113,7 +114,20 @@ class BabysitterSweepEvaluatorTest < Minitest::Test
       FileUtils.mkdir_p(File.join(dir, ".github", "workflows"))
       File.write(File.join(dir, ".github", "workflows", "dispatch.yml"), "name: Manual\non: workflow_dispatch\n")
       File.write(File.join(dir, ".github", "workflows", "schedule.yml"), "name: Cron\non:\n  - schedule\n")
-      File.write(File.join(dir, ".github", "workflows", "pr_ci.yml"), "name: CI\non:\n  pull_request:\n  push:\n")
+      File.write(File.join(dir, ".github", "workflows", "pr_target.yml"), "name: PR Target\non:\n  pull_request_target:\n")
+      File.write(File.join(dir, ".github", "workflows", "empty_on.yml"), "name: Empty\non: []\n")
+      File.write(File.join(dir, ".github", "workflows", "pr_ci.yml"), <<~YAML)
+        name: CI
+        x-date: 2026-12-03
+        x-defaults: &defaults
+          runs-on: ubuntu-latest
+        on:
+          pull_request:
+          push:
+        jobs:
+          test:
+            <<: *defaults
+      YAML
       File.write(File.join(dir, ".github", "workflows", "broken.yml"), "on: [unterminated\n")
       File.write(File.join(dir, ".github", "workflows", "weird_on.yml"), "name: Odd\non: 123\n")
       File.write(File.join(dir, ".github", "workflows", "push_branch.yml"), "name: Main\non:\n  push:\n    branches: [main]\n")
@@ -139,17 +153,18 @@ class BabysitterSweepEvaluatorTest < Minitest::Test
       )
       assert_equal "UNSAFE_DEP", r_pkg.verdict
 
-      # Non-PR workflow variants (string, array, push branch, numeric on)
-      %w[dispatch.yml schedule.yml push_branch.yml weird_on.yml].each do |wf|
+      # Non-PR workflow variants (string, array, pull_request_target, empty on, push branch, numeric on)
+      %w[dispatch.yml schedule.yml pr_target.yml empty_on.yml push_branch.yml weird_on.yml].each do |wf|
         res = ev.evaluate(
           pr: base_pr("headRefOid" => head_oid),
           status: green_status("headRefOid" => head_oid),
           changed_files: [ ".github/workflows/#{wf}" ]
         )
         assert_equal "UNSAFE_DEP", res.verdict, "expected #{wf} to be UNSAFE_DEP"
+        assert_match(/none/, res.detail) if wf == "empty_on.yml"
       end
 
-      # PR-triggered workflow edited by human is safe -> READY_TO_MERGE
+      # PR-triggered workflow with YAML anchors & unquoted dates edited by human is safe -> READY_TO_MERGE
       r_pr_ci = ev.evaluate(
         pr: base_pr("headRefOid" => head_oid),
         status: green_status("headRefOid" => head_oid),
@@ -165,42 +180,71 @@ class BabysitterSweepEvaluatorTest < Minitest::Test
       )
       assert_equal "UNSAFE_DEP", r_bot.verdict
 
-      # Broken workflow YAML & GhError on git show do not crash
+      # Malformed workflow YAML fails CLOSED (UNSAFE_DEP, triggers: unreadable)
       r_broken = ev.evaluate(
         pr: base_pr("headRefOid" => head_oid),
         status: green_status("headRefOid" => head_oid),
         changed_files: [ ".github/workflows/broken.yml" ]
       )
-      assert_equal "READY_TO_MERGE", r_broken.verdict
+      assert_equal "UNSAFE_DEP", r_broken.verdict
+      assert_match(/unreadable/, r_broken.detail)
 
+      # Unfetched PR head reads exact workflow blob via Hive::Gh.pr_file_content (never local working tree!)
+      remote_oid = "f" * 40
+      remote_call = nil
+      with_replaced_singleton_method(Hive::Gh, :pr_file_content, lambda { |_p, path:, ref:, **_k|
+        remote_call = [ path, ref ]
+        "name: Changed\non:\n  push:\n    tags: [\"v*\"]\n"
+      }) do
+        r_remote = ev.evaluate(
+          pr: base_pr("headRefOid" => remote_oid),
+          status: green_status("headRefOid" => remote_oid),
+          changed_files: [ ".github/workflows/pr_ci.yml" ]
+        )
+        assert_equal "UNSAFE_DEP", r_remote.verdict
+        assert_match(/push\.tags/, r_remote.detail)
+      end
+      assert_equal [ ".github/workflows/pr_ci.yml", remote_oid ], remote_call
+
+      # Unreadable workflow (GhError) AND truncated file list both fail CLOSED in auto_rebase_blocked_paths
       with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_a, **_k) { raise Hive::GhError, "git error" }) do
         blocked = Hive::Babysitter::SweepEvaluator.auto_rebase_blocked_paths(
-          pr: base_pr("headRefOid" => head_oid),
+          pr: base_pr("headRefOid" => head_oid, "changedFiles" => 150),
           status: green_status("headRefOid" => head_oid),
           changed_files: [ ".github/workflows/dispatch.yml" ],
           repo_root: dir,
           sweep_cfg: base_cfg.dig("babysitter", "sweep")
         )
-        assert_empty blocked
+        assert_includes blocked, ".github/workflows/dispatch.yml"
+        assert blocked.any? { |p| p.include?("truncated file list: 1/150") }
       end
+
+      # Truncated file list triggers UNSAFE_DEP in evaluator
+      r_trunc = ev.evaluate(
+        pr: base_pr("headRefOid" => head_oid, "changedFiles" => 120),
+        status: green_status("headRefOid" => head_oid),
+        changed_files: [ "lib/a.rb" ]
+      )
+      assert_equal "UNSAFE_DEP", r_trunc.verdict
+      assert_match(/Changed-file list truncated/, r_trunc.detail)
     end
   end
 
-  def test_zero_check_pr_with_and_without_required_checks_triggers_unsafe_dep
+  def test_zero_check_and_missing_required_checks_gating
     with_tmp_dir do |dir|
       ev = evaluator_for(dir)
 
-      # With required checks missing -> high-precedence UNSAFE_DEP
+      # Non-draft, non-pending PR with some passing checks but missing a required check -> UNSAFE_DEP
       r_req = ev.evaluate(
         pr: base_pr,
-        status: green_status("statusCheckRollup" => []),
+        status: green_status("statusCheckRollup" => [ { "name" => "lint", "conclusion" => "SUCCESS" } ]),
         changed_files: [ "lib/app.rb" ],
         required_checks: [ "ci", "rubocop" ]
       )
       assert_equal "UNSAFE_DEP", r_req.verdict
       assert_match(/Missing required status check/, r_req.detail)
 
-      # Zero checks without required checks on an otherwise clean PR -> UNSAFE_DEP (never READY_TO_MERGE!)
+      # Zero checks on an otherwise clean PR -> UNSAFE_DEP (never READY_TO_MERGE!)
       r_zero = ev.evaluate(
         pr: base_pr,
         status: green_status("statusCheckRollup" => []),
@@ -209,6 +253,44 @@ class BabysitterSweepEvaluatorTest < Minitest::Test
       )
       assert_equal "UNSAFE_DEP", r_zero.verdict
       assert_match(/No CI checks reported/, r_zero.detail)
+
+      # Required checks MUST NOT cause UNSAFE_DEP on drafts, pending CI, fork PRs, or SUPERSEDED PRs
+      r_draft = ev.evaluate(
+        pr: base_pr("isDraft" => true),
+        status: green_status("statusCheckRollup" => []),
+        changed_files: [ "lib/app.rb" ],
+        required_checks: [ "ci" ]
+      )
+      assert_equal "STALE_WAIT", r_draft.verdict
+
+      r_pending = ev.evaluate(
+        pr: base_pr,
+        status: green_status("statusCheckRollup" => [ { "name" => "lint", "status" => "IN_PROGRESS" } ]),
+        changed_files: [ "lib/app.rb" ],
+        required_checks: [ "ci" ]
+      )
+      assert_equal "STALE_WAIT", r_pending.verdict
+
+      r_fork = ev.evaluate(
+        pr: base_pr("isCrossRepository" => true, "mergeStateStatus" => "BLOCKED"),
+        status: green_status("mergeStateStatus" => "BLOCKED", "statusCheckRollup" => []),
+        changed_files: [ "lib/app.rb" ],
+        required_checks: [ "ci" ]
+      )
+      assert_equal "STALE_WAIT", r_fork.verdict
+
+      corr = Hive::Babysitter::StateCorrelator::Correlation.new(
+        status: :archived_done, stage: "9-done", slug: "old", marker: :complete,
+        borrowed_pr: false, closure_reason: "superseded"
+      )
+      r_sup = ev.evaluate(
+        pr: base_pr,
+        status: green_status("statusCheckRollup" => [ { "name" => "old-ci", "conclusion" => "SUCCESS" } ]),
+        changed_files: [ "lib/app.rb" ],
+        correlation: corr,
+        required_checks: [ "new-required-ci" ]
+      )
+      assert_equal "SUPERSEDED", r_sup.verdict
     end
   end
 
@@ -269,12 +351,69 @@ class BabysitterSweepEvaluatorTest < Minitest::Test
 
       # 3. git ancestor proof: branch commit is already directly on main (using branch ref lookup without headRefOid)
       r_anc = ev.evaluate(
-        pr: base_pr("headRefName" => "main", "headRefOid" => "unknown"),
+        pr: base_pr("headRefName" => "main", "headRefOid" => "unknown", "changedFiles" => 0),
         status: green_status("headRefOid" => "unknown"),
         changed_files: []
       )
       assert_equal "SUPERSEDED", r_anc.verdict
       assert_equal "git_ancestor", r_anc.deterministic_proof.fetch(:kind)
+
+      # 3b. Empty-commit WIP PR (0 files, 0 lines) must NOT be misclassified as SUPERSEDED
+      run!("git", "-C", dir, "checkout", "-b", "feat/empty-wip", "main", "--quiet")
+      run!("git", "-C", dir, "commit", "--allow-empty", "-m", "wip empty", "--quiet")
+      empty_head = run!("git", "-C", dir, "rev-parse", "HEAD").strip
+      r_empty = ev.evaluate(
+        pr: base_pr("headRefName" => "feat/empty-wip", "headRefOid" => empty_head,
+                    "additions" => 0, "deletions" => 0, "changedFiles" => 0),
+        status: green_status("headRefOid" => empty_head),
+        changed_files: []
+      )
+      assert_equal "READY_TO_MERGE", r_empty.verdict
+
+      # 3c. Cherry-picked commit later REVERTED on diverged main must NOT be SUPERSEDED (merge-tree disagrees)
+      run!("git", "-C", dir, "checkout", "main", "--quiet")
+      run!("git", "-C", dir, "checkout", "-b", "feat/reverted", "--quiet")
+      File.write(File.join(dir, "reverted.txt"), "feature\n")
+      run!("git", "-C", dir, "add", "reverted.txt")
+      run!("git", "-C", dir, "commit", "-m", "add feature", "--quiet")
+      reverted_pr_head = run!("git", "-C", dir, "rev-parse", "HEAD").strip
+      run!("git", "-C", dir, "checkout", "main", "--quiet")
+      File.write(File.join(dir, "diverge.txt"), "main moved\n")
+      run!("git", "-C", dir, "add", "diverge.txt")
+      run!("git", "-C", dir, "commit", "-m", "advance main before cherry-pick", "--quiet")
+      run!("git", "-C", dir, "cherry-pick", reverted_pr_head, "--quiet")
+      run!("git", "-C", dir, "revert", "--no-edit", "HEAD", "--quiet")
+      run!("git", "-C", dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+      r_reverted = ev.evaluate(
+        pr: base_pr("headRefName" => "feat/reverted", "headRefOid" => reverted_pr_head),
+        status: green_status("headRefOid" => reverted_pr_head),
+        changed_files: [ "reverted.txt" ]
+      )
+      assert_equal "READY_TO_MERGE", r_reverted.verdict
+
+      # 3d. PR with cherry-picked commit + merge commit introducing extra file must NOT be SUPERSEDED
+      run!("git", "-C", dir, "checkout", "-b", "feat/side", "main", "--quiet")
+      File.write(File.join(dir, "extra.txt"), "extra change\n")
+      run!("git", "-C", dir, "add", "extra.txt")
+      run!("git", "-C", dir, "commit", "-m", "side change", "--quiet")
+      run!("git", "-C", dir, "checkout", "-b", "feat/with-merge", "main", "--quiet")
+      File.write(File.join(dir, "picked.txt"), "picked\n")
+      run!("git", "-C", dir, "add", "picked.txt")
+      run!("git", "-C", dir, "commit", "-m", "picked commit", "--quiet")
+      picked_sha = run!("git", "-C", dir, "rev-parse", "HEAD").strip
+      run!("git", "-C", dir, "merge", "--no-ff", "feat/side", "-m", "merge side", "--quiet")
+      merge_pr_head = run!("git", "-C", dir, "rev-parse", "HEAD").strip
+      run!("git", "-C", dir, "checkout", "main", "--quiet")
+      run!("git", "-C", dir, "cherry-pick", picked_sha, "--quiet")
+      run!("git", "-C", dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+      r_merge_pr = ev.evaluate(
+        pr: base_pr("headRefName" => "feat/with-merge", "headRefOid" => merge_pr_head, "changedFiles" => 2),
+        status: green_status("headRefOid" => merge_pr_head),
+        changed_files: [ "picked.txt", "extra.txt" ]
+      )
+      assert_equal "READY_TO_MERGE", r_merge_pr.verdict
 
       # Unresolvable branch ref without headRefOid falls back to nil gracefully
       r_missing_ref = ev.evaluate(
@@ -349,10 +488,11 @@ class BabysitterSweepEvaluatorTest < Minitest::Test
       FileUtils.rm_f(events_path)
 
       # 4. Conflicting across > 15 files -> NEEDS_REDESIGN
+      twenty_files = (1..20).map { |i| "lib/file_#{i}.rb" }
       r_files = ev.evaluate(
         pr: base_pr("mergeable" => "CONFLICTING", "mergeStateStatus" => "DIRTY", "changedFiles" => 20),
         status: green_status("mergeable" => "CONFLICTING", "mergeStateStatus" => "DIRTY"),
-        changed_files: [ "lib/a.rb" ]
+        changed_files: twenty_files
       )
       assert_equal "NEEDS_REDESIGN", r_files.verdict
       assert_match(/20 files/, r_files.detail)
@@ -365,7 +505,7 @@ class BabysitterSweepEvaluatorTest < Minitest::Test
       r_behind = ev_behind.evaluate(
         pr: base_pr("mergeable" => "CONFLICTING", "mergeStateStatus" => "DIRTY", "changedFiles" => 2),
         status: green_status("mergeable" => "CONFLICTING", "mergeStateStatus" => "DIRTY"),
-        changed_files: [ "lib/a.rb" ]
+        changed_files: [ "lib/a.rb", "lib/b.rb" ]
       )
       assert_equal "NEEDS_REDESIGN", r_behind.verdict
       assert_match(/250 commits behind/, r_behind.detail)
@@ -394,7 +534,7 @@ class BabysitterSweepEvaluatorTest < Minitest::Test
       r_conflict = ev.evaluate(
         pr: base_pr("mergeable" => "CONFLICTING", "mergeStateStatus" => "DIRTY", "changedFiles" => 3),
         status: green_status("mergeable" => "CONFLICTING", "mergeStateStatus" => "DIRTY"),
-        changed_files: [ "lib/a.rb" ]
+        changed_files: [ "lib/a.rb", "lib/b.rb", "lib/c.rb" ]
       )
       assert_equal "NEEDS_POLISH", r_conflict.verdict
 
@@ -520,21 +660,30 @@ class BabysitterSweepEvaluatorTest < Minitest::Test
       )
 
       # UNSAFE_DEP > SUPERSEDED > NEEDS_REDESIGN > NEEDS_POLISH > STALE_WAIT > READY_TO_MERGE
-      r1 = ev.evaluate(
-        pr: base_pr("additions" => 9000, "reviewDecision" => "CHANGES_REQUESTED", "updatedAt" => (NOW - 30 * 86_400).iso8601),
-        status: green_status,
-        changed_files: [ ".github/workflows/release.yml" ],
-        correlation: archived_corr
-      )
+      r1 = with_replaced_singleton_method(Hive::Gh, :pr_file_content, ->(*_a, **_k) { "on:\n  push:\n    tags: [\"v*\"]\n" }) do
+        ev.evaluate(
+          pr: base_pr("additions" => 9000, "reviewDecision" => "CHANGES_REQUESTED", "updatedAt" => (NOW - 30 * 86_400).iso8601),
+          status: green_status,
+          changed_files: [ ".github/workflows/release.yml" ],
+          correlation: archived_corr
+        )
+      end
       assert_equal "UNSAFE_DEP", r1.verdict
 
-      r2 = ev.evaluate(
+      # Partial auto_close override preserves nested defaults via deep_merge
+      partial_ev = Hive::Babysitter::SweepEvaluator.new(
+        project_entry: project_entry(dir),
+        cfg: { "babysitter" => { "sweep" => { "auto_close" => { "enabled" => false } } } },
+        now: NOW
+      )
+      r2 = partial_ev.evaluate(
         pr: base_pr("additions" => 9000, "reviewDecision" => "CHANGES_REQUESTED", "updatedAt" => (NOW - 30 * 86_400).iso8601),
         status: green_status,
         changed_files: [ "lib/normal.rb" ],
         correlation: archived_corr
       )
       assert_equal "SUPERSEDED", r2.verdict
+      assert r2.close_eligible_verdict
 
       r3 = ev.evaluate(
         pr: base_pr("additions" => 9000, "reviewDecision" => "CHANGES_REQUESTED", "updatedAt" => (NOW - 30 * 86_400).iso8601),

@@ -1263,29 +1263,79 @@ def test_list_open_prs_parses_gh_json_array
   assert_equal "/tmp/repo", captured.last.fetch(:chdir)
 end
 
-def test_pr_changed_files_parses_paths_and_raises_on_errors
+def test_pr_changed_files_paginates_and_raises_on_errors
   ok = Hive::Gh::CommandStatus.new(exitstatus: 0)
   fail_status = Hive::Gh::CommandStatus.new(exitstatus: 1)
+  id = { "host" => "github.com", "repository" => "acme/demo" }
 
-  json = '{"files":[{"path":"lib/a.rb"},{"path":" "},"lib/b.rb"]}'
+  paginated = "[\"lib/a.rb\",\" \"]\n[\"lib/b.rb\",\"lib/a.rb\"]\n"
   captured = nil
-  with_replaced_singleton_method(Hive::Gh, :capture3, lambda { |*cmd, **kwargs|
-    captured = [ cmd, kwargs ]
-    [ json, "", ok ]
-  }) do
-    assert_equal %w[lib/a.rb lib/b.rb], Hive::Gh.pr_changed_files("/tmp/repo", 42)
+  with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(_p, **_k) { id }) do
+    with_replaced_singleton_method(Hive::Gh, :capture3, lambda { |*cmd, **kwargs|
+      captured = [ cmd, kwargs ]
+      [ paginated, "", ok ]
+    }) do
+      assert_equal %w[lib/a.rb lib/b.rb], Hive::Gh.pr_changed_files("/tmp/repo", 42)
+    end
   end
-  assert_equal [ "gh", "pr", "view", "42", "--json", "files" ], captured.first
+  assert_equal [
+    "gh", "api", "--hostname", "github.com", "--paginate",
+    "repos/acme/demo/pulls/42/files?per_page=100", "--jq", "[.[].filename]"
+  ], captured.first
   assert_equal "/tmp/repo", captured.last.fetch(:chdir)
 
-  with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_c, **_k) { [ "", "boom", fail_status ] }) do
-    assert_raises(Hive::GhError) { Hive::Gh.pr_changed_files("/tmp/repo", 42) }
+  # Single-page array and empty response
+  with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_c, **_k) { [ '["lib/only.rb"]', "", ok ] }) do
+    assert_equal %w[lib/only.rb], Hive::Gh.pr_changed_files("/tmp/repo", 42, identity: id)
   end
-  with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_c, **_k) { [ "[]", "", ok ] }) do
-    assert_raises(Hive::GhError) { Hive::Gh.pr_changed_files("/tmp/repo", 42) }
+  with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_c, **_k) { [ "  \n", "", ok ] }) do
+    assert_equal [], Hive::Gh.pr_changed_files("/tmp/repo", 42, identity: id)
+  end
+
+  # Invalid PR number, non-zero exit, non-array JSON, multi-line non-array, and unparseable JSON
+  assert_raises(Hive::GhError) { Hive::Gh.pr_changed_files("/tmp/repo", 0, identity: id) }
+  with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_c, **_k) { [ "", "boom", fail_status ] }) do
+    assert_raises(Hive::GhError) { Hive::Gh.pr_changed_files("/tmp/repo", 42, identity: id) }
+  end
+  with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_c, **_k) { [ "{}", "", ok ] }) do
+    assert_raises(Hive::GhError) { Hive::Gh.pr_changed_files("/tmp/repo", 42, identity: id) }
+  end
+  with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_c, **_k) { [ "[\"a.rb\"]\n{\"bad\":1}\n", "", ok ] }) do
+    assert_raises(Hive::GhError) { Hive::Gh.pr_changed_files("/tmp/repo", 42, identity: id) }
   end
   with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_c, **_k) { [ "{bad", "", ok ] }) do
-    assert_raises(Hive::GhError) { Hive::Gh.pr_changed_files("/tmp/repo", 42) }
+    assert_raises(Hive::GhError) { Hive::Gh.pr_changed_files("/tmp/repo", 42, identity: id) }
+  end
+end
+
+def test_pr_file_content_fetches_raw_file_at_ref_and_validates_inputs
+  ok = Hive::Gh::CommandStatus.new(exitstatus: 0)
+  fail_status = Hive::Gh::CommandStatus.new(exitstatus: 1)
+  id = { "host" => "github.com", "repository" => "acme/demo" }
+  sha = "a" * 40
+  captured = nil
+
+  with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(_p, **_k) { id }) do
+    with_replaced_singleton_method(Hive::Gh, :capture3, lambda { |*cmd, **kwargs|
+      captured = [ cmd, kwargs ]
+      [ "name: Release\n", "", ok ]
+    }) do
+      out = Hive::Gh.pr_file_content("/tmp/repo", path: ".github/workflows/release.yml", ref: sha)
+      assert_equal "name: Release\n", out
+    end
+  end
+  assert_equal [
+    "gh", "api", "--hostname", "github.com",
+    "-H", "Accept: application/vnd.github.raw+json",
+    "repos/acme/demo/contents/.github/workflows/release.yml?ref=#{sha}"
+  ], captured.first
+  assert_equal 256 * 1024, captured.last.fetch(:max_stdout_bytes)
+
+  assert_raises(Hive::GhError) { Hive::Gh.pr_file_content("/tmp/repo", path: "../secret", ref: sha, identity: id) }
+  assert_raises(Hive::GhError) { Hive::Gh.pr_file_content("/tmp/repo", path: "/etc/passwd", ref: sha, identity: id) }
+  assert_raises(Hive::GhError) { Hive::Gh.pr_file_content("/tmp/repo", path: "lib/a.rb", ref: "bad ref", identity: id) }
+  with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_c, **_k) { [ "", "not found", fail_status ] }) do
+    assert_raises(Hive::GhError) { Hive::Gh.pr_file_content("/tmp/repo", path: "lib/a.rb", ref: sha, identity: id) }
   end
 end
 

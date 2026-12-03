@@ -23,6 +23,7 @@ module Hive
     class SweepPass
       STATE_FILE = "sweep-state.json".freeze
       REPORTS_DIR = "sweep-reports".freeze
+      HIGH_SEVERITY_SWEEP_VERDICTS = %w[UNSAFE_DEP SUPERSEDED NEEDS_REDESIGN].freeze
       EPOCH = Time.at(0).utc
 
       def self.run(project_entry, cfg, **options)
@@ -36,8 +37,11 @@ module Hive
         @repo_root = project_entry.fetch("path")
         @event_project = @project_entry.merge("hive_state_path" => hive_state_path)
         @cfg = cfg || {}
-        @sweep_cfg = default_sweep_cfg.merge(@cfg.dig("babysitter", "sweep") || {})
-        @effective_dry_run = dry_run || (@sweep_cfg["dry_run"] != false)
+        @sweep_cfg = Hive::Config.deep_merge(
+          Hive::Config.deep_dup(default_sweep_cfg),
+          @cfg.dig("babysitter", "sweep") || {}
+        )
+        @effective_dry_run = dry_run || (@cfg.dig("babysitter", "dry_run") == true) || (@sweep_cfg["dry_run"] != false)
         @logger = logger
         @open_prs = open_prs
         @viewer_cache = viewer_cache || {}
@@ -68,7 +72,8 @@ module Hive
         evaluator = SweepEvaluator.new(
           project_entry: @project_entry,
           cfg: @cfg,
-          now: @now
+          now: @now,
+          identity: repository_identity
         )
 
         required_checks_cache = {}
@@ -93,13 +98,15 @@ module Hive
           counts[entry[:verdict]] += 1 if entry[:verdict]
         end
 
-        persist_state(state, open_prs: prs, interrupted: interrupted) unless @observe_only
+        evaluated = entries.count { |entry| entry[:error].nil? }
+        advance_clock = !interrupted && (selected.empty? || evaluated.positive?)
+        persist_state(state, open_prs: prs, advance_clock: advance_clock) unless @observe_only
 
         {
           ran: true,
           skipped_reason: nil,
           dry_run: @effective_dry_run,
-          evaluated: entries.count { |entry| entry[:error].nil? },
+          evaluated: evaluated,
           interrupted: interrupted,
           counts: counts,
           prs: entries,
@@ -183,7 +190,7 @@ module Hive
         started = Time.now
         num = pr.fetch("number").to_i
         status = @status_by_pr[num] || Hive::Gh.pr_status_rollup(@repo_root, num, cfg: @cfg)
-        changed_files = Hive::Gh.pr_changed_files(@repo_root, num, cfg: @cfg)
+        changed_files = Hive::Gh.pr_changed_files(@repo_root, num, cfg: @cfg, identity: repository_identity)
         base_ref = (status && status["baseRefName"]) || pr["baseRefName"] || "main"
         required_checks = required_checks_for(base_ref, required_checks_cache)
         correlation = correlator.correlate(pr)
@@ -302,14 +309,13 @@ module Hive
       end
 
       def publish_sweep_card(pr_number:, result:, card_body:)
-        existing_arg = :lookup
-        if result.verdict == "READY_TO_MERGE" && @sweep_cfg["post_ready_cards"] != true
-          existing = lookup_existing_card(pr_number)
-          return :failed if existing == :error
-          return :skipped_ready if existing.nil?
+        existing = lookup_existing_card(pr_number, verdict: result.verdict)
+        return :failed if existing == :error
 
-          existing_arg = existing
+        if result.verdict == "READY_TO_MERGE" && @sweep_cfg["post_ready_cards"] != true && existing.nil?
+          return :skipped_ready
         end
+        return :preserved_repair if existing && preserve_repair_card?(existing, result)
 
         comment_result = Hive::Babysitter::GhOps.upsert_pr_comment(
           repo_root: @repo_root,
@@ -318,13 +324,23 @@ module Hive
           cfg: @cfg,
           dry_run: false,
           viewer_cache: @viewer_cache,
-          existing_comment: existing_arg
+          existing_comment: existing
         )
         emit_sweep_card_event(pr_number, result.verdict, comment_result)
         comment_result.action
       end
 
-      def lookup_existing_card(pr_number)
+      def preserve_repair_card?(existing, result)
+        return false if existing[:legacy] || HIGH_SEVERITY_SWEEP_VERDICTS.include?(result.verdict)
+
+        meta = CommentCard.parse_meta(existing[:body])
+        return false unless meta && meta["mode"] == "repair"
+
+        head_sha = result.signals[:head_sha].to_s
+        !head_sha.empty? && head_sha != "unknown" && meta["head"] == head_sha
+      end
+
+      def lookup_existing_card(pr_number, verdict:)
         Hive::Babysitter::GhOps.find_status_comment(
           repo_root: @repo_root,
           pr_number: pr_number,
@@ -337,7 +353,7 @@ module Hive
           pr: pr_number,
           action: "sweep-card",
           outcome: "failure",
-          verdict: "READY_TO_MERGE",
+          verdict: verdict,
           message: bounded_message(e.message)
         )
         :error
@@ -413,7 +429,10 @@ module Hive
           wf = unsafe[:tag_only_workflows].first
           triggers = CommentCard.inline_code(wf[:triggers].join(", "))
           "Blind spot: `#{CommentCard.inline_code(wf[:path])}` (`#{triggers}` only)"
-        elsif unsafe[:missing_required_checks].any?
+        elsif unsafe[:changed_files_truncated]
+          "Truncated file list (#{signals[:changed_files].size}/#{signals[:changed_files_count]} inspected)"
+        elsif !signals[:is_draft] && !signals[:checks_pending] && signals[:rollup].any? &&
+              unsafe[:missing_required_checks].any?
           missing = unsafe[:missing_required_checks].first(3).map { |name| "`#{CommentCard.inline_code(name)}`" }.join(", ")
           "Missing required check(s): #{missing}"
         elsif unsafe[:sensitive_paths].any?
@@ -443,15 +462,16 @@ module Hive
       def write_report(pr_number, pr:, result:, card_body:)
         path = report_path(pr_number)
         FileUtils.mkdir_p(File.dirname(path))
-        project_name = @project_entry.fetch("name")
-        pr_url = pr["url"]
-        head_ref = pr["headRefName"]
+        project_name = sanitize_report_field(@project_entry.fetch("name"))
+        pr_url = sanitize_report_field(pr["url"])
+        head_ref = CommentCard.inline_code(sanitize_report_field(pr["headRefName"]))
+        base_ref = CommentCard.inline_code(sanitize_report_field(result.signals[:base_ref]))
         header = [
           "# Sweep Report: PR ##{pr_number}",
           "",
           "- **Project:** #{project_name}",
           "- **URL:** #{pr_url}",
-          "- **Branch:** `#{head_ref}` -> `#{result.signals[:base_ref]}`",
+          "- **Branch:** `#{head_ref}` -> `#{base_ref}`",
           "- **Verdict:** `#{result.verdict}`",
           "- **Dry-run:** `#{@effective_dry_run}`",
           "- **Evaluated at:** #{@now.iso8601}",
@@ -463,11 +483,16 @@ module Hive
         path
       end
 
-      def persist_state(state, open_prs:, interrupted:)
+      def sanitize_report_field(value)
+        utf8 = value.to_s.dup.force_encoding(Encoding::UTF_8).scrub("")
+        Hive::SecretPatterns.redact(utf8).gsub(/[\r\n\0]+/, " ").strip
+      end
+
+      def persist_state(state, open_prs:, advance_clock:)
         open_keys = Array(open_prs).map { |pr| pr["number"].to_i.to_s }
         pruned = (state["prs"] || {}).select { |key, _| open_keys.include?(key) }
         payload = {
-          "last_sweep_at" => interrupted ? state["last_sweep_at"] : @now.iso8601,
+          "last_sweep_at" => advance_clock ? @now.iso8601 : state["last_sweep_at"],
           "dry_run" => @effective_dry_run,
           "prs" => pruned
         }

@@ -45,6 +45,9 @@ class RemoteCommandPolicyTest < Minitest::Test
 
   def test_local_administration_and_diagnostic_read_modes_have_explicit_mutation_policy
     policy = Hive::Remote::CommandPolicy
+    assert_equal :local_only, policy.classify("verify")
+    refute policy.mutation?("verify", %w[verify --json doctor])
+    assert policy.mutation?("verify", %w[verify --agent doctor init])
     refute policy.mutation?("status", %w[status --diagnose task])
     assert policy.mutation?("status", %w[status --diagnose task --write])
     refute policy.mutation?("archive", %w[archive --json])

@@ -2,6 +2,7 @@ require "base64"
 require "digest"
 require "fileutils"
 require "open3"
+require "tempfile"
 require "hive/atomic_file"
 require "hive/secret_patterns"
 require "hive/verify"
@@ -30,7 +31,12 @@ module Hive
 
       def head = git("rev-parse", "--verify", "HEAD").strip
       def ref = git("rev-parse", "--symbolic-full-name", "HEAD").strip
-      def index = git("ls-files", "--stage", "-v", "-z")
+      # Index stat-cache timestamps may refresh during a read. Keep every
+      # staged path, blob, mode, stage and extended flag (including add -N).
+      def index
+        git("ls-files", "--stage", "--debug", "-v", "-z").gsub(
+          /\x00  ctime: [^\n]*\n  mtime: [^\n]*\n  dev: [^\n]*\n  uid: [^\n]*\n  size: [^\t]*\tflags: /) { "\0" }
+      end
       def changed = git("diff", "--name-only", "--no-renames", "-z", "HEAD").split("\0") | git("ls-files", "--others", "-z").split("\0")
       def staged = git("diff", "--cached", "--name-only", "--no-renames", "-z").split("\0")
       def tracked = git("ls-tree", "-rz", "--name-only", "HEAD").split("\0")
@@ -80,8 +86,16 @@ module Hive
       def write(relative, image)
         file = path(relative)
         if image
-          Hive::AtomicFile.write(file, Base64.strict_decode64(image.fetch("bytes")), mode: image.fetch("mode"))
-          File.chmod(image.fetch("mode"), file)
+          parent = File.dirname(file)
+          FileUtils.mkdir_p(parent)
+          Tempfile.create([".verify-", ".tmp"], parent) do |tmp|
+            tmp.binmode
+            tmp.write(Base64.strict_decode64(image.fetch("bytes")))
+            tmp.flush
+            tmp.chmod(image.fetch("mode"))
+            tmp.fsync
+            File.rename(tmp.path, file)
+          end
         elsif File.exist?(file)
           File.unlink(file)
         end
@@ -94,9 +108,14 @@ module Hive
         rows = row.split("\0")
         tag, mode, oid, stage = rows.first.split("\t", 2).first.split
         raise Hive::ConfigError, "unmerged index entry at #{relative}" unless rows.one? && stage == "0"
+        if Integer(git("cat-file", "-s", oid)) > 8 * 1024 * 1024
+          raise Hive::ConfigError, "oversized staged verification file #{relative}"
+        end
         bytes = git("cat-file", "blob", oid)
-        raise Hive::ConfigError, "oversized staged verification file #{relative}" if bytes.bytesize > 8 * 1024 * 1024
-        { "mode" => mode, "oid" => oid, "tag" => tag, "bytes" => Base64.strict_encode64(bytes) }
+        entry = { "mode" => mode, "oid" => oid, "tag" => tag, "bytes" => Base64.strict_encode64(bytes) }
+        flags = git("ls-files", "--debug", "-z", "--", relative).split("\0", 2).last[/flags: (\h+)$/, 1]
+        entry["intent"] = true if (Integer(flags, 16) & 0x20000000).positive?
+        entry
       end
 
       def index_entry(image)
@@ -113,7 +132,21 @@ module Hive
         end
         oid = git("hash-object", "-w", "--stdin", input: Base64.strict_decode64(entry.fetch("bytes"))).strip
         raise Hive::ConfigError, "invalid index blob in verification recovery record" unless oid == entry.fetch("oid")
-        git("update-index", "--add", "--cacheinfo", entry.fetch("mode"), oid, relative, environment:)
+        if entry["intent"]
+          # add -N derives its mode from a real file. Use a private worktree
+          # to restore this flag even if the user's working file is absent.
+          require "tmpdir"
+          Dir.mktmpdir("hive-index-intent-") do |temp|
+            worktree = self.class.new(temp)
+            worktree.write(relative, { "bytes" => "", "mode" => entry.fetch("mode").to_i(8) & 0o777 })
+            git("update-index", "--force-remove", "--", relative, environment:)
+            git("add", "--intent-to-add", "--force", "--", relative,
+                environment: environment.merge("GIT_WORK_TREE" => temp,
+                                                "GIT_DIR" => git("rev-parse", "--absolute-git-dir").strip))
+          end
+        else
+          git("update-index", "--add", "--cacheinfo", entry.fetch("mode"), oid, relative, environment:)
+        end
         tag = entry.fetch("tag")
         git("update-index", "--skip-worktree", "--", relative, environment:) if tag.upcase == "S"
         git("update-index", "--assume-unchanged", "--", relative, environment:) if tag == tag.downcase

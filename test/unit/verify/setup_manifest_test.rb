@@ -4,6 +4,23 @@ require "hive/verify/setup_manifest"
 class VerifySetupManifestTest < Minitest::Test
   include HiveTestHelper
 
+  def test_staged_intent_is_distinct_from_a_staged_empty_file_and_can_be_restored
+    with_tmp_git_repo do |root|
+      repo = Hive::Verify::SetupRepository.new(root)
+      File.write(repo.path("draft"), "")
+      repo.git("add", "--intent-to-add", "draft")
+      before = repo.index
+      image = repo.index_image("draft")
+      assert image.fetch("intent")
+      repo.git("add", "draft")
+      refute_equal before, repo.index
+      File.unlink(repo.path("draft"))
+      repo.set_index("draft", image)
+      assert_equal before, repo.index
+      refute_path_exists repo.path("draft")
+    end
+  end
+
   def test_shared_directory_only_claims_linked_new_contract_documents
     with_tmp_git_repo do |root|
       with_tmp_dir do |tmp|
@@ -22,7 +39,9 @@ class VerifySetupManifestTest < Minitest::Test
         assert_raises(Hive::ConfigError) { author.git("cat-file", "-p", secret_blob) }
         Dir.mkdir(File.join(tmp, "output"))
         output = Hive::Verify::SetupRepository.new(File.join(tmp, "output"))
-        state = Hive::Verify::SetupRepository.new(tmp)
+        state = source.independent_checkout(File.join(tmp, "state"), source.head)
+        state.write("verify-manifest.json", { "mode" => 0o644, "bytes" => Base64.strict_encode64(
+          JSON.generate("verify_path" => "run", "paths" => ["features/roadmap.md"])) })
         manifest = Hive::Verify::SetupManifest.new(source, state, "run")
         ["run", "SKILL.md", "features/README.md", "features/answer.md"].each do |file|
           bytes = file.end_with?("README.md") ? "[Answer](answer.md)" : "verify answer"

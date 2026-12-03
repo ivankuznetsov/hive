@@ -8,9 +8,10 @@ module Hive
     # Static project diagnostics. The only adapter verb this check executes
     # is info, with Runner checking the checkout against its starting state.
     class Doctor
-      def initialize(source_root:, config:)
+      def initialize(source_root:, config:, runner: nil)
         @source_root = File.realpath(source_root)
         @config = config
+        @runner = runner
         @verify = Hive::Config::DEFAULTS.fetch("verify").merge(config.fetch("verify", {}))
       end
 
@@ -20,7 +21,7 @@ module Hive
         unless @verify.fetch("mode") == "disabled"
           adapter = check(checks, "adapter") { Contract.adapter!(@source_root, @verify.fetch("path")) }
           if adapter
-            info = check(checks, "info") { Runner.new(source_root: @source_root, config: @config).info! } || {}
+            info = check(checks, "info") { (@runner || Runner.new(source_root: @source_root, config: @config)).info! } || {}
           end
           check(checks, "documents") { Contract.read_verify_docs(@source_root, File.dirname(@verify.fetch("path"))) }
           check(checks, "producer") { self.class.producer!(@config) }

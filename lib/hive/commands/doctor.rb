@@ -10,6 +10,7 @@ require "hive/agent_skills"
 require "hive/web/environment"
 require "hive/stages/base"
 require "hive/plan_review/planner_identity"
+require "hive/verify"
 
 module Hive
   module Commands
@@ -31,11 +32,12 @@ module Hive
 
       # `mcp_discover` compares personal agent MCP configs with Hive's catalog
       # by running each agent's read-only listing; in-process tests skip it.
-      def initialize(config:, project_root:, json: false, output: $stdout,
+      def initialize(project_root:, config: nil, json: false, output: $stdout,
                      inspector: nil, environment: ENV,
                      mcp_discover: defined?(Minitest) ? nil : :default)
-        @config = config
-        @project_root = project_root
+        @verification_root = registered_verification_root(project_root)
+        @project_root = @verification_root || project_root
+        @config = @verification_root ? Hive::Config.load(@verification_root) : config || Hive::Config.load(@project_root)
         @json = json
         @output = output
         @inspector = inspector
@@ -47,7 +49,7 @@ module Hive
       def call
         legacy_rows = check_claude_auth + check_claude_config + check_llm_wiki_qmd + check_project_config +
                       check_plan_review_independence + check_web_environment_aliases +
-                      check_runtime_control_plane + check_mcp
+                      check_runtime_control_plane + check_mcp + verification_checks
         managed_rows = managed_skill_rows
         @rows = legacy_rows + managed_rows
         if @json
@@ -67,6 +69,68 @@ module Hive
       end
 
       private
+
+      def verification_checks
+        rows = check_deprecated_browser_test(@config)
+        rows << check_verify_contract(@verification_root, @config) if @verification_root
+        rows
+      end
+
+      # Init registers the main checkout. A linked worktree can locate its
+      # main checkout through Git, but only the registered checkout supplies
+      # the executable and config for a general diagnostic.
+      def registered_verification_root(directory)
+        return unless directory
+        git_env = ENV.keys.grep(/\AGIT_/).to_h { |key| [ key, nil ] }
+        out, _, status = Open3.capture3(git_env, "git", "-C", directory, "rev-parse",
+          "--path-format=absolute", "--show-toplevel", "--git-common-dir")
+        return unless status.success?
+        checkout, common_dir = out.lines.map(&:chomp)
+        return unless common_dir && File.basename(common_dir) == ".git"
+
+        root = File.dirname(File.realpath(common_dir))
+        entry = Hive::Config.project_for_path(root)
+        return unless entry && File.realpath(entry.fetch("path")) == root
+        state = Hive::Config.project_hive_state_path(entry)
+        config_path = File.join(root, ".hive-state", "config.yml")
+        return unless File.directory?(state) && File.identical?(state, File.dirname(config_path)) &&
+                      File.file?(config_path) && File.realpath(config_path) == config_path
+        return root if File.realpath(checkout) == root
+
+        list, _, status = Open3.capture3(git_env, "git", "-C", root, "worktree", "list", "--porcelain", "-z")
+        root if status.success? && list.split("\0").include?("worktree #{File.realpath(checkout)}")
+      rescue SystemCallError
+        nil
+      end
+
+      def check_verify_contract(root, config)
+        verify = config.fetch("verify")
+        row = { stage: "verify", label: "verify/contract", agent: "hive", configured_skill: "verify.path",
+                skill: verify.fetch("path"), kind: "dependency" }
+        if verify.fetch("mode") == "disabled"
+          return row.merge(status: "not_applicable", message: "Project verification is disabled")
+        end
+
+        doctor = Hive::Verify::Doctor.new(source_root: root, config: config)
+        optional_absence = verify.fetch("mode") == "auto" && doctor.unconfigured?
+        report = doctor.call
+        failures = report.fetch("checks").reject { |check| check.fetch("ok") }
+        return row.merge(status: "present", message: "Project verification contract passed") if failures.empty?
+        if optional_absence && failures.all? { |check| %w[adapter documents].include?(check.fetch("name")) }
+          return row.merge(kind: "warning", status: "warning",
+            message: "No verification adapter at #{verify.fetch('path')}. Run hive verify init to set one up.")
+        end
+
+        row.merge(status: "missing", message: failures.map { |check| "#{check.fetch('name')}: #{check.fetch('message')}" }.join(". "))
+      end
+
+      def check_deprecated_browser_test(config)
+        return [] unless config.dig("review", "browser_test", "enabled") == true
+
+        [ warning_row(stage: "review", label: "review/browser_test", agent: "hive",
+          configured_skill: "review.browser_test.enabled", skill: ".hive-state/config.yml",
+          message: "review.browser_test is deprecated. Move browser journeys into project verification features.") ]
+      end
 
       def check_mcp
         require "hive/mcp/doctor_check"

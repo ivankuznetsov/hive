@@ -23,7 +23,7 @@ module Hive
       CONTEXT_MANAGEMENT = %w[context help tree version].freeze
       SUPPORTED_REMOTE = %w[status task new act answer approve operation].freeze
       LOCAL_ONLY = %w[
-        init forget prune receipt doctor setup-agents setup update connect disconnect mcp uninstall
+        init forget prune receipt doctor verify setup-agents setup update connect disconnect mcp uninstall
         runtime wiki workflow module bench generate-name stack run rebase-status publication-reconcile
         worktree evidence brainstorm plan plan-review plan-review-run develop open-pr review review-grant artifacts
         finalize archive drop patrol refactor-patrol refactor-patrol-scheduled refactor-patrol-classify
@@ -108,6 +108,7 @@ module Hive
         when "context" then %w[add use].include?(positional_arguments(argv).first)
         when "token" then %w[create revoke].include?(positional_arguments(argv).first)
         when "runtime" then ![ nil, "status", "projects", "payloads" ].include?(positional_arguments(argv).first)
+        when "verify" then positional_arguments(argv).first != "doctor"
         when "status" then options.include?("--write")
         when "answer" then options.include?("--binding") || options.any? { |arg| arg.start_with?("--binding=") }
         when "archive" then positional_arguments(argv).any?
@@ -141,7 +142,7 @@ module Hive
           if skip
             skip = false
           elsif arg.start_with?("--")
-            skip = %w[--project --stage --from --to --idempotency-key --workflow --base --depends-on --observation --binding --generation].include?(arg)
+            skip = %w[--project --stage --from --to --idempotency-key --workflow --base --depends-on --observation --binding --generation --agent].include?(arg)
           elsif !arg.start_with?("-")
             arguments << arg
           end

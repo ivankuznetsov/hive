@@ -8,19 +8,27 @@ module Hive
     # path in a shared tree has only the exact paths in the state manifest.
     class SetupManifest
       STATE_FILE = "verify-manifest.json".freeze
-      attr_reader :adapter, :directory
+      attr_reader :adapter, :directory, :source_root, :state_root
 
       def initialize(source, state, adapter)
         @source = source
+        @source_root = source.root
+        @state_root = state.root
         @adapter = adapter
         source.path(adapter)
         @directory = File.dirname(adapter)
         @dedicated = directory == ".hive/verify"
-        image = state.image(STATE_FILE)
         @owned = []
-        return unless image && !@dedicated
+        return if @dedicated
 
-        document = JSON.parse(Base64.strict_decode64(image.fetch("bytes")))
+        # An unstaged or staged state file cannot expand the set of source
+        # documents Hive owns. Only the published state commit confers it.
+        entry = state.git("ls-tree", "HEAD", "--", STATE_FILE)
+        return if entry.empty?
+        raise Hive::ConfigError, "invalid committed verification ownership manifest" unless entry.start_with?("100644 blob ")
+        size = Integer(state.git("cat-file", "-s", "HEAD:#{STATE_FILE}"))
+        raise Hive::ConfigError, "oversized verification ownership manifest" if size > 128 * 1024
+        document = JSON.parse(state.git("show", "HEAD:#{STATE_FILE}"))
         if document.fetch("verify_path") == adapter
           @owned = document.fetch("paths")
           unless @owned.is_a?(Array) && @owned.all? { |file| file.is_a?(String) && (file == adapter || doc_path?(file)) }

@@ -768,4 +768,77 @@ class HiveCommandsBabysitTest < Minitest::Test
   ensure
     Dir.define_singleton_method(:glob, original_glob) if original_glob
   end
+
+  def test_sweep_subcommand_validates_arguments_and_renders_text_and_json_output
+    assert_raises(Hive::InvalidTaskPath) { babysit("sweep", all: true).call }
+    assert_raises(Hive::InvalidTaskPath) { babysit("sweep", detach: true).call }
+    assert_raises(Hive::InvalidTaskPath) { babysit("sweep").call }
+
+    with_replaced_singleton_method(Hive::Config, :find_project, ->(_name) { nil }) do
+      err = assert_raises(Hive::InvalidTaskPath) do
+        Hive::Commands::Babysit.new("sweep", "missing", hive_home: @home).call
+      end
+      assert_match(/unknown project/, err.message)
+    end
+
+    with_tmp_dir do |project_dir|
+      FileUtils.mkdir_p(File.join(project_dir, ".hive-state"))
+      File.write(File.join(project_dir, ".hive-state", "config.yml"), { "babysitter" => { "enabled" => true } }.to_yaml)
+      entry = { "name" => "demo", "path" => project_dir }
+
+      sweep_result = {
+        ran: true,
+        skipped_reason: nil,
+        dry_run: true,
+        evaluated: 1,
+        interrupted: false,
+        counts: { "UNSAFE_DEP" => 1 },
+        prs: [
+          { number: 42, verdict: "UNSAFE_DEP", headline: "Needs maintainer review", detail: "release.yml", error: nil },
+          { number: 43, verdict: nil, headline: nil, detail: nil, error: "rate limit" }
+        ],
+        error: nil
+      }
+      captured = nil
+
+      with_replaced_singleton_method(Hive::Config, :find_project, ->(_name) { entry }) do
+        with_replaced_singleton_method(Hive::Babysitter::SweepPass, :run, lambda { |_proj, _cfg, **kwargs|
+          captured = kwargs
+          sweep_result
+        }) do
+          text_out, _err = capture_io do
+            Hive::Commands::Babysit.new("sweep", "demo", dry_run: true, hive_home: @home).call
+          end
+          assert_includes text_out, "hive babysit sweep (demo, dry-run): evaluated 1 PR(s)"
+          assert_includes text_out, "#42 [UNSAFE_DEP] Needs maintainer review"
+          assert_includes text_out, "#43 [ERROR] rate limit"
+          assert_equal true, captured.fetch(:dry_run)
+          assert_equal true, captured.fetch(:force)
+
+          json_out, _err = capture_io do
+            Hive::Commands::Babysit.new("sweep", "demo", dry_run: false, json: true, hive_home: @home).call
+          end
+          payload = JSON.parse(json_out)
+          assert_equal "demo", payload.fetch("project")
+          assert_equal true, payload.fetch("dry_run")
+          assert_equal 1, payload.fetch("evaluated")
+          assert_equal 2, payload.fetch("prs").size
+        end
+
+        live_result = sweep_result.merge(dry_run: false, prs: [])
+        with_replaced_singleton_method(Hive::Babysitter::SweepPass, :run, ->(*_a, **_k) { live_result }) do
+          out, _err = capture_io { Hive::Commands::Babysit.new("sweep", "demo", hive_home: @home).call }
+          assert_includes out, "(demo, live)"
+        end
+
+        err_result = sweep_result.merge(error: { code: "github_observation_failed", message: "gh failed" })
+        with_replaced_singleton_method(Hive::Babysitter::SweepPass, :run, ->(*_a, **_k) { err_result }) do
+          err = assert_raises(Hive::GhError) do
+            Hive::Commands::Babysit.new("sweep", "demo", hive_home: @home).call
+          end
+          assert_equal "gh failed", err.message
+        end
+      end
+    end
+  end
 end

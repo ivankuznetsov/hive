@@ -17,6 +17,10 @@ module Hive
         label-remove
         give-up
         dry_run
+        sweep-eval
+        sweep-card
+        sweep-close-propose
+        sweep-close
       ].freeze
 
       OUTCOMES = %w[
@@ -38,6 +42,13 @@ module Hive
         ci_blocked
         dry_run
         shutdown
+        ready_to_merge
+        needs_polish
+        superseded
+        needs_redesign
+        unsafe_dep
+        stale_wait
+        close_blocked
       ].freeze
 
       module_function

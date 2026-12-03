@@ -496,15 +496,23 @@ module Hive
       fields = %w[
         number
         headRefName
+        headRefOid
         baseRefName
+        title
         labels
         isDraft
         isCrossRepository
         author
         headRepository
         url
+        createdAt
         updatedAt
+        mergeable
         mergeStateStatus
+        reviewDecision
+        additions
+        deletions
+        changedFiles
       ].join(",")
       out, err, status = capture3("gh", "pr", "list",
                                   "--state", "open",
@@ -523,6 +531,99 @@ module Hive
     rescue JSON::ParserError => e
       raise Hive::GhError, "`gh pr list` returned unparseable JSON: #{e.message}"
     end
+
+    def pr_changed_files(worktree_path, number, cfg: nil, identity: nil)
+      pr_number = Integer(number, exception: false)
+      raise Hive::GhError, "invalid pull request number: #{number.inspect}" unless pr_number&.positive?
+
+      repo_identity = identity || repository_identity(worktree_path, cfg: cfg)
+      host = RepositoryIdentity.validated_github_host(repo_identity.fetch("host"))
+      repository = RepositoryIdentity.validated_repository_slug(repo_identity.fetch("repository"))
+      endpoint = "repos/#{repository}/pulls/#{pr_number}/files?per_page=100"
+      out, err, status = capture3(
+        "gh", "api", "--hostname", host, "--paginate", endpoint,
+        "--jq", "[.[].filename]",
+        chdir: worktree_path,
+        cfg: cfg,
+        max_stdout_bytes: 2 * 1024 * 1024
+      )
+      unless status.success?
+        raise Hive::GhError, "`gh api #{endpoint}` failed: #{err.to_s.strip.empty? ? out : err.strip}"
+      end
+
+      parse_paginated_string_arrays(out, context: "`gh api #{endpoint}`")
+    end
+
+    def pr_file_content(worktree_path, path:, ref:, cfg: nil, identity: nil, max_bytes: 256 * 1024)
+      rel_path = path.to_s.strip
+      if rel_path.empty? || rel_path.start_with?("/") || rel_path.include?("\0") ||
+         rel_path.split("/").include?("..")
+        raise Hive::GhError, "invalid repository file path: #{path.inspect}"
+      end
+
+      git_ref = ref.to_s.strip
+      if git_ref.empty? || git_ref.match?(/[\s\0]/)
+        raise Hive::GhError, "invalid git ref: #{ref.inspect}"
+      end
+
+      repo_identity = identity || repository_identity(worktree_path, cfg: cfg)
+      host = RepositoryIdentity.validated_github_host(repo_identity.fetch("host"))
+      repository = RepositoryIdentity.validated_repository_slug(repo_identity.fetch("repository"))
+      encoded_path = rel_path.split("/").map { |seg| URI.encode_uri_component(seg) }.join("/")
+      endpoint = "repos/#{repository}/contents/#{encoded_path}?ref=#{URI.encode_uri_component(git_ref)}"
+      out, err, status = capture3(
+        "gh", "api", "--hostname", host,
+        "-H", "Accept: application/vnd.github.raw+json",
+        endpoint,
+        chdir: worktree_path,
+        cfg: cfg,
+        max_stdout_bytes: max_bytes
+      )
+      unless status.success?
+        raise Hive::GhError, "`gh api #{endpoint}` failed: #{err.to_s.strip.empty? ? out : err.strip}"
+      end
+
+      out
+    end
+
+    def parse_paginated_string_arrays(raw, context:)
+      text = raw.to_s.strip
+      return [] if text.empty?
+
+      parsed = begin
+        JSON.parse(text)
+      rescue JSON::ParserError
+        nil
+      end
+      unless parsed.nil?
+        raise Hive::GhError, "#{context} returned #{parsed.class}; expected Array" unless parsed.is_a?(Array)
+
+        return extract_nonempty_paths(parsed)
+      end
+
+      files = []
+      text.each_line do |line|
+        chunk = line.strip
+        next if chunk.empty?
+
+        page = JSON.parse(chunk)
+        raise Hive::GhError, "#{context} returned #{page.class}; expected Array" unless page.is_a?(Array)
+
+        files.concat(extract_nonempty_paths(page))
+      end
+      files.uniq
+    rescue JSON::ParserError => e
+      raise Hive::GhError, "#{context} returned unparseable JSON: #{e.message}"
+    end
+    private_class_method :parse_paginated_string_arrays
+
+    def extract_nonempty_paths(entries)
+      entries.filter_map do |entry|
+        path = entry.to_s.strip
+        path.empty? ? nil : path
+      end.uniq
+    end
+    private_class_method :extract_nonempty_paths
 
     def repository_identity(worktree_path, cfg: nil, timeout_sec: nil, managed: false)
       repository_identity_from_remote(

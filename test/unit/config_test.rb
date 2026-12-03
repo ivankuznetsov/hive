@@ -4545,10 +4545,99 @@ class ConfigTest < Minitest::Test
           "dry_run" => false,
           "auto_rebase" => true,
           "budget_minutes" => 30,
-          "budget_usd" => 50
+          "budget_usd" => 50,
+          "sweep" => {
+            "enabled" => false,
+            "interval" => "6h",
+            "dry_run" => true,
+            "max_prs_per_sweep" => 10,
+            "max_llm_evals_per_sweep" => 3,
+            "llm_eval" => false,
+            "agent" => nil,
+            "budget_minutes" => 5,
+            "budget_usd" => 2,
+            "post_comments" => true,
+            "post_ready_cards" => false,
+            "stale_days" => 14,
+            "draft_stale_days" => 21,
+            "max_changed_lines" => 5000,
+            "sensitive_paths" => [
+              ".github/workflows/release*.yml",
+              ".github/actions/**",
+              "packaging/**"
+            ],
+            "auto_close" => {
+              "enabled" => false,
+              "allowed_verdicts" => [ "SUPERSEDED" ],
+              "human_cooldown_hours" => 72,
+              "proposal_wait_hours" => 24,
+              "never_close_authors" => [],
+              "require_deterministic_proof" => true
+            }
+          }
         },
         cfg.fetch("babysitter")
       )
+    end
+  end
+
+  def test_load_merges_and_validates_babysitter_sweep_config
+    with_tmp_dir do |dir|
+      FileUtils.mkdir_p(File.join(dir, ".hive-state"))
+      File.write(File.join(dir, ".hive-state", "config.yml"), <<~YAML)
+        babysitter:
+          enabled: true
+          sweep:
+            enabled: true
+            interval: 1d
+            dry_run: false
+            agent: codex
+            max_llm_evals_per_sweep: 0
+            auto_close:
+              allowed_verdicts: [SUPERSEDED, STALE_WAIT]
+              never_close_authors: [alice]
+      YAML
+
+      cfg = Hive::Config.load(dir)
+      sweep = cfg.dig("babysitter", "sweep")
+      assert_equal true, sweep["enabled"]
+      assert_equal "1d", sweep["interval"]
+      assert_equal false, sweep["dry_run"]
+      assert_equal "codex", sweep["agent"]
+      assert_equal 0, sweep["max_llm_evals_per_sweep"]
+      assert_equal %w[SUPERSEDED STALE_WAIT], sweep.dig("auto_close", "allowed_verdicts")
+      assert_equal %w[alice], sweep.dig("auto_close", "never_close_authors")
+    end
+  end
+
+  def test_load_rejects_invalid_babysitter_sweep_settings
+    cases = [
+      [ { "sweep" => "bad" }, /babysitter\.sweep.*must be a mapping/ ],
+      [ { "sweep" => { "unknown_knob" => true } }, /babysitter\.sweep.*unknown field/ ],
+      [ { "sweep" => { "enabled" => "yes" } }, /babysitter\.sweep\.enabled.*must be a boolean/ ],
+      [ { "sweep" => { "interval" => "0d" } }, /babysitter\.sweep\.interval.*must be positive/ ],
+      [ { "sweep" => { "max_prs_per_sweep" => 0 } }, /babysitter\.sweep\.max_prs_per_sweep.*integer >= 1/ ],
+      [ { "sweep" => { "max_llm_evals_per_sweep" => -1 } }, /babysitter\.sweep\.max_llm_evals_per_sweep.*integer >= 0/ ],
+      [ { "sweep" => { "agent" => "not-an-agent" } }, /babysitter\.sweep\.agent/ ],
+      [ { "sweep" => { "sensitive_paths" => [ "" ] } }, /babysitter\.sweep\.sensitive_paths.*non-empty Strings/ ],
+      [ { "sweep" => { "auto_close" => "bad" } }, /babysitter\.sweep\.auto_close.*must be a mapping/ ],
+      [ { "sweep" => { "auto_close" => { "bogus" => true } } }, /babysitter\.sweep\.auto_close.*unknown field/ ],
+      [ { "sweep" => { "auto_close" => { "enabled" => "no" } } }, /babysitter\.sweep\.auto_close\.enabled.*must be a boolean/ ],
+      [ { "sweep" => { "auto_close" => { "proposal_wait_hours" => 0 } } }, /babysitter\.sweep\.auto_close\.proposal_wait_hours.*integer >= 1/ ],
+      [ { "sweep" => { "auto_close" => { "allowed_verdicts" => [ "UNSAFE_DEP" ] } } }, /babysitter\.sweep\.auto_close\.allowed_verdicts/ ],
+      [
+        { "sweep" => { "auto_close" => { "never_close_authors" => [ "" ] } } },
+        /babysitter\.sweep\.auto_close\.never_close_authors.*non-empty Strings/
+      ]
+    ]
+
+    cases.each do |babysitter_cfg, pattern|
+      with_tmp_dir do |dir|
+        FileUtils.mkdir_p(File.join(dir, ".hive-state"))
+        File.write(File.join(dir, ".hive-state", "config.yml"), { "babysitter" => babysitter_cfg }.to_yaml)
+        err = assert_raises(Hive::ConfigError) { Hive::Config.load(dir) }
+        assert_match pattern, err.message
+      end
     end
   end
 

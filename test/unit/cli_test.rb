@@ -1672,6 +1672,13 @@ class HiveCliTest < Minitest::Test
       assert_equal [ nil, "demo" ], calls.first.fetch(:args)
       assert_equal true, calls.first.fetch(:kwargs).fetch(:once)
     end
+    with_command_new_stub(Hive::Commands::Babysit, return_value: {}) do |calls|
+      Hive::CLI.start(%w[babysit sweep demo --dry-run --json])
+      assert_equal [ "sweep", "demo" ], calls.first.fetch(:args)
+      assert_equal true, calls.first.fetch(:kwargs).fetch(:dry_run)
+      assert_equal true, calls.first.fetch(:kwargs).fetch(:json)
+      assert_equal false, calls.first.fetch(:kwargs).fetch(:once)
+    end
     with_command_new_stub(Hive::Commands::Daemon, return_value: result) do |calls|
       Hive::CLI.start(%w[daemon demo --once --dry-run])
       assert_equal [ nil, "demo" ], calls.first.fetch(:args)

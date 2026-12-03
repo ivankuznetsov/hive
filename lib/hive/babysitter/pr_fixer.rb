@@ -13,6 +13,7 @@ require "hive/babysitter/dry_run_env"
 require "hive/babysitter/events"
 require "hive/babysitter/failure_classifier"
 require "hive/babysitter/gh_ops"
+require "hive/babysitter/sweep_evaluator"
 require "hive/babysitter/worktree"
 require "hive/reviewers/synthetic_task"
 require "hive/secret_patterns"
@@ -323,6 +324,18 @@ module Hive
         @cfg.dig("babysitter", "auto_rebase") != false
       end
 
+      def unsafe_dep_auto_rebase_paths(repo_root, status)
+        changed_files = Hive::Gh.pr_changed_files(repo_root, number, cfg: @cfg)
+        Hive::Babysitter::SweepEvaluator.auto_rebase_blocked_paths(
+          pr: @pr,
+          status: status,
+          changed_files: changed_files,
+          repo_root: repo_root,
+          sweep_cfg: @cfg.dig("babysitter", "sweep"),
+          cfg: @cfg
+        )
+      end
+
       def auto_rebase(status, started)
         if @dry_run
           Hive::Babysitter::Events.emit(
@@ -338,6 +351,39 @@ module Hive
         return :shutdown unless admission_open?
 
         repo_root = @project.fetch("path")
+        blocked_paths = begin
+          unsafe_dep_auto_rebase_paths(repo_root, status)
+        rescue Hive::GhError => e
+          Hive::Babysitter::Events.emit(
+            project: @project,
+            pr: number,
+            action: "rebase",
+            outcome: "gh-error",
+            message: bounded_event_message(e.message),
+            duration_ms: duration_ms(started)
+          )
+          @logger&.event(
+            :fatal,
+            project: @project["name"],
+            pr: number,
+            message: "auto-rebase changed-files check failed: #{e.message}"
+          )
+          return :failure
+        end
+        if blocked_paths.any?
+          Hive::Babysitter::Events.emit(
+            project: @project,
+            pr: number,
+            action: "skipped",
+            outcome: "unsafe_dep",
+            reason: "auto_rebase_suppressed",
+            paths: blocked_paths,
+            duration_ms: duration_ms(started)
+          )
+          return :unsafe_dep
+        end
+        return :shutdown unless admission_open?
+
         head_sha = status["headRefOid"] || @pr["headRefOid"]
         lookup_ok = false
         existing = nil

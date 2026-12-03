@@ -14,6 +14,8 @@ require "hive/atomic_file"
 require "hive/implementation_limit_fallback"
 require "hive/markers"
 require "hive/terminal_outcome"
+require "hive/verify"
+require "hive/paths"
 require "hive/stages/base"
 
 module Hive
@@ -47,12 +49,13 @@ module Hive
       }.freeze
 
       def run!(task, cfg)
+        policy = Hive::Verify::Policy.resolve(config: cfg || {}, task_folder: task.folder)
         marker = Hive::Markers.current(task.state_file)
         return { commit: nil, status: :complete } if
-          marker.name == :complete && marker.attrs["evidence_status"] == "unavailable"
+          !policy.enforced? && marker.name == :complete && marker.attrs["evidence_status"] == "unavailable"
 
         result = collect!(task, cfg)
-        return result unless result[:status] == :error
+        return result if policy.enforced? || result[:status] != :error
 
         marker = Hive::Markers.current(task.state_file)
         return result if %w[outcome_evidence_integrity_invalid outcome_evidence_reworks_exhausted].include?(marker.attrs["reason"]) ||
@@ -149,12 +152,25 @@ module Hive
           task: task, project: project
         )
         identity = identity_resolver.resolve
-        store ||= Hive::Artifacts::OutcomeEvidence::Store.new(task: task, project: project)
+        policy = Hive::Verify::Policy.resolve(config: cfg, task_folder: task.folder)
+        guard = frozen_identity_guard(identity_resolver, identity)
+        source_root = task.worktree_path || task.project_root
+        custody_root = verification_custody_root(task)
+        store ||= Hive::Artifacts::OutcomeEvidence::Store.new(task: task, project: project, policy_binding: policy.binding)
+        recovery_error = begin
+          Hive::Verify::Runner.reconcile_interrupted_runtimes!(
+            custody_root: custody_root, source_root: source_root, config: cfg, identity_guard: guard
+          )
+          nil
+        rescue Hive::Verify::AdapterDefectError, Hive::ConfigError => error
+          guard.call(error.message)
+          error
+        end
         rework_tracker ||= Hive::Artifacts::OutcomeEvidence::Rework.new(
           task: task, project: project
         )
         capture_toolkit ||= Hive::Artifacts::CaptureToolkit.new
-        if store.accepted_for_identity?(identity)
+        if !recovery_error && store.accepted_for_identity?(identity)
           publish_complete_marker!(task, store.current)
           return { commit: action_for(:complete), status: :complete }
         end
@@ -177,6 +193,14 @@ module Hive
         else
           {}
         end
+        inspection = if recovery_error
+          { status: recovery_error.is_a?(Hive::ConfigError) ? :capability_blocked : :adapter_defect,
+            error: recovery_error.message, metadata: {} }
+        elsif policy.enforced?
+          inspect_verify_context(task, cfg, policy, identity, guard)
+        else
+          { status: :absent, metadata: {} }
+        end
         unless requirement
           review_context = store.materialize_review_context!(
             identity: identity,
@@ -184,10 +208,30 @@ module Hive
           ) if store.respond_to?(:materialize_review_context!)
           requirement = infer_requirement!(
             task: task, cfg: cfg, identity: identity, store: store,
-            review_context: review_context
+            review_context: review_context, verify_metadata: inspection[:metadata]
           )
         end
         generation = requirement.fetch("generation")
+        history = store.attempts(generation: generation).dup
+        kinds = requirement.fetch("claims").map { |claim| claim.fetch("proof_kind") }
+        requires_runtime = policy.enforced? && (policy.mode == "required" || kinds.any? { |kind| kind != "document" })
+        runner = inspection[:runner] if requires_runtime
+        if requires_runtime || recovery_error
+          diagnostic = inspection[:error]
+          case inspection[:status]
+          when :absent
+            diagnostic = "Missing project verification adapter at #{policy.path}"
+          when :valid
+            missing = Hive::Verify::Contract.proof_kinds_missing_surfaces(kinds, runner.info.fetch("surfaces"))
+            diagnostic = "Verification adapter lacks surface coverage for #{missing.join(', ')}" unless missing.empty?
+          end
+          if diagnostic
+            guard.call(diagnostic)
+            return verification_failure!(task, store, requirement, history, rework_tracker,
+                                         diagnostic, capability: inspection[:status] == :capability_blocked)
+          end
+        end
+        store.purge_unfinalized_candidates!(generation: generation) if store.respond_to?(:purge_unfinalized_candidates!)
         if store.accepted?(generation: generation)
           publish_complete_marker!(task, store.current)
           return { commit: action_for(:complete), status: :complete }
@@ -201,13 +245,12 @@ module Hive
           pointer = store.publish_blocked!(
             generation: generation, reason: "capability_blocked",
             failed_targets: requirement.fetch("claims").map { |claim| claim.fetch("id") },
-            reviewer_reasons: [ e.message ], attempt_ids: []
+            reviewer_reasons: [ e.message ], attempt_ids: history.map { |item| item.fetch("attempt_id") }
           )
           publish_blocked_marker!(task, pointer)
           return { commit: "error", status: :error }
         end
 
-        history = store.attempts(generation: generation).dup
         accepted = history.find { |attempt| attempt.fetch("status") == "accepted" }
         if accepted
           pointer = store.publish_current!(
@@ -259,33 +302,13 @@ module Hive
             )
             writable_relative_root = Pathname.new(writable_root)
               .relative_path_from(Pathname.new(task.folder)).to_s
-            capture_tools = begin
-              capture_toolkit.prepare!(
-                kinds: requirement.fetch("claims").map { |claim| claim.fetch("proof_kind") },
-                task_root: task.folder,
-                source_root: task.worktree_path || task.project_root,
-                source_sha: identity.fetch("implementation_head"),
-                writable_root: writable_root,
-                producer_profile: producer_profile
+            snapshots = {}
+            begin
+              capture_tools = capture_toolkit.prepare!(
+                kinds: kinds, task_root: task.folder, source_root: source_root,
+                source_sha: identity.fetch("implementation_head"), writable_root: writable_root,
+                producer_profile: producer_profile, verify_runner: runner
               )
-            rescue Hive::ConfigError => e
-              begin
-                capture_toolkit.close if capture_toolkit.respond_to?(:close)
-              ensure
-                remove_producer_work!(task, writable_root)
-              end
-              pointer = store.publish_blocked!(
-                generation: generation, reason: "capability_blocked",
-                failed_targets: revision.any? ? revision.map { |item| item.fetch("target_id") } :
-                  requirement.fetch("claims").map { |claim| claim.fetch("id") },
-                reviewer_reasons: [ e.message ],
-                attempt_ids: history.map { |item| item.fetch("attempt_id") }
-              )
-              publish_blocked_marker!(task, pointer)
-              return { commit: "error", status: :error }
-            end
-            producer = nil
-            replacements = begin
               producer, retained = run_producer!(
                 task: task, cfg: cfg, identity: identity,
                 prompt_values: {
@@ -295,6 +318,7 @@ module Hive
                   ),
                   revision_json: JSON.pretty_generate(revision),
                   capture_tools_json: JSON.pretty_generate(capture_tools),
+                  verify_metadata_json: JSON.pretty_generate(inspection[:metadata]),
                   writable_root: writable_root,
                   writable_relative_root: writable_relative_root
                 },
@@ -303,22 +327,34 @@ module Hive
                 producer_add_dirs: capture_toolkit.producer_add_dirs,
                 producer_permission_arguments: capture_toolkit.producer_permission_arguments,
                 producer_runtime_policy: capture_toolkit.producer_runtime_policy
-              ) do |candidate, actor|
+              ) do |candidate, _actor|
+                capture_toolkit.drain_mailbox!
+                capture_toolkit.verify_session_health!(candidate)
                 capture_toolkit.verify_captures!(candidate)
                 ensure_producer_paths!(task, writable_root, candidate)
-                store.retain_candidate!(
-                  generation: generation, attempt_id: attempt_id,
-                  evidence: candidate, producer: actor
-                )
+                guard.call
+                store.retain_candidate!(generation: generation, attempt_id: attempt_id,
+                                        evidence: candidate, producer: nil)
               end
-              retained
+              if runner
+                retained.each do |entry|
+                  entry.fetch("representations").each do |representation|
+                    path = File.join(task.folder, representation.fetch("path"))
+                    snapshots[path] = representation.values_at("bytes", "sha256")
+                  end
+                end
+              end
             ensure
               begin
-                capture_toolkit.close if capture_toolkit.respond_to?(:close)
+                capture_toolkit.close(proof_snapshots: snapshots)
               ensure
                 remove_producer_work!(task, writable_root)
+                guard.call($!&.message)
               end
             end
+            store.record_candidate!(generation: generation, attempt_id: attempt_id,
+                                    evidence: retained, producer: producer.fetch(:actor))
+            replacements = retained
           end
           evidence = merge_candidate_evidence!(prior, replacements, revision)
 
@@ -361,6 +397,71 @@ module Hive
             )
           end
         end
+      rescue Hive::Verify::AdapterDefectError, Hive::ConfigError => e
+        raise unless requirement && history
+        guard.call(e.message)
+        verification_failure!(task, store, requirement, history, rework_tracker, e.message,
+                              capability: e.is_a?(Hive::ConfigError))
+      end
+
+      def verification_custody_root(task)
+        key = Digest::SHA256.hexdigest([ File.expand_path(task.project_root), task.slug ].join("\0"))
+        File.join(Hive::Paths.state_home, "verification", key)
+      end
+
+      def frozen_identity_guard(resolver, expected)
+        failure = nil
+        lambda do |diagnostic = nil|
+          begin
+            verify_frozen_identity!(resolver, expected, diagnostic)
+          rescue IntegrityError => e
+            failure ||= e
+          end
+          raise failure if failure
+        end
+      end
+
+      def verify_frozen_identity!(resolver, expected, diagnostic = nil)
+        return if resolver.resolve == expected
+        raise Hive::Artifacts::OutcomeEvidence::ResolutionError, "frozen implementation identity changed"
+      rescue Hive::Artifacts::OutcomeEvidence::ResolutionError => e
+        raise IntegrityError, [ e.message, diagnostic && Hive::SecretPatterns.redact(diagnostic) ].compact.join(". ")
+      end
+
+      def inspect_verify_context(task, cfg, policy, identity, guard)
+        root = task.worktree_path || task.project_root
+        path = File.join(root, policy.path)
+        return { status: :absent, metadata: {} } unless File.exist?(path) || File.symlink?(path)
+
+        runner = Hive::Verify::Runner.new(
+          source_root: root, config: cfg, source_sha: identity.fetch("implementation_head"),
+          custody_root: verification_custody_root(task), identity_guard: guard
+        )
+        info = runner.info!
+        docs = Hive::Verify::Contract.read_verify_docs(root, File.dirname(policy.path))
+        { status: :valid, runner: runner, metadata: { "adapter" => info, "documents" => docs } }
+      rescue Hive::Verify::AdapterDefectError, Hive::ConfigError => e
+        guard.call(e.message)
+        { status: e.is_a?(Hive::ConfigError) ? :capability_blocked : :adapter_defect,
+          error: Hive::SecretPatterns.redact(e.message), metadata: {} }
+      end
+
+      def verification_failure!(task, store, requirement, history, tracker, diagnostic, capability:)
+        arguments = {
+          generation: requirement.fetch("generation"),
+          failed_targets: requirement.fetch("claims").map { |claim| claim.fetch("id") },
+          reviewer_reasons: [ Hive::SecretPatterns.redact(diagnostic).byteslice(0, 1024).scrub ],
+          attempt_ids: history.map { |item| item.fetch("attempt_id") }
+        }
+        pointer = if capability
+          store.publish_blocked!(**arguments, reason: "capability_blocked")
+        elsif tracker.records.length >= Hive::Artifacts::OutcomeEvidence::Rework::MAX_REWORKS
+          store.publish_blocked!(**arguments, source: :controller, reason: "reworks_exhausted")
+        else
+          store.publish_rework!(**arguments, source: :controller)
+        end
+        publish_blocked_marker!(task, pointer)
+        { commit: "error", status: :error }
       end
 
       # Capture may succeed while the producer's final descriptor contains a
@@ -400,6 +501,7 @@ module Hive
             # or unsafe launch, not a repairable descriptor. Once the role
             # returned, however, store validation is exactly what this bounded
             # repair turn exists to correct.
+            raise if e.is_a?(IntegrityError)
             raise if e.is_a?(Hive::Artifacts::OutcomeEvidence::StoreError) &&
               !e.is_a?(RoleOutputError) && !producer
             raise if index + 1 >= MAX_PRODUCER_ATTEMPTS
@@ -414,12 +516,13 @@ module Hive
         end
       end
 
-      def infer_requirement!(task:, cfg:, identity:, store:, review_context:)
+      def infer_requirement!(task:, cfg:, identity:, store:, review_context:, verify_metadata: {})
         repair = nil
         MAX_INFERENCE_ATTEMPTS.times do |index|
           prompt = render_role_prompt(
             "artifacts_inference_prompt.md.erb", task,
             identity_json: JSON.pretty_generate(identity),
+            verify_metadata_json: JSON.pretty_generate(verify_metadata),
             review_context_json: JSON.pretty_generate(review_context),
             repair_json: JSON.pretty_generate(repair || {})
           )

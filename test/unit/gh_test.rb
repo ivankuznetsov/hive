@@ -1254,8 +1254,39 @@ def test_list_open_prs_parses_gh_json_array
     assert_equal 42, prs.first.fetch("number")
   end
   assert_includes captured.first, "list"
-  assert_match(/(^|,)mergeStateStatus(,|$)/, captured.first.fetch(captured.first.index("--json") + 1))
+  requested_fields = captured.first.fetch(captured.first.index("--json") + 1).split(",")
+  %w[
+    mergeStateStatus headRefOid title createdAt mergeable reviewDecision additions deletions changedFiles
+  ].each do |field|
+    assert_includes requested_fields, field
+  end
   assert_equal "/tmp/repo", captured.last.fetch(:chdir)
+end
+
+def test_pr_changed_files_parses_paths_and_raises_on_errors
+  ok = Hive::Gh::CommandStatus.new(exitstatus: 0)
+  fail_status = Hive::Gh::CommandStatus.new(exitstatus: 1)
+
+  json = '{"files":[{"path":"lib/a.rb"},{"path":" "},"lib/b.rb"]}'
+  captured = nil
+  with_replaced_singleton_method(Hive::Gh, :capture3, lambda { |*cmd, **kwargs|
+    captured = [ cmd, kwargs ]
+    [ json, "", ok ]
+  }) do
+    assert_equal %w[lib/a.rb lib/b.rb], Hive::Gh.pr_changed_files("/tmp/repo", 42)
+  end
+  assert_equal [ "gh", "pr", "view", "42", "--json", "files" ], captured.first
+  assert_equal "/tmp/repo", captured.last.fetch(:chdir)
+
+  with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_c, **_k) { [ "", "boom", fail_status ] }) do
+    assert_raises(Hive::GhError) { Hive::Gh.pr_changed_files("/tmp/repo", 42) }
+  end
+  with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_c, **_k) { [ "[]", "", ok ] }) do
+    assert_raises(Hive::GhError) { Hive::Gh.pr_changed_files("/tmp/repo", 42) }
+  end
+  with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_c, **_k) { [ "{bad", "", ok ] }) do
+    assert_raises(Hive::GhError) { Hive::Gh.pr_changed_files("/tmp/repo", 42) }
+  end
 end
 
 def test_list_open_prs_raises_on_gh_error

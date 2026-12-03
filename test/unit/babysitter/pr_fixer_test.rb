@@ -917,6 +917,10 @@ class BabysitterPrFixerTest < Minitest::Test
     }
   end
 
+  def with_safe_changed_files(files = [ "lib/feature.rb" ])
+    with_replaced_singleton_method(Hive::Gh, :pr_changed_files, ->(*_a, **_k) { files }) { yield }
+  end
+
   def test_green_but_behind_rebases_force_pushes_to_head_ref_and_reports_rebased
     with_tmp_dir do |dir|
       project = project_entry(dir)
@@ -927,17 +931,21 @@ class BabysitterPrFixerTest < Minitest::Test
       spawned = false
 
       status = green_behind_status
-      with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(_p, _n, **_k) { status }) do
-        with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(_pr, _proj) { WorktreeResult.new(path: worktree_path, branch: "hive-babysitter/pr-42") }) do
-          with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, ->(*_a, **_k) { Hive::Babysitter::GhOps::RebaseResult.new(status: :success, stdout: "", stderr: "") }) do
-            with_replaced_singleton_method(Hive::Babysitter::GhOps, :force_push_with_lease, lambda { |*args, **kwargs|
-              pushed << args
-              pushed_kwargs << kwargs
-              Hive::Gh::PushResult.new(success: true, stdout: "", stderr: "")
-            }) do
-              with_replaced_singleton_method(Hive::Stages::Base, :spawn_agent, ->(*_a, **_k) { spawned = true }) do
-                outcome = Hive::Babysitter::PrFixer.run(pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
-                assert_equal :rebased, outcome
+      wt_res = WorktreeResult.new(path: worktree_path, branch: "hive-babysitter/pr-42")
+      rebase_ok = Hive::Babysitter::GhOps::RebaseResult.new(status: :success, stdout: "", stderr: "")
+      with_safe_changed_files do
+        with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(_p, _n, **_k) { status }) do
+          with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(_pr, _proj) { wt_res }) do
+            with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, ->(*_a, **_k) { rebase_ok }) do
+              with_replaced_singleton_method(Hive::Babysitter::GhOps, :force_push_with_lease, lambda { |*args, **kwargs|
+                pushed << args
+                pushed_kwargs << kwargs
+                Hive::Gh::PushResult.new(success: true, stdout: "", stderr: "")
+              }) do
+                with_replaced_singleton_method(Hive::Stages::Base, :spawn_agent, ->(*_a, **_k) { spawned = true }) do
+                  outcome = Hive::Babysitter::PrFixer.run(pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
+                  assert_equal :rebased, outcome
+                end
               end
             end
           end
@@ -979,15 +987,19 @@ class BabysitterPrFixerTest < Minitest::Test
 
       # Rollup omits headRefOid -> expected_oid falls back to @pr["headRefOid"].
       status = { "mergeable" => "MERGEABLE", "mergeStateStatus" => "BEHIND", "statusCheckRollup" => [ { "conclusion" => "SUCCESS" } ] }
-      with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(_p, _n, **_k) { status }) do
-        with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(_pr, _proj) { WorktreeResult.new(path: worktree_path, branch: "hive-babysitter/pr-42") }) do
-          with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, ->(*_a, **_k) { Hive::Babysitter::GhOps::RebaseResult.new(status: :success, stdout: "", stderr: "") }) do
-            with_replaced_singleton_method(Hive::Babysitter::GhOps, :force_push_with_lease, lambda { |*_args, **kwargs|
-              pushed_kwargs << kwargs
-              Hive::Gh::PushResult.new(success: true, stdout: "", stderr: "")
-            }) do
-              outcome = Hive::Babysitter::PrFixer.run(pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
-              assert_equal :rebased, outcome
+      wt_res = WorktreeResult.new(path: worktree_path, branch: "hive-babysitter/pr-42")
+      rebase_ok = Hive::Babysitter::GhOps::RebaseResult.new(status: :success, stdout: "", stderr: "")
+      with_safe_changed_files do
+        with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(_p, _n, **_k) { status }) do
+          with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(_pr, _proj) { wt_res }) do
+            with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, ->(*_a, **_k) { rebase_ok }) do
+              with_replaced_singleton_method(Hive::Babysitter::GhOps, :force_push_with_lease, lambda { |*_args, **kwargs|
+                pushed_kwargs << kwargs
+                Hive::Gh::PushResult.new(success: true, stdout: "", stderr: "")
+              }) do
+                outcome = Hive::Babysitter::PrFixer.run(pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
+                assert_equal :rebased, outcome
+              end
             end
           end
         end
@@ -1008,15 +1020,19 @@ class BabysitterPrFixerTest < Minitest::Test
       # Neither rollup nor @pr carries headRefOid -> nil (bare-lease fallback).
       status = { "mergeable" => "MERGEABLE", "mergeStateStatus" => "BEHIND", "statusCheckRollup" => [ { "conclusion" => "SUCCESS" } ] }
       pr_without_oid = pr.reject { |k, _| k == "headRefOid" }
-      with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(_p, _n, **_k) { status }) do
-        with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(_pr, _proj) { WorktreeResult.new(path: worktree_path, branch: "hive-babysitter/pr-42") }) do
-          with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, ->(*_a, **_k) { Hive::Babysitter::GhOps::RebaseResult.new(status: :success, stdout: "", stderr: "") }) do
-            with_replaced_singleton_method(Hive::Babysitter::GhOps, :force_push_with_lease, lambda { |*_args, **kwargs|
-              pushed_kwargs << kwargs
-              Hive::Gh::PushResult.new(success: true, stdout: "", stderr: "")
-            }) do
-              outcome = Hive::Babysitter::PrFixer.run(pr_without_oid, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
-              assert_equal :rebased, outcome
+      wt_res = WorktreeResult.new(path: worktree_path, branch: "hive-babysitter/pr-42")
+      rebase_ok = Hive::Babysitter::GhOps::RebaseResult.new(status: :success, stdout: "", stderr: "")
+      with_safe_changed_files do
+        with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(_p, _n, **_k) { status }) do
+          with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(_pr, _proj) { wt_res }) do
+            with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, ->(*_a, **_k) { rebase_ok }) do
+              with_replaced_singleton_method(Hive::Babysitter::GhOps, :force_push_with_lease, lambda { |*_args, **kwargs|
+                pushed_kwargs << kwargs
+                Hive::Gh::PushResult.new(success: true, stdout: "", stderr: "")
+              }) do
+                outcome = Hive::Babysitter::PrFixer.run(pr_without_oid, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
+                assert_equal :rebased, outcome
+              end
             end
           end
         end
@@ -1039,13 +1055,17 @@ class BabysitterPrFixerTest < Minitest::Test
       # (the listing carries it). Exercises the @pr fallback branch.
       status = { "mergeable" => "MERGEABLE", "statusCheckRollup" => [ { "conclusion" => "SUCCESS" } ] }
       behind_pr = pr.merge("mergeStateStatus" => "BEHIND")
-      with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(_p, _n, **_k) { status }) do
-        with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(_pr, _proj) { WorktreeResult.new(path: worktree_path, branch: "feature") }) do
-          with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, ->(*_a, **_k) { Hive::Babysitter::GhOps::RebaseResult.new(status: :conflict, stdout: "", stderr: "") }) do
-            with_replaced_singleton_method(Hive::Babysitter::GhOps, :force_push_with_lease, ->(*_a, **_k) { pushed = true }) do
-              with_replaced_singleton_method(Hive::Stages::Base, :spawn_agent, ->(*_a, **_k) { spawned = true }) do
-                outcome = Hive::Babysitter::PrFixer.run(behind_pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
-                assert_equal :rebase_conflict, outcome
+      wt_res = WorktreeResult.new(path: worktree_path, branch: "feature")
+      rebase_conflict = Hive::Babysitter::GhOps::RebaseResult.new(status: :conflict, stdout: "", stderr: "")
+      with_safe_changed_files do
+        with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(_p, _n, **_k) { status }) do
+          with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(_pr, _proj) { wt_res }) do
+            with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, ->(*_a, **_k) { rebase_conflict }) do
+              with_replaced_singleton_method(Hive::Babysitter::GhOps, :force_push_with_lease, ->(*_a, **_k) { pushed = true }) do
+                with_replaced_singleton_method(Hive::Stages::Base, :spawn_agent, ->(*_a, **_k) { spawned = true }) do
+                  outcome = Hive::Babysitter::PrFixer.run(behind_pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
+                  assert_equal :rebase_conflict, outcome
+                end
               end
             end
           end
@@ -1069,24 +1089,26 @@ class BabysitterPrFixerTest < Minitest::Test
       rebase = Hive::Babysitter::GhOps::RebaseResult.new(status: :success, stdout: "", stderr: "")
       push = Hive::Gh::PushResult.new(success: true, stdout: "", stderr: "")
 
-      with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(*_args, **_kwargs) { status }) do
-        with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, lambda { |*_args|
-          admission_open = false
-          WorktreeResult.new(path: File.join(dir, "wt"), branch: "feature")
-        }) do
-          with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, lambda { |*_args, **_kwargs|
-            rebased = true
-            rebase
+      with_safe_changed_files do
+        with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(*_args, **_kwargs) { status }) do
+          with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, lambda { |*_args|
+            admission_open = false
+            WorktreeResult.new(path: File.join(dir, "wt"), branch: "feature")
           }) do
-            with_replaced_singleton_method(Hive::Babysitter::GhOps, :force_push_with_lease, lambda { |*_args, **_kwargs|
-              pushed = true
-              push
+            with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, lambda { |*_args, **_kwargs|
+              rebased = true
+              rebase
             }) do
-              outcome = Hive::Babysitter::PrFixer.run(
-                pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new,
-                admission_open: -> { admission_open }
-              )
-              assert_equal :shutdown, outcome
+              with_replaced_singleton_method(Hive::Babysitter::GhOps, :force_push_with_lease, lambda { |*_args, **_kwargs|
+                pushed = true
+                push
+              }) do
+                outcome = Hive::Babysitter::PrFixer.run(
+                  pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new,
+                  admission_open: -> { admission_open }
+                )
+                assert_equal :shutdown, outcome
+              end
             end
           end
         end
@@ -1107,21 +1129,23 @@ class BabysitterPrFixerTest < Minitest::Test
       rebase = Hive::Babysitter::GhOps::RebaseResult.new(status: :success, stdout: "", stderr: "")
       push = Hive::Gh::PushResult.new(success: true, stdout: "", stderr: "")
 
-      with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(*_args, **_kwargs) { status }) do
-        with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(*_args) { worktree }) do
-          with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, lambda { |*_args, **_kwargs|
-            admission_open = false
-            rebase
-          }) do
-            with_replaced_singleton_method(Hive::Babysitter::GhOps, :force_push_with_lease, lambda { |*_args, **_kwargs|
-              pushed = true
-              push
+      with_safe_changed_files do
+        with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(*_args, **_kwargs) { status }) do
+          with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(*_args) { worktree }) do
+            with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, lambda { |*_args, **_kwargs|
+              admission_open = false
+              rebase
             }) do
-              outcome = Hive::Babysitter::PrFixer.run(
-                pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new,
-                admission_open: -> { admission_open }
-              )
-              assert_equal :shutdown, outcome
+              with_replaced_singleton_method(Hive::Babysitter::GhOps, :force_push_with_lease, lambda { |*_args, **_kwargs|
+                pushed = true
+                push
+              }) do
+                outcome = Hive::Babysitter::PrFixer.run(
+                  pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new,
+                  admission_open: -> { admission_open }
+                )
+                assert_equal :shutdown, outcome
+              end
             end
           end
         end
@@ -1140,12 +1164,17 @@ class BabysitterPrFixerTest < Minitest::Test
       FileUtils.mkdir_p(worktree_path)
 
       status = green_behind_status
-      with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(_p, _n, **_k) { status }) do
-        with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(_pr, _proj) { WorktreeResult.new(path: worktree_path, branch: "feature") }) do
-          with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, ->(*_a, **_k) { Hive::Babysitter::GhOps::RebaseResult.new(status: :success, stdout: "", stderr: "") }) do
-            with_replaced_singleton_method(Hive::Babysitter::GhOps, :force_push_with_lease, ->(*_a, **_k) { Hive::Gh::PushResult.new(success: false, stdout: "", stderr: "rejected") }) do
-              outcome = Hive::Babysitter::PrFixer.run(pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
-              assert_equal :failure, outcome
+      wt_res = WorktreeResult.new(path: worktree_path, branch: "feature")
+      rebase_ok = Hive::Babysitter::GhOps::RebaseResult.new(status: :success, stdout: "", stderr: "")
+      push_fail = Hive::Gh::PushResult.new(success: false, stdout: "", stderr: "rejected")
+      with_safe_changed_files do
+        with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(_p, _n, **_k) { status }) do
+          with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(_pr, _proj) { wt_res }) do
+            with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, ->(*_a, **_k) { rebase_ok }) do
+              with_replaced_singleton_method(Hive::Babysitter::GhOps, :force_push_with_lease, ->(*_a, **_k) { push_fail }) do
+                outcome = Hive::Babysitter::PrFixer.run(pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
+                assert_equal :failure, outcome
+              end
             end
           end
         end
@@ -1164,12 +1193,16 @@ class BabysitterPrFixerTest < Minitest::Test
       pushed = false
 
       status = green_behind_status
-      with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(_p, _n, **_k) { status }) do
-        with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(_pr, _proj) { WorktreeResult.new(path: worktree_path, branch: "feature") }) do
-          with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, ->(*_a, **_k) { Hive::Babysitter::GhOps::RebaseResult.new(status: :failure, stdout: "", stderr: "fetch boom") }) do
-            with_replaced_singleton_method(Hive::Babysitter::GhOps, :force_push_with_lease, ->(*_a, **_k) { pushed = true }) do
-              outcome = Hive::Babysitter::PrFixer.run(pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
-              assert_equal :failure, outcome
+      wt_res = WorktreeResult.new(path: worktree_path, branch: "feature")
+      rebase_fail = Hive::Babysitter::GhOps::RebaseResult.new(status: :failure, stdout: "", stderr: "fetch boom")
+      with_safe_changed_files do
+        with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(_p, _n, **_k) { status }) do
+          with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(_pr, _proj) { wt_res }) do
+            with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, ->(*_a, **_k) { rebase_fail }) do
+              with_replaced_singleton_method(Hive::Babysitter::GhOps, :force_push_with_lease, ->(*_a, **_k) { pushed = true }) do
+                outcome = Hive::Babysitter::PrFixer.run(pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
+                assert_equal :failure, outcome
+              end
             end
           end
         end
@@ -1564,21 +1597,23 @@ class BabysitterPrFixerTest < Minitest::Test
       materializations = 0
 
       # Tick 1: hits rebase conflict -> upserts explanation card.
-      with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(*_a, **_k) { status }) do
-        with_replaced_singleton_method(Hive::Babysitter::GhOps, :find_status_comment, ->(**_k) { nil }) do
-          with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, lambda { |_proj, _pr|
-            materializations += 1
-            WorktreeResult.new(path: worktree_path, branch: "feature")
-          }) do
-            with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, lambda { |*_a, **_k|
-              Hive::Babysitter::GhOps::RebaseResult.new(status: :conflict, stdout: "CONFLICT in a.rb", stderr: "")
+      with_safe_changed_files do
+        with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(*_a, **_k) { status }) do
+          with_replaced_singleton_method(Hive::Babysitter::GhOps, :find_status_comment, ->(**_k) { nil }) do
+            with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, lambda { |_proj, _pr|
+              materializations += 1
+              WorktreeResult.new(path: worktree_path, branch: "feature")
             }) do
-              with_replaced_singleton_method(Hive::Babysitter::GhOps, :upsert_pr_comment, lambda { |**kwargs|
-                upserts << kwargs
-                Hive::Babysitter::GhOps::CommentResult.new(success: true, action: :created, comment_id: 9, stdout: "", stderr: "")
+              with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, lambda { |*_a, **_k|
+                Hive::Babysitter::GhOps::RebaseResult.new(status: :conflict, stdout: "CONFLICT in a.rb", stderr: "")
               }) do
-                assert_equal :rebase_conflict,
-                             Hive::Babysitter::PrFixer.run(pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
+                with_replaced_singleton_method(Hive::Babysitter::GhOps, :upsert_pr_comment, lambda { |**kwargs|
+                  upserts << kwargs
+                  Hive::Babysitter::GhOps::CommentResult.new(success: true, action: :created, comment_id: 9, stdout: "", stderr: "")
+                }) do
+                  assert_equal :rebase_conflict,
+                               Hive::Babysitter::PrFixer.run(pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
+                end
               end
             end
           end
@@ -1592,18 +1627,20 @@ class BabysitterPrFixerTest < Minitest::Test
       assert_includes conflict_card, "CONFLICT in a.rb"
 
       # Tick 2: same head_sha already has rebase_conflict card -> skips materialize & rebase!
-      with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(*_a, **_k) { status }) do
-        with_replaced_singleton_method(Hive::Babysitter::GhOps, :find_status_comment, ->(**_k) {
-          { id: 9, login: "hive-bot", body: conflict_card, legacy: false }
-        }) do
-          with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(*_a) {
-            flunk "must not re-materialize same conflicting head"
+      with_safe_changed_files do
+        with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(*_a, **_k) { status }) do
+          with_replaced_singleton_method(Hive::Babysitter::GhOps, :find_status_comment, ->(**_k) {
+            { id: 9, login: "hive-bot", body: conflict_card, legacy: false }
           }) do
-            with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, ->(*_a, **_k) {
-              flunk "must not re-rebase same conflicting head"
+            with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(*_a) {
+              flunk "must not re-materialize same conflicting head"
             }) do
-              assert_equal :rebase_conflict,
-                           Hive::Babysitter::PrFixer.run(pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
+              with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, ->(*_a, **_k) {
+                flunk "must not re-rebase same conflicting head"
+              }) do
+                assert_equal :rebase_conflict,
+                             Hive::Babysitter::PrFixer.run(pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
+              end
             end
           end
         end
@@ -1614,22 +1651,24 @@ class BabysitterPrFixerTest < Minitest::Test
       # Tick 3: new commit (different head_sha) re-triggers auto-rebase normally.
       new_status = green_behind_status.merge("headRefOid" => "d" * 40)
       rebased = false
-      with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(*_a, **_k) { new_status }) do
-        with_replaced_singleton_method(Hive::Babysitter::GhOps, :find_status_comment, ->(**_k) {
-          { id: 9, login: "hive-bot", body: conflict_card, legacy: false }
-        }) do
-          with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(*_a) {
-            WorktreeResult.new(path: worktree_path, branch: "feature")
+      with_safe_changed_files do
+        with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(*_a, **_k) { new_status }) do
+          with_replaced_singleton_method(Hive::Babysitter::GhOps, :find_status_comment, ->(**_k) {
+            { id: 9, login: "hive-bot", body: conflict_card, legacy: false }
           }) do
-            with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, lambda { |*_a, **_k|
-              rebased = true
-              Hive::Babysitter::GhOps::RebaseResult.new(status: :success, stdout: "", stderr: "")
+            with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(*_a) {
+              WorktreeResult.new(path: worktree_path, branch: "feature")
             }) do
-              with_replaced_singleton_method(Hive::Babysitter::GhOps, :force_push_with_lease, ->(*_a, **_k) {
-                Hive::Gh::PushResult.new(success: true, stdout: "", stderr: "")
+              with_replaced_singleton_method(Hive::Babysitter::GhOps, :rebase_onto_base, lambda { |*_a, **_k|
+                rebased = true
+                Hive::Babysitter::GhOps::RebaseResult.new(status: :success, stdout: "", stderr: "")
               }) do
-                assert_equal :rebased,
-                             Hive::Babysitter::PrFixer.run(pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
+                with_replaced_singleton_method(Hive::Babysitter::GhOps, :force_push_with_lease, ->(*_a, **_k) {
+                  Hive::Gh::PushResult.new(success: true, stdout: "", stderr: "")
+                }) do
+                  assert_equal :rebased,
+                               Hive::Babysitter::PrFixer.run(pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
+                end
               end
             end
           end
@@ -1648,10 +1687,60 @@ class BabysitterPrFixerTest < Minitest::Test
       status = green_behind_status
       admission_open = true
       materialized = false
+      with_safe_changed_files do
+        with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(*_a, **_k) { status }) do
+          with_replaced_singleton_method(Hive::Babysitter::GhOps, :find_status_comment, lambda { |**_k|
+            admission_open = false
+            nil
+          }) do
+            with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(*_a) { materialized = true }) do
+              outcome = Hive::Babysitter::PrFixer.run(
+                pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new,
+                admission_open: -> { admission_open }
+              )
+              assert_equal :shutdown, outcome
+            end
+          end
+        end
+      end
+      refute materialized
+    end
+  end
+
+  def test_auto_rebase_suppressed_for_unsafe_dep_sensitive_and_tag_only_workflows
+    with_tmp_dir do |dir|
+      project = project_entry(dir)
+      FileUtils.mkdir_p(File.join(dir, ".github", "workflows"))
+      File.write(File.join(dir, ".github", "workflows", "tag-only.yml"), "name: Tag\non:\n  push:\n    tags: ['v*']\n")
+      status = green_behind_status
+
+      [
+        [ pr.merge("author" => { "login" => "dependabot[bot]" }), [ ".github/workflows/release.yml" ] ],
+        [ pr, [ ".github/workflows/tag-only.yml" ] ],
+        [ pr, [ ".github/actions/install-cosign/action.yml" ] ]
+      ].each do |candidate_pr, files|
+        materialized = false
+        with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(*_a, **_k) { status }) do
+          with_replaced_singleton_method(Hive::Gh, :pr_changed_files, ->(*_a, **_k) { files }) do
+            with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(*_a) { materialized = true }) do
+              outcome = Hive::Babysitter::PrFixer.run(candidate_pr, project, cfg, dry_run: false, logger: nil, inflight: Set.new)
+              assert_equal :unsafe_dep, outcome
+            end
+          end
+        end
+        refute materialized, "UNSAFE_DEP PR touching #{files.inspect} must never materialize or auto-rebase"
+      end
+
+      events = read_events(project)
+      assert_equal 3, events.count { |e| e["action"] == "skipped" && e["outcome"] == "unsafe_dep" && e["reason"] == "auto_rebase_suppressed" }
+
+      # Shutdown right after changed-files lookup prevents worktree materialization
+      admission_open = true
+      materialized = false
       with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(*_a, **_k) { status }) do
-        with_replaced_singleton_method(Hive::Babysitter::GhOps, :find_status_comment, lambda { |**_k|
+        with_replaced_singleton_method(Hive::Gh, :pr_changed_files, lambda { |*_a, **_k|
           admission_open = false
-          nil
+          [ "lib/safe.rb" ]
         }) do
           with_replaced_singleton_method(Hive::Babysitter::Worktree, :materialize, ->(*_a) { materialized = true }) do
             outcome = Hive::Babysitter::PrFixer.run(

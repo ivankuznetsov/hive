@@ -2142,6 +2142,7 @@ module Hive
         tail                              Stream babysitter.log.
         install [--force]                 Install and start the platform-native
                                           per-user babysitter service.
+        sweep PROJECT [--dry-run] [--json] Run a deterministic PR sweep pass for PROJECT.
 
       One-shot:
         hive babysit --once PROJECT       Run one babysitter pass for PROJECT.

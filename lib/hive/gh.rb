@@ -496,15 +496,23 @@ module Hive
       fields = %w[
         number
         headRefName
+        headRefOid
         baseRefName
+        title
         labels
         isDraft
         isCrossRepository
         author
         headRepository
         url
+        createdAt
         updatedAt
+        mergeable
         mergeStateStatus
+        reviewDecision
+        additions
+        deletions
+        changedFiles
       ].join(",")
       out, err, status = capture3("gh", "pr", "list",
                                   "--state", "open",
@@ -522,6 +530,27 @@ module Hive
       list
     rescue JSON::ParserError => e
       raise Hive::GhError, "`gh pr list` returned unparseable JSON: #{e.message}"
+    end
+
+    def pr_changed_files(worktree_path, number, cfg: nil)
+      out, err, status = capture3("gh", "pr", "view", number.to_s,
+                                  "--json", "files",
+                                  chdir: worktree_path,
+                                  cfg: cfg,
+                                  max_stdout_bytes: 2 * 1024 * 1024)
+      unless status.success?
+        raise Hive::GhError, "`gh pr view #{number} --json files` failed: #{err.to_s.strip.empty? ? out : err.strip}"
+      end
+
+      doc = JSON.parse(out)
+      raise Hive::GhError, "`gh pr view #{number} --json files` returned #{doc.class}; expected Hash" unless doc.is_a?(Hash)
+
+      Array(doc["files"]).filter_map do |entry|
+        path = entry.is_a?(Hash) ? entry["path"].to_s.strip : entry.to_s.strip
+        path.empty? ? nil : path
+      end
+    rescue JSON::ParserError => e
+      raise Hive::GhError, "`gh pr view #{number} --json files` returned unparseable JSON: #{e.message}"
     end
 
     def repository_identity(worktree_path, cfg: nil, timeout_sec: nil, managed: false)

@@ -19,6 +19,7 @@ hive babysit status
 hive babysit reload
 hive babysit tail
 hive babysit install [--force]
+hive babysit sweep PROJECT [--dry-run] [--json]
 hive babysit --once PROJECT [--dry-run]
 hive babysit --once --all [--dry-run]
 ```
@@ -108,6 +109,19 @@ babysitter:
   auto_rebase: true
   budget_minutes: 30
   budget_usd: 50
+  sweep:
+    enabled: false
+    interval: 6h
+    dry_run: true
+    max_prs_per_sweep: 10
+    post_comments: true
+    post_ready_cards: false
+    stale_days: 14
+    draft_stale_days: 21
+    max_changed_lines: 5000
+    sensitive_paths: [".github/workflows/release*.yml", ".github/actions/**", "packaging/**"]
+    auto_close:
+      enabled: false
 
 models:
   babysitter:
@@ -115,7 +129,13 @@ models:
     effort: max
 ```
 
-`ProjectTick` reloads the project config on every tick, so changing `babysitter.enabled: false` is the kill switch and takes effect within one poll interval. `interval` accepts integer seconds or strings like `10m`, `30s`, and `1h`. `agent` optionally selects a registered provider for PR repair and falls back to `execute.agent`; the top-level `models.babysitter` route controls that provider's model and effort. `auto_rebase` (default `true`; `false` disables) controls auto-rebasing green-but-`BEHIND` PRs — see PR Processing below.
+`ProjectTick` reloads the project config on every tick, so changing `babysitter.enabled: false` is the kill switch and takes effect within one poll interval. `interval` accepts integer seconds or strings like `10m`, `30s`, `1h`, and `1d`. `agent` optionally selects a registered provider for PR repair and falls back to `execute.agent`; the top-level `models.babysitter` route controls that provider's model and effort. `auto_rebase` (default `true`; `false` disables) controls auto-rebasing green-but-`BEHIND` PRs — see PR Processing below.
+
+## Conservative PR Sweep Mode
+
+`hive babysit sweep PROJECT [--dry-run] [--json]` runs one immediate deterministic sweep pass (`force: true`, bypassing `sweep.interval`) under `ProjectGuard` for the named registered project. When `babysitter.sweep.enabled: true` is configured, `ProjectTick` also runs the same `Hive::Babysitter::SweepPass` automatically after the repair loop whenever `babysitter.sweep.interval` (default `6h`) has elapsed in `.hive-state/babysitter/sweep-state.json`.
+
+Defaults are strictly fail-safe: `enabled: false`, `dry_run: true`, `llm_eval: false`, `post_ready_cards: false`, and `auto_close.enabled: false`. Each evaluated PR receives one deterministic verdict in precedence order (`UNSAFE_DEP` > `SUPERSEDED` > `NEEDS_REDESIGN` > `NEEDS_POLISH` > `STALE_WAIT` > `READY_TO_MERGE`) backed by read-only git checks (`git cherry`, `git merge-tree --write-tree`), workflow trigger/sensitive-path/bot supply-chain checks, and `.hive-state/` task correlation (`StateCorrelator`, including `hive task <slug>` recovery hints for stalled `6-review` tasks and fail-closed `borrowed_pr?` handling). Reports are written atomically to `.hive-state/babysitter/sweep-reports/pr-<n>.md`. When running live (`dry_run: false` without CLI `--dry-run`) and `post_comments: true`, `SweepPass` upserts a single viewer-owned `mode=sweep` visual status card via `CommentCard.render_sweep` + `GhOps.upsert_pr_comment` while respecting `post_ready_cards: false` (never creating a brand-new card for `READY_TO_MERGE`). Deterministic sweep mode never spawns an LLM and never closes PRs; `PrFixer` also suppresses `auto_rebase` on green-but-`BEHIND` PRs touching `sensitive_paths` or non-PR-triggered workflows (`skipped`/`unsafe_dep`).
 
 ## PR Processing
 

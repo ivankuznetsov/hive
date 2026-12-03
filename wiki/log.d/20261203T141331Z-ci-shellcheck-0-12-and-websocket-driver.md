@@ -11,8 +11,10 @@
     `selected_candidate`, breaking on the first valid candidate, emitting the
     existing error diagnostics and `exit 127` when none match, and running
     `exec "$selected_candidate" "$@"` as the final top-level statement.
-- Updated `websocket-driver` in `web/Gemfile.lock` from `0.8.2` to `>= 0.9.0`
-  via `bundle update --conservative websocket-driver` in `web/` to resolve
+- Updated `websocket-driver` in `web/Gemfile.lock` from `0.8.2` to `0.9.2`
+  (along with its direct dependency `websocket-extensions` `0.1.5` -> `0.3.0`,
+  required by `websocket-driver 0.9.2`'s `>= 0.2.0` constraint) via
+  `bundle update --conservative websocket-driver` in `web/` to resolve
   Critical advisory `GHSA-pf93-24xc-xgxc` reported by `CI / bundler-audit`
   (`Gemfile.lock` does not include `websocket-driver`; `actioncable` already
   allows `>= 0.6.1`).

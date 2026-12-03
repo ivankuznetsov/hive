@@ -3,7 +3,7 @@ title: hive babysit
 type: command
 source: lib/hive/cli.rb, lib/hive/commands/babysit.rb, lib/hive/babysitter/git_policy.rb, lib/hive/babysitter/gh_policy.rb, lib/hive/babysitter/passthrough_runner.rb, bin/hive-babysitter-stub-git, bin/hive-babysitter-stub-gh.rb
 created: 2026-05-26
-updated: 2026-11-27
+updated: 2026-12-03
 tags: [command, babysitter, daemon, github, systemd, launchd]
 ---
 
@@ -128,7 +128,7 @@ For each enabled project, the babysitter:
 5. Sorts by actionability (`DIRTY`/`BLOCKED`/`UNSTABLE`, then `BEHIND`/`UNKNOWN`, then neutral) with `updatedAt` as the tie-breaker, and truncates to `max_concurrent_prs`.
 6. Runs `Hive::Babysitter::PrFixer` on each selected PR.
 
-`PrFixer` first checks `gh pr view --json mergeable,mergeStateStatus,statusCheckRollup`. If the PR is mergeable and checks are successful or queued (green), it normally records a `noop`/`already-green` event and does not spawn an agent. The exception: a green PR whose `mergeStateStatus` is `BEHIND` cannot merge under strict "branch must be up-to-date" protection. When `auto_rebase` is enabled (default), `PrFixer#handle_green` materializes the PR worktree, runs `GhOps.rebase_onto_base` (resolve `git remote get-url --push origin`, fetch `<base>` from that source with fallback to `origin`, then `git rebase FETCH_HEAD`), and on a clean rebase force-pushes the rebased HEAD to the PR's **real head branch** (`headRefName`, not the internal `hive-babysitter/pr-<n>` worktree branch) with an explicit `--force-with-lease=<headRefName>:<headRefOid>` so the PR becomes `CLEAN`/mergeable (emits `rebase`/`success`, counted as `fixed`). A rebase that conflicts is aborted and left for a human: no force-push, no fix agent, no label (emits `rebase`/`conflict`, counted as `needs_human`); it is re-evaluated cheaply on the next tick. With `auto_rebase: false` a green-but-`BEHIND` PR just `noop`s. If the PR is not green, `PrFixer` materializes the worktree, gathers failing-job logs plus diff stats, renders `templates/babysitter_pr_fix_prompt.md.erb`, and spawns `babysitter.agent` (falling back to `execute.agent`) through `Hive::Stages::Base.spawn_agent` with `status_mode: :exit_code_only`.
+`PrFixer` first checks `gh pr view --json mergeable,mergeStateStatus,statusCheckRollup`. If the PR is mergeable and checks are successful or queued (green), it normally records a `noop`/`already-green` event and does not spawn an agent; if the PR is not `BEHIND`, checks have completed (`!checks_pending?`), and a viewer-owned babysitter status card or `babysitter/needs-human` label is already present, `PrFixer` removes `babysitter/needs-human` (`label-remove`) and edits the existing status card in place to `🟢 READY_TO_MERGE` (never creating a brand-new card on an already-healthy PR). The exception: a green PR whose `mergeStateStatus` is `BEHIND` cannot merge under strict "branch must be up-to-date" protection. When `auto_rebase` is enabled (default), `PrFixer#handle_green` skips repeat worktree/rebase churn if the current `headRefOid` already has a viewer-owned `rebase_conflict` card; otherwise it materializes the PR worktree, runs `GhOps.rebase_onto_base` (resolve `git remote get-url --push origin`, fetch `<base>` from that source with fallback to `origin`, then `git rebase FETCH_HEAD`), and on a clean rebase force-pushes the rebased HEAD to the PR's **real head branch** (`headRefName`, not the internal `hive-babysitter/pr-<n>` worktree branch) with an explicit `--force-with-lease=<headRefName>:<headRefOid>` so the PR becomes `CLEAN`/mergeable (emits `rebase`/`success`, counted as `fixed`). A rebase that conflicts is aborted cleanly, upserts a single `NEEDS_POLISH` conflict explanation card, and leaves the PR for a human: no force-push, no fix agent, no label (emits `rebase`/`conflict`, counted as `needs_human`); pushing a new head SHA re-triggers evaluation. With `auto_rebase: false` a green-but-`BEHIND` PR just `noop`s. Non-green cross-repository fork PRs apply `babysitter/needs-human` and upsert a single contributor explanation card (`skipped`/`fork_pr`). If an owned PR is not green (including `ACTION_REQUIRED` and `STARTUP_FAILURE` check conclusions, which now also fetch logs/annotations via `Hive::Gh.failing_jobs_from_rollup`), `PrFixer` materializes the worktree, gathers failing-job logs plus diff stats, renders `templates/babysitter_pr_fix_prompt.md.erb`, and spawns `babysitter.agent` (falling back to `execute.agent`) through `Hive::Stages::Base.spawn_agent` with `status_mode: :exit_code_only`.
 
 Materialization replaces the prior `.hive-state/babysitter/worktrees/<pr>/`
 checkout before fetching the exact PR head. If a container or interrupted tool
@@ -145,18 +145,26 @@ recheck the diagnostics without consuming agent tokens. A separate code
 failure or merge conflict still admits repair. The blocked observation counts
 as a scheduling turn so it cannot starve other PRs.
 
-On success, the babysitter is silent on the PR. On failure, timeout, or budget
-exhaustion it applies `babysitter/needs-human` and posts one give-up comment per
-PR per UTC hour. The first label application idempotently provisions the
+On success, the babysitter is silent on healthy PRs (only editing an existing
+viewer-owned status card to `🟢 READY_TO_MERGE` and clearing
+`babysitter/needs-human` when a previously flagged PR recovers). On repair
+failure, timeout, budget exhaustion, or `model_unsupported`, it applies
+`babysitter/needs-human` and upserts one in-place pure-GFM visual status card
+(`Hive::Babysitter::CommentCard` + `Hive::Babysitter::GhOps.upsert_pr_comment`)
+using paginated viewer-owned lookup (anti-spoofing, upgrading legacy
+`<!-- hive-babysitter:give-up:` comments in place), `0600` tempfile writes
+(`-F body=@<path>`), `content_hash` no-op skipping (`pr-comment`/`unchanged`),
+`Hive::SecretPatterns.redact`, HTML-comment/fence neutralization, and 2 KiB tail
+/ 16 KiB body caps. The first label application idempotently provisions the
 repository label with `gh label create`, so operators do not need to create it
 during repository setup. Hive searches for the exact label instead of scanning
 the repository catalogue. A concurrent creation is accepted only after Hive
 verifies that the label now exists, without overwriting its metadata. If
 provisioning is denied, label application fails closed, records the reason in
-the babysitter event, and lets the independent give-up comment preserve the
-repair blocker. The comment leads with the classified `Error:` line before the
-agent tail, because the tail is often provider startup noise (for example MCP
-connection errors from the operator's own Codex config).
+the babysitter event, and lets the independent status card preserve the repair
+blocker. Inside `<details>`, the classified `**Error:**` line leads before the
+redacted agent tail, because the tail is often provider startup noise (for
+example MCP connection errors from the operator's own Codex config).
 
 A provider usage limit, rate limit, usage cap, or billing/credit wall (from
 `Hive::Babysitter::FailureClassifier`: `error_reason: "limits_reached"`,

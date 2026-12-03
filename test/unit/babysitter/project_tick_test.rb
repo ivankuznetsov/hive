@@ -387,6 +387,38 @@ class BabysitterProjectTickTest < Minitest::Test
     end
   end
 
+  def test_label_remove_counts_as_attempt_and_tick_shares_viewer_cache
+    with_tmp_dir do |dir|
+      project = project_entry(dir)
+      events = File.join(project.fetch("hive_state_path"), "babysitter", "events.jsonl")
+      FileUtils.mkdir_p(File.dirname(events))
+      File.write(events, JSON.generate(
+        "ts" => "2026-05-26T12:00:00Z", "pr" => 1, "action" => "label-remove", "outcome" => "success"
+      ) + "\n")
+      prs = [
+        { "number" => 1, "labels" => [], "mergeStateStatus" => "CLEAN", "updatedAt" => "2026-05-26T09:00:00Z" },
+        { "number" => 2, "labels" => [], "mergeStateStatus" => "CLEAN", "updatedAt" => "2026-05-26T10:00:00Z" }
+      ]
+      assert_equal [ 2, 1 ], Hive::Babysitter::ProjectTick.fair_order(prs, project).map { |pr| pr["number"] }
+
+      write_config(dir, babysitter: { "enabled" => true, "labels_ignore" => [], "max_concurrent_prs" => 2 })
+      logger = make_logger(dir)
+      caches = []
+      with_replaced_singleton_method(Hive::Gh, :list_open_prs, ->(_path, **_kwargs) { prs }) do
+        with_replaced_singleton_method(Hive::Babysitter::PrFixer, :run, lambda { |_pr, _proj, _cfg, **kwargs|
+          caches << kwargs.fetch(:viewer_cache)
+          :already_green
+        }) do
+          Hive::Babysitter::ProjectTick.run(project, dry_run: false, logger: logger, inflight: Set.new)
+        end
+      end
+      assert_equal 2, caches.size
+      assert_same caches[0], caches[1], "selected PRs in one tick must share a viewer_cache"
+    ensure
+      logger&.close
+    end
+  end
+
   def test_missing_or_unreadable_attempt_log_means_no_history
     with_tmp_dir do |dir|
       project = project_entry(dir)

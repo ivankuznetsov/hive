@@ -94,6 +94,7 @@ module Hive
           return report(summary, detailed)
         end
         interrupted = false
+        viewer_cache = {}
         selected.each do |pr|
           unless admission_open?(admission_open)
             interrupted = true
@@ -111,6 +112,7 @@ module Hive
                 logger: logger,
                 inflight: inflight,
                 admission_open: admission_open,
+                viewer_cache: viewer_cache,
                 detail_sink: ->(value) { status = value }
               )
             rescue Hive::GhError => e
@@ -291,7 +293,7 @@ module Hive
       # Every action PrFixer takes on a selected PR counts as a turn, including
       # an already-green noop: otherwise green PRs always look never-attempted
       # and take every slot with instant noops, starving red PRs again.
-      ATTEMPT_ACTIONS = %w[agent-fix rebase force-push noop give-up pr-comment label-apply].freeze
+      ATTEMPT_ACTIONS = %w[agent-fix rebase force-push noop give-up pr-comment label-apply label-remove].freeze
       ATTEMPT_LOG_TAIL_BYTES = 512 * 1024
 
       # Last fix attempt per PR, from the tail of this project's babysitter

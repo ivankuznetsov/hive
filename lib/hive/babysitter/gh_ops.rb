@@ -1,4 +1,8 @@
+require "json"
+require "tempfile"
 require "time"
+require "uri"
+require "hive/babysitter/comment_card"
 require "hive/gh"
 
 module Hive
@@ -7,6 +11,9 @@ module Hive
       GIVE_UP_LABEL = "babysitter/needs-human".freeze
       GIVE_UP_LABEL_COLOR = "D73A4A".freeze
       GIVE_UP_LABEL_DESCRIPTION = "Hive babysitter requires human intervention".freeze
+      VIEWER_LOGIN_MAX_BYTES = 4 * 1024
+      COMMENTS_MAX_BYTES = 2 * 1024 * 1024
+      LABEL_NOT_PRESENT_RE = /\b404\b|not found|does not exist|not present/i
 
       # Outcome of an auto-rebase attempt. `status` is one of :success
       # (fetch + rebase clean), :conflict (rebase failed and was aborted —
@@ -19,6 +26,18 @@ module Hive
 
         def conflict?
           status == :conflict
+        end
+      end
+
+      # Outcome of an idempotent PR status-card upsert. `action` is one of
+      # :created, :updated, :unchanged, :dry_run, or :failed.
+      CommentResult = Struct.new(:success, :action, :comment_id, :stdout, :stderr, keyword_init: true) do
+        def success?
+          success
+        end
+
+        def unchanged?
+          action == :unchanged
         end
       end
 
@@ -122,6 +141,32 @@ module Hive
         result(false, "", e.message)
       end
 
+      def remove_label(repo_root:, pr_number:, label:, cfg: nil, dry_run: false)
+        return result(true, "[dry-run] gh api label delete skipped", "") if dry_run
+
+        name = label.to_s.strip
+        return result(false, "", "label must not be empty") if name.empty?
+
+        number = validated_positive_id(pr_number, label: "pull request number")
+        repo_identity = Hive::Gh.repository_identity(repo_root, cfg: cfg)
+        host = Hive::Gh::RepositoryIdentity.validated_github_host(repo_identity.fetch("host"))
+        repository = Hive::Gh::RepositoryIdentity.validated_repository_slug(repo_identity.fetch("repository"))
+        endpoint = "repos/#{repository}/issues/#{number}/labels/#{URI.encode_uri_component(name)}"
+        out, err, status = Hive::Gh.capture3(
+          "gh", "api", "--hostname", host, "-X", "DELETE", endpoint,
+          chdir: repo_root,
+          cfg: cfg
+        )
+        return result(true, out, err) if status.success?
+
+        detail = "#{err}\n#{out}"
+        return result(true, "label not present", "") if detail.match?(LABEL_NOT_PRESENT_RE)
+
+        result(false, out, err)
+      rescue Hive::GhError => e
+        result(false, "", e.message)
+      end
+
       def ensure_give_up_label(worktree, cfg:)
         exists, lookup_error = give_up_label_exists(worktree, cfg: cfg)
         return lookup_error if lookup_error
@@ -163,17 +208,124 @@ module Hive
         [ nil, result(false, out, "invalid gh label list response: #{e.message}") ]
       end
 
-      def post_pr_comment(worktree, pr_number, body, cfg:, dry_run:)
-        return result(true, "[dry-run] gh pr comment skipped", "") if dry_run
-        return result(true, "recent give-up comment already exists", "") if recent_give_up_comment?(worktree, pr_number, cfg: cfg)
+      def viewer_login(repo_root:, host: nil, cfg: nil, cache: nil)
+        resolved_host = host || Hive::Gh.repository_identity(repo_root, cfg: cfg).fetch("host")
+        validated_host = Hive::Gh::RepositoryIdentity.validated_github_host(resolved_host)
+        return cache[validated_host] if cache && cache.key?(validated_host)
 
-        stamped = stamp_comment(body)
         out, err, status = Hive::Gh.capture3(
-          "gh", "pr", "comment", pr_number.to_s, "--body", stamped,
-          chdir: worktree,
-          cfg: cfg
+          "gh", "api", "--hostname", validated_host, "user", "--jq", ".login",
+          chdir: repo_root,
+          cfg: cfg,
+          max_stdout_bytes: VIEWER_LOGIN_MAX_BYTES
         )
-        result(status.success?, out, err)
+        unless status.success?
+          detail = err.to_s.strip.empty? ? out.to_s.strip : err.strip
+          raise Hive::GhError, "`gh api user` failed: #{detail}"
+        end
+
+        login = out.to_s.strip
+        if login.empty? || login.match?(/[\s\0]/)
+          raise Hive::GhError, "`gh api user` returned an invalid GitHub login"
+        end
+
+        cache[validated_host] = login if cache
+        login
+      end
+
+      # Paginated, viewer-owned status-card lookup (fail-closed on transport or
+      # parse errors). Matches only comments authored by the authenticated
+      # viewer so untrusted commenters cannot spoof HTML markers to hijack edits.
+      # Prefers the latest v=1 status card, falling back to the latest viewer-
+      # owned legacy give-up comment for seamless in-place upgrade.
+      def find_status_comment(repo_root:, pr_number:, cfg: nil, viewer_login: nil,
+                              identity: nil, viewer_cache: nil)
+        number = validated_positive_id(pr_number, label: "pull request number")
+        repo_identity = identity || Hive::Gh.repository_identity(repo_root, cfg: cfg)
+        host = Hive::Gh::RepositoryIdentity.validated_github_host(repo_identity.fetch("host"))
+        repository = Hive::Gh::RepositoryIdentity.validated_repository_slug(repo_identity.fetch("repository"))
+        login = (viewer_login || GhOps.viewer_login(
+          repo_root: repo_root, host: host, cfg: cfg, cache: viewer_cache
+        )).to_s.strip
+        raise Hive::GhError, "authenticated GitHub login is empty" if login.empty?
+
+        endpoint = "repos/#{repository}/issues/#{number}/comments?per_page=100"
+        out, err, status = Hive::Gh.capture3(
+          "gh", "api", "--hostname", host, "--paginate", endpoint,
+          "--jq", "[.[] | {id: .id, login: .user.login, body: .body}]",
+          chdir: repo_root,
+          cfg: cfg,
+          max_stdout_bytes: COMMENTS_MAX_BYTES
+        )
+        unless status.success?
+          detail = err.to_s.strip.empty? ? out.to_s.strip : err.strip
+          raise Hive::GhError, "`gh api #{endpoint}` failed: #{detail}"
+        end
+
+        comments = parse_comment_pages(out)
+        owned = comments.select do |entry|
+          id = Integer(entry["id"], exception: false)
+          id&.positive? && entry["login"].to_s.casecmp(login).zero?
+        end
+
+        card = owned.reverse.find { |entry| CommentCard.babysitter_card?(entry["body"]) }
+        return comment_record(card, legacy: false) if card
+
+        legacy = owned.reverse.find { |entry| CommentCard.legacy_give_up_comment?(entry["body"]) }
+        return comment_record(legacy, legacy: true) if legacy
+
+        nil
+      end
+
+      def upsert_pr_comment(repo_root:, pr_number:, body:, cfg: nil, dry_run: false,
+                            viewer_login: nil, identity: nil, viewer_cache: nil,
+                            existing_comment: :lookup)
+        return comment_result(true, :dry_run, nil, "[dry-run] gh api comment upsert skipped", "") if dry_run
+
+        number = validated_positive_id(pr_number, label: "pull request number")
+        repo_identity = identity || Hive::Gh.repository_identity(repo_root, cfg: cfg)
+        host = Hive::Gh::RepositoryIdentity.validated_github_host(repo_identity.fetch("host"))
+        repository = Hive::Gh::RepositoryIdentity.validated_repository_slug(repo_identity.fetch("repository"))
+
+        existing = if existing_comment == :lookup
+          find_status_comment(
+            repo_root: repo_root, pr_number: number, cfg: cfg,
+            viewer_login: viewer_login, identity: repo_identity, viewer_cache: viewer_cache
+          )
+        else
+          existing_comment
+        end
+
+        if existing && !existing[:legacy] && CommentCard.same_state?(existing[:body], body)
+          return comment_result(true, :unchanged, existing[:id], "status card unchanged", "")
+        end
+
+        with_comment_body_file(body) do |path|
+          if existing
+            comment_id = validated_positive_id(existing.fetch(:id), label: "comment id")
+            endpoint = "repos/#{repository}/issues/comments/#{comment_id}"
+            args = [ "gh", "api", "--hostname", host, "-X", "PATCH", endpoint, "-F", "body=@#{path}" ]
+            action = :updated
+          else
+            comment_id = nil
+            endpoint = "repos/#{repository}/issues/#{number}/comments"
+            args = [ "gh", "api", "--hostname", host, "-X", "POST", endpoint, "-F", "body=@#{path}" ]
+            action = :created
+          end
+
+          out, err, status = Hive::Gh.capture3(*args, chdir: repo_root, cfg: cfg)
+          if status.success?
+            comment_result(true, action, comment_id || parsed_comment_id(out), out, err)
+          else
+            comment_result(false, :failed, comment_id, out, err)
+          end
+        end
+      rescue Hive::GhError => e
+        comment_result(false, :failed, nil, "", e.message)
+      end
+
+      def post_pr_comment(worktree, pr_number, body, cfg:, dry_run:)
+        upsert_pr_comment(repo_root: worktree, pr_number: pr_number, body: body, cfg: cfg, dry_run: dry_run)
       end
 
       def pr_has_label?(worktree, pr_number, label, cfg:)
@@ -190,50 +342,82 @@ module Hive
         false
       end
 
-      GIVE_UP_WINDOW_SEC = 3600
-      GIVE_UP_MARKER_PREFIX = "<!-- hive-babysitter:give-up:".freeze
-      GIVE_UP_MARKER_SUFFIX = " -->".freeze
-      GIVE_UP_MARKER_REGEX = /<!-- hive-babysitter:give-up:(?<ts>[^ ]+) -->/
+      def parse_comment_pages(stdout)
+        text = stdout.to_s.strip
+        return [] if text.empty?
 
-      def recent_give_up_comment?(worktree, pr_number, cfg:, now: Time.now.utc)
-        out, _err, status = Hive::Gh.capture3(
-          "gh", "pr", "view", pr_number.to_s, "--json", "comments",
-          chdir: worktree,
-          cfg: cfg
-        )
-        return false unless status.success?
-
-        doc = JSON.parse(out)
-        cutoff = now - GIVE_UP_WINDOW_SEC
-        Array(doc["comments"]).any? do |entry|
-          next false unless entry.is_a?(Hash)
-
-          marker_ts = extract_give_up_marker_timestamp(entry["body"].to_s)
-          marker_ts && marker_ts >= cutoff
+        begin
+          return validate_comment_entries(JSON.parse(text))
+        rescue JSON::ParserError
+          # `gh api --paginate --jq '[...]'` prints one JSON array per page.
         end
+
+        entries = []
+        text.each_line do |line|
+          stripped = line.strip
+          next if stripped.empty?
+
+          entries.concat(validate_comment_entries(JSON.parse(stripped)))
+        end
+        entries
+      rescue JSON::ParserError => e
+        raise Hive::GhError, "invalid GitHub comment list response: #{e.message}"
+      end
+
+      def validate_comment_entries(value)
+        unless value.is_a?(Array) && value.all? { |entry| entry.is_a?(Hash) }
+          raise Hive::GhError, "unexpected GitHub comment list response"
+        end
+
+        value
+      end
+
+      def comment_record(entry, legacy:)
+        {
+          id: Integer(entry.fetch("id")),
+          login: entry["login"].to_s,
+          body: entry["body"].to_s,
+          legacy: legacy
+        }
+      end
+
+      def with_comment_body_file(body)
+        Tempfile.create([ "hive-babysitter-comment-", ".md" ], mode: File::RDWR, perm: 0o600) do |file|
+          file.write(body.to_s)
+          file.flush
+          yield file.path
+        end
+      end
+
+      def parsed_comment_id(stdout)
+        doc = JSON.parse(stdout.to_s)
+        id = doc.is_a?(Hash) ? Integer(doc["id"], exception: false) : nil
+        id&.positive? ? id : nil
       rescue JSON::ParserError
-        false
-      end
-
-      def stamp_comment(body, now: Time.now.utc)
-        "#{body}\n\n#{give_up_marker(now: now)}"
-      end
-
-      def give_up_marker(now: Time.now.utc)
-        "#{GIVE_UP_MARKER_PREFIX}#{now.iso8601}#{GIVE_UP_MARKER_SUFFIX}"
-      end
-
-      def extract_give_up_marker_timestamp(body)
-        match = body.match(GIVE_UP_MARKER_REGEX)
-        return nil unless match
-
-        Time.iso8601(match[:ts])
-      rescue ArgumentError
         nil
+      end
+
+      def validated_positive_id(value, label:)
+        id = Integer(value)
+        raise Hive::GhError, "#{label} must be positive" unless id.positive?
+
+        id
+      rescue ArgumentError, TypeError
+        raise Hive::GhError, "#{label} must be positive"
       end
 
       def result(success, stdout, stderr)
         Hive::Gh::PushResult.new(success: success, stdout: stdout.to_s, stderr: stderr.to_s)
+      end
+
+      def comment_result(success, action, comment_id, stdout, stderr)
+        CommentResult.new(
+          success: success,
+          action: action,
+          comment_id: comment_id,
+          stdout: stdout.to_s,
+          stderr: stderr.to_s
+        )
       end
 
       def rebase_result(status, stdout, stderr)

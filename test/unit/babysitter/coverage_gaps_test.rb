@@ -433,42 +433,43 @@ class BabysitterCoverageGapsTest < Minitest::Test
 
   def test_gh_ops_side_effect_paths_and_comment_dedup
     status = Status.new(success: true)
+    identity = { "host" => "github.com", "repository" => "acme/demo" }
+    pr = { "number" => 42, "headRefName" => "feat", "baseRefName" => "main", "headRefOid" => "a" * 40 }
+    card = Hive::Babysitter::CommentCard.render_fork_pr(pr: pr, status: { "mergeable" => "MERGEABLE" })
     calls = []
-    with_replaced_singleton_method(Hive::Gh, :capture3, lambda { |*cmd, **_kwargs|
-      calls << cmd
-      case cmd
-      when [ "gh", "pr", "view", "42", "--json", "labels" ]
-        [ { labels: [] }.to_json, "", status ]
-      when [ "gh", "pr", "view", "42", "--json", "comments" ]
-        [ { comments: [] }.to_json, "", status ]
-      else
-        [ "ok", "", status ]
+    with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { identity }) do
+      with_replaced_singleton_method(Hive::Gh, :capture3, lambda { |*cmd, **_kwargs|
+        calls << cmd
+        if cmd == [ "gh", "pr", "view", "42", "--json", "labels" ]
+          [ { labels: [] }.to_json, "", status ]
+        elsif cmd.include?("user")
+          [ "hive-bot\n", "", status ]
+        elsif cmd.include?("--paginate")
+          [ "[]", "", status ]
+        else
+          [ '{"id":1}', "", status ]
+        end
+      }) do
+        assert Hive::Babysitter::GhOps.add_label("/tmp/wt", 42, "label", cfg: {}, dry_run: false).success?
+        assert Hive::Babysitter::GhOps.post_pr_comment("/tmp/wt", 42, card, cfg: {}, dry_run: false).success?
       end
-    }) do
-      assert Hive::Babysitter::GhOps.add_label("/tmp/wt", 42, "label", cfg: {}, dry_run: false).success?
-      assert Hive::Babysitter::GhOps.post_pr_comment("/tmp/wt", 42, "body", cfg: {}, dry_run: false).success?
     end
     assert calls.any? { |cmd| cmd.include?("edit") }
-    assert calls.any? { |cmd| cmd.include?("comment") }
+    assert calls.any? { |cmd| cmd.include?("POST") }
 
-    now = Time.utc(2026, 6, 3, 1, 0, 0)
-    recent = Hive::Babysitter::GhOps.give_up_marker(now: now)
-    with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_kwargs) {
-      [ { comments: [ { body: recent } ] }.to_json, "", status ]
-    }) do
-      with_replaced_singleton_method(Time, :now, -> { now }) do
-        result = Hive::Babysitter::GhOps.post_pr_comment("/tmp/wt", 42, "body", cfg: {}, dry_run: false)
-        assert_equal "recent give-up comment already exists", result.stdout
+    with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(*_a, **_k) { identity }) do
+      with_replaced_singleton_method(Hive::Gh, :capture3, lambda { |*cmd, **_kwargs|
+        if cmd.include?("user")
+          [ "hive-bot\n", "", status ]
+        else
+          [ JSON.generate([ { "id" => 10, "login" => "hive-bot", "body" => card } ]), "", status ]
+        end
+      }) do
+        result = Hive::Babysitter::GhOps.post_pr_comment("/tmp/wt", 42, card, cfg: {}, dry_run: false)
+        assert result.unchanged?
+        assert_equal "status card unchanged", result.stdout
       end
     end
-
-    with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_kwargs) {
-      [ { comments: [ { body: recent } ] }.to_json, "", status ]
-    }) do
-      assert Hive::Babysitter::GhOps.recent_give_up_comment?("/tmp/wt", 42, cfg: {}, now: now)
-    end
-    assert_nil Hive::Babysitter::GhOps.extract_give_up_marker_timestamp("none")
-    assert_nil Hive::Babysitter::GhOps.extract_give_up_marker_timestamp("<!-- hive-babysitter:give-up:nope -->")
   end
 
   def test_gh_ops_parse_failures_return_false
@@ -476,11 +477,9 @@ class BabysitterCoverageGapsTest < Minitest::Test
     ok_status = Status.new(success: true)
     with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_kwargs) { [ "{", "", ok_status ] }) do
       refute Hive::Babysitter::GhOps.pr_has_label?("/tmp/wt", 42, "label", cfg: {})
-      refute Hive::Babysitter::GhOps.recent_give_up_comment?("/tmp/wt", 42, cfg: {})
     end
     with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_kwargs) { [ "", "", bad_status ] }) do
       refute Hive::Babysitter::GhOps.pr_has_label?("/tmp/wt", 42, "label", cfg: {})
-      refute Hive::Babysitter::GhOps.recent_give_up_comment?("/tmp/wt", 42, cfg: {})
     end
   end
 
@@ -569,8 +568,13 @@ class BabysitterCoverageGapsTest < Minitest::Test
       assert_equal :budget_exhausted, fixer.send(:outcome_for, { status: :error, reason: "budget_exhausted" })
       assert_equal :failure, fixer.send(:outcome_for, { status: :ok }, dir)
       assert_equal :failure, fixer.send(:outcome_for, { status: :error })
-      comment = fixer.send(:give_up_comment, { final_message: "x" * 5000 }, :failure)
-      assert comment.bytesize < 4500
+      comment = Hive::Babysitter::CommentCard.render_repair_escalation(
+        outcome: :failure,
+        result: { final_message: "x" * 5000 },
+        pr: pr,
+        status: non_green
+      )
+      assert_operator comment.bytesize, :<, 4500
 
       fixer.send(:emit_agent_event, :timeout, Time.now)
       fixer.send(:emit_agent_event, :budget_exhausted, Time.now)
@@ -579,8 +583,8 @@ class BabysitterCoverageGapsTest < Minitest::Test
       with_replaced_singleton_method(Hive::Babysitter::GhOps, :add_label, ->(*_args, **_kwargs) {
         Hive::Gh::PushResult.new(success: false, stdout: "", stderr: "label failed")
       }) do
-        with_replaced_singleton_method(Hive::Babysitter::GhOps, :post_pr_comment, ->(*_args, **_kwargs) {
-          Hive::Gh::PushResult.new(success: false, stdout: "", stderr: "comment failed")
+        with_replaced_singleton_method(Hive::Babysitter::GhOps, :upsert_pr_comment, ->(**_kwargs) {
+          Hive::Babysitter::GhOps::CommentResult.new(success: false, action: :failed, comment_id: nil, stdout: "", stderr: "comment failed")
         }) do
           non_dry_fixer.send(:give_up, dir, { final_message: "tail" }, :timeout, Time.now)
           non_dry_fixer.send(:give_up, dir, { final_message: "tail" }, :budget_exhausted, Time.now)
@@ -592,8 +596,8 @@ class BabysitterCoverageGapsTest < Minitest::Test
       with_replaced_singleton_method(Hive::Babysitter::GhOps, :add_label, ->(*_args, **_kwargs) {
         Hive::Gh::PushResult.new(success: true, stdout: "", stderr: "")
       }) do
-        with_replaced_singleton_method(Hive::Babysitter::GhOps, :post_pr_comment, ->(*_args, **_kwargs) {
-          Hive::Gh::PushResult.new(success: true, stdout: "", stderr: "")
+        with_replaced_singleton_method(Hive::Babysitter::GhOps, :upsert_pr_comment, ->(**_kwargs) {
+          Hive::Babysitter::GhOps::CommentResult.new(success: true, action: :dry_run, comment_id: nil, stdout: "", stderr: "")
         }) do
           dry_fixer.send(:give_up, dir, { final_message: "tail" }, :failure, Time.now)
         end

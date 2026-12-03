@@ -54,10 +54,20 @@ class WebTaskTargetResolverTest < Minitest::Test
         assert_equal "1-inbox", resolver.call.attributes.fetch("stage")
         moved = File.join(project.fetch("hive_state_path"), "stages", "2-brainstorm", "selected-task")
         FileUtils.mkdir_p(File.dirname(moved))
-        FileUtils.mv(folder, moved)
-        File.write(File.join(moved, "brainstorm.md"), "<!-- WAITING -->\n")
-
-        result = resolver.call
+        # Promote after native resolution but before status reads that stage.
+        status = Hive::Commands::Status.new(json: true)
+        project_row = status.method(:task_target_payload)
+        status.define_singleton_method(:task_target_payload) do |*args, **options|
+          if options[:stage] == "1-inbox"
+            FileUtils.mv(folder, moved)
+            File.write(File.join(moved, "brainstorm.md"), "<!-- WAITING -->\n")
+          end
+          project_row.call(*args, **options)
+        end
+        result = Hive::Web::TaskTargetResolver.new(
+          project: project, slug: "selected-task", cached_payload: cached, status_command: status
+        ).call
+        assert_equal moved, result.native_task.folder
         assert_equal "2-brainstorm", result.attributes.fetch("stage")
         assert_equal moved, result.attributes.fetch("folder")
         refute result.attributes.key?("recovery")
@@ -163,6 +173,29 @@ class WebTaskTargetResolverTest < Minitest::Test
 
       assert_equal [ "ship-it", "demo" ], constructor
       assert_equal native, result.native_task
+    end
+  end
+
+  def test_missing_status_row_for_an_existing_folder_raises_without_retrying
+    Dir.mktmpdir("task-target") do |root|
+      folder = File.join(root, ".hive-state", "stages", "4-execute", "ship-it")
+      FileUtils.mkdir_p(folder)
+      native = NativeTask.new(
+        slug: "ship-it", project_root: root, folder: folder,
+        stage_index: 4, stage_name: "execute"
+      )
+      lookups = 0
+      status = Object.new
+      status.define_singleton_method(:task_target_payload) { |*, **| { "tasks" => [] } }
+      resolver = Hive::Web::TaskTargetResolver.new(
+        project: { "name" => "demo", "path" => root }, slug: native.slug,
+        status_command: status, task_resolver: -> { lookups += 1; native }
+      )
+
+      error = assert_raises(Hive::InvalidTaskPath) { resolver.call }
+
+      assert_equal "unknown task ship-it", error.message
+      assert_equal 1, lookups
     end
   end
 

@@ -419,7 +419,7 @@ module Hive
       end
 
       def verify_state!(task, worktree_path, branch, cfg)
-        out, err, status = Open3.capture3("git", "-C", worktree_path, "status", "--porcelain")
+        _out, err, status = Open3.capture3("git", "-C", worktree_path, "status", "--porcelain")
         unless status.success?
           Hive::Markers.set(task.state_file, :error,
                             reason: "git_status_failed",
@@ -429,34 +429,31 @@ module Hive
         # Defense-in-depth backstop. Stages already enforce a clean
         # worktree at exit via Hive::Stages::Base.with_stage_events, but
         # finalize is the last gate before push — and existing in-flight
-        # features that landed at 8-finalize *before* the invariant
-        # shipped must still self-heal. Residue passing the scope check
-        # is auto-committed as `chore(8-finalize): commit residual
-        # worktree changes`; scope-violating residue (or a git failure)
-        # lands `:error reason=ensure_clean_on_exit_failed` so the bot
-        # routes it to manual-only recovery instead of looping retries.
-        unless out.empty?
-          result = Hive::Stages::CleanExit.run!(
-            worktree_path: worktree_path,
-            stage: "8-finalize", # coding-scoped: coding finalize stage event
-            task: task,
-            cfg: cfg || {},
-            reason: :finalize_entry_backstop
-          )
-          case result[:status]
-          when :auto_committed
-            log_finalize_residue_committed(task, result)
-            # Fall through to the push / pushed? logic below — the
-            # residue is now part of the branch history.
-          when :scope_violation, :safety_violation, :git_failed
-            attrs = Hive::Stages::CleanExit.failure_marker_attrs(result, task_folder: task.folder)
-            Hive::Markers.set(task.state_file, :error, **attrs)
-            return { commit: "finalize_dirty_worktree", status: :error }
-          when :clean
-            # status said dirty but CleanExit saw clean — race with an
-            # operator who committed manually between the two reads.
-            # Continue to the push gate.
-          end
+        # features or repositories whose config hides dirty submodules
+        # from default `git status` must still delegate the clean/residue
+        # decision to CleanExit. Residue passing the scope and safety
+        # checks is auto-committed as `chore(8-finalize): commit residual
+        # worktree changes`; scope/safety-violating residue or a git
+        # failure lands `:error reason=ensure_clean_on_exit_failed`.
+        result = Hive::Stages::CleanExit.run!(
+          worktree_path: worktree_path,
+          stage: "8-finalize", # coding-scoped: coding finalize stage event
+          task: task,
+          cfg: cfg || {},
+          reason: :finalize_entry_backstop
+        )
+        case result[:status]
+        when :auto_committed
+          log_finalize_residue_committed(task, result)
+          # Fall through to the push / pushed? logic below — the
+          # residue is now part of the branch history.
+        when :scope_violation, :safety_violation, :git_failed
+          attrs = Hive::Stages::CleanExit.failure_marker_attrs(result, task_folder: task.folder)
+          Hive::Markers.set(task.state_file, :error, **attrs)
+          return { commit: "finalize_dirty_worktree", status: :error }
+        when :clean
+          # Clean under strict status (or normalized clean during staging).
+          # Continue to the push gate.
         end
 
         return nil if pushed?(worktree_path, branch, cfg: cfg)

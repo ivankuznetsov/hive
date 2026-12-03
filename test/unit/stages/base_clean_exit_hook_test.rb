@@ -132,6 +132,38 @@ class HiveStagesBaseCleanExitHookTest < Minitest::Test
     assert_includes marker.attrs["residue_paths"].to_s, "unrelated/path.txt"
   end
 
+  def test_with_stage_events_replaces_success_marker_with_pathless_error_on_invalid_utf8_filename
+    root, task, worktree = make_task_and_worktree("6-review")
+    remember(root, worktree)
+    bad_path = File.join(worktree.b, "bad-\xFF-name.txt".b)
+    begin
+      File.binwrite(bad_path, "keep these bytes\n")
+    rescue Errno::EINVAL, Errno::EILSEQ => e
+      skip "filesystem rejects raw non-UTF-8 filenames: #{e.class}"
+    end
+    head_before = run!("git", "-C", worktree, "rev-parse", "HEAD").strip
+
+    result = Hive::Stages::Base.with_stage_events(task, cfg: @cfg) do
+      Hive::Markers.set(task.state_file, :review_complete, attempts: 1)
+      { commit: "review_complete", status: :complete }
+    end
+
+    marker = Hive::Markers.current(task.state_file)
+    assert_equal :error, marker.name,
+                 "invalid-UTF-8 path must replace success marker rather than escaping to generic hook rescue"
+    assert_equal "ensure_clean_on_exit_failed", marker.attrs.fetch("reason")
+    assert_equal "git_failed", marker.attrs.fetch("failure_kind")
+    assert_includes marker.attrs.fetch("detail"), "non-UTF-8"
+    refute_includes marker.raw.b, "\xFF".b
+    %w[residue_paths residue_paths_count residue_paths_sha256 residue_paths_b64 residue_paths_file].each do |key|
+      refute marker.attrs.key?(key), "pathless encoding failure must omit #{key}"
+    end
+    assert_equal "ensure_clean_on_exit_failed", result[:commit]
+    assert_equal :error, result[:status]
+    assert_equal head_before, run!("git", "-C", worktree, "rev-parse", "HEAD").strip
+    assert_equal "keep these bytes\n", File.binread(bad_path)
+  end
+
   def test_with_stage_events_does_not_downgrade_existing_error_marker
     root, task, worktree = make_task_and_worktree("6-review")
     remember(root, worktree)

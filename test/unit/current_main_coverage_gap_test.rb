@@ -369,17 +369,19 @@ class CurrentMainCoverageGapTest < Minitest::Test
             with_replaced_singleton_method(Hive::Stages::Review, :reviewer_compare_ref, ->(_cfg, _ops) { "main" }) do
               with_replaced_singleton_method(Hive::Stages::Review, :git_head, ->(_path) { "head-before-fix" }) do
                 with_replaced_singleton_method(Hive::Stages::Review, :worktree_status, ->(_path) { status_checks.shift }) do
-                  replacement = lambda do |_task, _cfg, _ctx, accepted:, identity: nil, agent_custody: nil|
-                    agent_custody.call { { status: :ok } }
-                  end
-                  with_replaced_singleton_method(Hive::Stages::Review, :spawn_fix_agent, replacement) do
-                    with_replaced_singleton_method(Hive::Stages::Review, :auto_commit_fix_worktree, ->(_task, _cfg, _ctx, _accepted) {
-                      { success: false, message: "git add -A failed: permission denied" }
-                    }) do
-                      result = Hive::Stages::Review.run!(task, { "review" => {} })
+                  with_replaced_singleton_method(Hive::Stages::CleanExit, :run!, ->(**_kw) { { status: :clean } }) do
+                    replacement = lambda do |_task, _cfg, _ctx, accepted:, identity: nil, agent_custody: nil|
+                      agent_custody.call { { status: :ok } }
+                    end
+                    with_replaced_singleton_method(Hive::Stages::Review, :spawn_fix_agent, replacement) do
+                      with_replaced_singleton_method(Hive::Stages::Review, :auto_commit_fix_worktree, ->(_task, _cfg, _ctx, _accepted) {
+                        { success: false, message: "git add -A failed: permission denied" }
+                      }) do
+                        result = Hive::Stages::Review.run!(task, { "review" => {} })
 
-                      assert_equal :review_error, result[:status]
-                      assert_equal "fix_auto_commit_failed_pass_01", result[:commit]
+                        assert_equal :review_error, result[:status]
+                        assert_equal "fix_auto_commit_failed_pass_01", result[:commit]
+                      end
                     end
                   end
                 end
@@ -418,14 +420,16 @@ class CurrentMainCoverageGapTest < Minitest::Test
             with_replaced_singleton_method(Hive::Stages::Review, :reviewer_compare_ref, ->(_cfg, _ops) { "main" }) do
               with_replaced_singleton_method(Hive::Stages::Review, :git_head, ->(_path) { "head-before-fix" }) do
                 with_replaced_singleton_method(Hive::Stages::Review, :worktree_status, ->(_path) { status_checks.shift }) do
-                  replacement = lambda do |_task, _cfg, _ctx, accepted:, identity: nil, agent_custody: nil|
-                    agent_custody.call { { status: :ok } }
-                  end
-                  with_replaced_singleton_method(Hive::Stages::Review, :spawn_fix_agent, replacement) do
-                    result = Hive::Stages::Review.run!(task, { "review" => {} })
+                  with_replaced_singleton_method(Hive::Stages::CleanExit, :run!, ->(**_kw) { { status: :clean } }) do
+                    replacement = lambda do |_task, _cfg, _ctx, accepted:, identity: nil, agent_custody: nil|
+                      agent_custody.call { { status: :ok } }
+                    end
+                    with_replaced_singleton_method(Hive::Stages::Review, :spawn_fix_agent, replacement) do
+                      result = Hive::Stages::Review.run!(task, { "review" => {} })
 
-                    assert_equal :review_error, result[:status]
-                    assert_equal "fix_status_check_failed_pass_01", result[:commit]
+                      assert_equal :review_error, result[:status]
+                      assert_equal "fix_status_check_failed_pass_01", result[:commit]
+                    end
                   end
                 end
               end
@@ -1263,12 +1267,14 @@ class CurrentMainCoverageGapTest < Minitest::Test
             with_replaced_singleton_method(Hive::Stages::Review, :reviewer_compare_ref, ->(*) { "main" }) do
               with_replaced_singleton_method(Hive::Stages::Review, :git_head, ->(*) { "head" }) do
                 with_replaced_singleton_method(Hive::Stages::Review, :worktree_status, ->(*) { :clean }) do
-                  with_replaced_singleton_method(
-                    Hive::Stages::Review, :spawn_fix_agent, ->(*, **) { { status: :ok } }
-                  ) do
-                    result = Hive::Stages::Review.run!(task, { "review" => {} })
-                    assert_equal :review_error, result.fetch(:status)
-                    assert_equal "fix_custody_missing_pass_01", result.fetch(:commit)
+                  with_replaced_singleton_method(Hive::Stages::CleanExit, :run!, ->(**_kw) { { status: :clean } }) do
+                    with_replaced_singleton_method(
+                      Hive::Stages::Review, :spawn_fix_agent, ->(*, **) { { status: :ok } }
+                    ) do
+                      result = Hive::Stages::Review.run!(task, { "review" => {} })
+                      assert_equal :review_error, result.fetch(:status)
+                      assert_equal "fix_custody_missing_pass_01", result.fetch(:commit)
+                    end
                   end
                 end
               end

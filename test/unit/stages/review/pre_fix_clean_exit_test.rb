@@ -1,5 +1,6 @@
 require "test_helper"
 require "hive/task"
+require "hive/stages/clean_exit"
 require "hive/stages/review"
 
 class HiveStagesReviewPreFixCleanExitTest < Minitest::Test
@@ -233,5 +234,111 @@ class HiveStagesReviewPreFixCleanExitTest < Minitest::Test
 
       assert_nil result
     end
+  end
+
+  def test_prepare_worktree_for_fix_preserves_preflight_status_failure_without_calling_clean_exit
+    @task = fake_task
+    clean_exit_called = false
+
+    with_replaced_singleton_method(Hive::Stages::Review, :worktree_status, ->(_path) { [ :status_failed, "fatal: broken" ] }) do
+      with_replaced_singleton_method(Hive::Stages::CleanExit, :run!, ->(**_kw) { clean_exit_called = true; { status: :clean } }) do
+        result = Hive::Stages::Review.send(:prepare_worktree_for_fix, @task, {}, "/worktree")
+
+        assert_equal [ :status_failed, "fatal: broken" ], result
+      end
+    end
+    refute clean_exit_called
+  end
+
+  def test_prepare_worktree_for_fix_delegates_clean_preflight_to_catch_ignored_submodule_dirt
+    @task = fake_task
+    with_tmp_dir do |dir|
+      worktree, sub_path = init_worktree_with_ignored_submodule(dir)
+      File.write(File.join(worktree, sub_path, "nested.txt"), "dirty nested\n")
+
+      # Shared worktree_status retains default Git visibility (sees :clean).
+      assert_equal :clean, Hive::Stages::Review.worktree_status(worktree)
+      refute Hive::Stages::Review.worktree_dirty?(worktree)
+
+      # prepare_worktree_for_fix delegates to CleanExit anyway and blocks pre-fix.
+      result = Hive::Stages::Review.send(
+        :prepare_worktree_for_fix, @task, Hive::Config::DEFAULTS, worktree
+      )
+
+      assert_kind_of Hash, result
+      assert_equal :git_failed, result.fetch(:status)
+      assert_equal [ sub_path ], result.fetch(:recovery_paths)
+      assert_equal "dirty nested\n", File.read(File.join(worktree, sub_path, "nested.txt"))
+    end
+  end
+
+  def test_prepare_worktree_for_fix_followup_uses_read_only_strict_status_after_auto_commit
+    @task = fake_task
+    with_tmp_dir do |dir|
+      worktree, sub_path = init_worktree_with_ignored_submodule(dir)
+      File.write(File.join(worktree, "preexisting.txt"), "commit me\n")
+      # Simulate a post-commit hook dirtying an ignored submodule after the pre-commit snapshot.
+      hook = File.join(worktree, ".git", "hooks", "post-commit")
+      File.write(hook, "#!/bin/sh\necho hook-dirt > \"#{File.join(worktree, sub_path, 'nested.txt')}\"\n")
+      File.chmod(0o755, hook)
+
+      add_calls = 0
+      original_capture = Hive::Stages::AutoCommit.method(:capture_git_with_timeout)
+      result = with_replaced_singleton_method(
+        Hive::Stages::AutoCommit, :capture_git_with_timeout,
+        lambda { |argv, **kwargs|
+          add_calls += 1 if argv.include?("add")
+          original_capture.call(argv, **kwargs)
+        }
+      ) do
+        Hive::Stages::Review.send(
+          :prepare_worktree_for_fix, @task, Hive::Config::DEFAULTS, worktree
+        )
+      end
+
+      assert_equal :dirty, result, "read-only strict follow-up must observe ignored nested dirt left by hook"
+      assert_equal 1, add_calls, "follow-up must be read-only and must not rerun auto-staging"
+    end
+  end
+
+  def test_strict_worktree_status_maps_clean_dirty_and_failure
+    with_replaced_singleton_method(Hive::Stages::CleanExit, :porcelain_status, ->(_p) { { status: :ok, entries: [] } }) do
+      assert_equal :clean, Hive::Stages::Review.strict_worktree_status("/worktree")
+    end
+    with_replaced_singleton_method(Hive::Stages::CleanExit, :porcelain_status, ->(_p) { { status: :ok, entries: [ { xy: " M", path: "sub" } ] } }) do
+      assert_equal :dirty, Hive::Stages::Review.strict_worktree_status("/worktree")
+    end
+    with_replaced_singleton_method(Hive::Stages::CleanExit, :porcelain_status, ->(_p) { { status: :git_failed, message: "git boom" } }) do
+      assert_equal [ :status_failed, "git boom" ], Hive::Stages::Review.strict_worktree_status("/worktree")
+    end
+  end
+
+  private
+
+  def init_worktree_with_ignored_submodule(dir, sub_rel: "vendor/sub")
+    sub_origin = File.join(dir, "sub-origin")
+    worktree = File.join(dir, "worktree")
+    FileUtils.mkdir_p([ sub_origin, worktree ])
+    run!("git", "-C", sub_origin, "init", "-b", "main", "--quiet")
+    run!("git", "-C", sub_origin, "config", "user.email", "t@example.com")
+    run!("git", "-C", sub_origin, "config", "user.name", "T")
+    run!("git", "-C", sub_origin, "config", "commit.gpgsign", "false")
+    File.write(File.join(sub_origin, "nested.txt"), "nested\n")
+    run!("git", "-C", sub_origin, "add", ".")
+    run!("git", "-C", sub_origin, "commit", "-m", "init sub", "--quiet")
+
+    run!("git", "-C", worktree, "init", "-b", "main", "--quiet")
+    run!("git", "-C", worktree, "config", "user.email", "t@example.com")
+    run!("git", "-C", worktree, "config", "user.name", "T")
+    run!("git", "-C", worktree, "config", "commit.gpgsign", "false")
+    File.write(File.join(worktree, "README.md"), "seed\n")
+    run!("git", "-C", worktree, "add", ".")
+    run!("git", "-C", worktree, "commit", "-m", "seed", "--quiet")
+    run!("git", "-C", worktree, "-c", "protocol.file.allow=always", "submodule", "add", "--quiet", sub_origin, sub_rel)
+    run!("git", "-C", worktree, "commit", "-m", "add submodule", "--quiet")
+    run!("git", "-C", worktree, "config", "-f", ".gitmodules", "submodule.#{sub_rel}.ignore", "all")
+    run!("git", "-C", worktree, "add", ".gitmodules")
+    run!("git", "-C", worktree, "commit", "-m", "ignore sub", "--quiet")
+    [ worktree, sub_rel ]
   end
 end

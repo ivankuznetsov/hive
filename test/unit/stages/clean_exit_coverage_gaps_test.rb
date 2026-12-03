@@ -184,13 +184,15 @@ class CleanExitCoverageGapsTest < Minitest::Test
     capture = ->(argv, **_kw) { argv.include?("add") ? fake_add : fake_reset }
 
     with_replaced_singleton_method(Hive::Stages::CleanExit, :porcelain_status,
-                                   ->(_path) { { status: :ok, porcelain: "M wiki/foo.md\n" } }) do
-      with_replaced_singleton_method(Hive::Stages::AutoCommit, :capture_git_with_timeout, capture) do
-        with_replaced_singleton_method(Hive::Stages::AutoCommit, :staged_auto_commit_paths,
-                                       ->(_path) { fake_staged }) do
-          out = run_clean_exit
-          assert_equal :git_failed, out[:status], "staged-paths failure → :git_failed; line 58"
-          assert_match(/git diff --cached failed/, out[:message])
+                                   ->(_path) { { status: :ok, porcelain: "M  wiki/foo.md\0", paths: [ "wiki/foo.md" ], entries: [ { xy: "M ", path: "wiki/foo.md" } ] } }) do
+      with_replaced_singleton_method(Hive::Stages::CleanExit, :git_operation_state, ->(_path) { { status: :ok } }) do
+        with_replaced_singleton_method(Hive::Stages::AutoCommit, :capture_git_with_timeout, capture) do
+          with_replaced_singleton_method(Hive::Stages::AutoCommit, :staged_auto_commit_paths,
+                                         ->(_path, **_kw) { fake_staged }) do
+            out = run_clean_exit
+            assert_equal :git_failed, out[:status], "staged-paths failure → :git_failed; line 58"
+            assert_match(/git diff --cached failed/, out[:message])
+          end
         end
       end
     end
@@ -221,30 +223,115 @@ class CleanExitCoverageGapsTest < Minitest::Test
     end
   end
 
+  def test_clean_exit_git_operation_state_error_and_malformed_paths
+    [
+      [ { success: false, timed_out: true, message: "git rev-parse --git-path timed out after 300s" }, /timed out/, true ],
+      [ { success: false, timed_out: false, message: "git rev-parse --git-path failed: fatal: bad repo" }, /fatal: bad repo/, false ],
+      [ { success: true, stdout: ".git/MERGE_HEAD\n" }, /malformed git-path data/, false ],
+      [ { success: true, stdout: ".git/MERGE_HEAD\n.git/a\n.git/b\n.git/c\n.git/bad\xFF\n".b }, /non-UTF-8 git-path data/, false ]
+    ].each do |fake_res, pattern, expect_timeout|
+      with_replaced_singleton_method(Hive::Stages::AutoCommit, :capture_git_with_timeout, ->(_argv, **_kw) { fake_res }) do
+        result = Hive::Stages::CleanExit.git_operation_state("/worktree")
+        assert_equal :git_failed, result.fetch(:status)
+        assert_match(pattern, result.fetch(:message))
+        assert_equal(expect_timeout, result[:timed_out] == true)
+      end
+    end
+
+    good_paths = ".git/MERGE_HEAD\n.git/rebase-merge\n.git/rebase-apply\n.git/CHERRY_PICK_HEAD\n.git/REVERT_HEAD\n"
+    with_replaced_singleton_method(Hive::Stages::AutoCommit, :capture_git_with_timeout,
+                                   ->(_argv, **_kw) { { success: true, stdout: good_paths } }) do
+      with_replaced_singleton_method(File, :lstat, ->(_p) { raise Errno::EACCES, "denied" }) do
+        result = Hive::Stages::CleanExit.git_operation_state("/worktree")
+        assert_equal :git_failed, result.fetch(:status)
+        assert_match(/failed to inspect Git operation state/, result.fetch(:message))
+      end
+    end
+  end
+
+  def test_auto_commit_staged_paths_rejects_malformed_nul_framing_and_invalid_utf8
+    [
+      [ "lib/foo.rb", :malformed, /malformed NUL-delimited/ ],
+      [ "\0", :malformed, /malformed NUL-delimited/ ],
+      [ "lib/foo.rb\0\0", :malformed, /malformed NUL-delimited/ ],
+      [ "lib/foo.rb\0bad\xFF.rb\0".b, :invalid_encoding, /non-UTF-8/ ]
+    ].each do |stdout, flag, pattern|
+      with_replaced_singleton_method(Hive::Stages::AutoCommit, :capture_git_with_timeout,
+                                     ->(_argv, **_kw) { { success: true, stdout: stdout } }) do
+        result = Hive::Stages::AutoCommit.staged_auto_commit_paths("/worktree", strict_submodules: true)
+        refute result[:success]
+        assert result[flag], "expected #{flag} for #{stdout.inspect}"
+        assert_match(pattern, result[:message])
+      end
+    end
+  end
+
+  def test_clean_exit_run_handles_post_staging_unmerged_inconsistent_and_malformed_branches
+    fake_add = { success: true, stdout: "", stderr: "", timed_out: false, message: nil }
+    fake_reset = { success: true, message: nil, timed_out: false }
+    capture = ->(argv, **_kw) { argv.include?("add") ? fake_add : fake_reset }
+    initial_ok = {
+      status: :ok, porcelain: "M  wiki/foo.md\0", paths: [ "wiki/foo.md" ],
+      entries: [ { xy: "M ", path: "wiki/foo.md" } ]
+    }
+
+    [
+      [ { decision: :unmerged, entries: (1..6).map { |i| { xy: "UU", path: "f#{i}.rb" } } }, /unmerged entries.*and 1 more/ ],
+      [ { decision: :inconsistent }, /disagreed/ ],
+      [ { decision: :malformed }, /malformed porcelain data/ ]
+    ].each do |fake_decision, pattern|
+      with_replaced_singleton_method(Hive::Stages::CleanExit, :porcelain_status, ->(_path) { initial_ok }) do
+        with_replaced_singleton_method(Hive::Stages::CleanExit, :git_operation_state, ->(_path) { { status: :ok } }) do
+          with_replaced_singleton_method(Hive::Stages::AutoCommit, :capture_git_with_timeout, capture) do
+            with_replaced_singleton_method(Hive::Stages::AutoCommit, :staged_auto_commit_paths,
+                                           ->(_path, **_kw) { { success: true, paths: [ "wiki/foo.md" ] } }) do
+              with_replaced_singleton_method(Hive::Stages::CleanExit, :classify_post_staging, ->(_e, _s) { fake_decision }) do
+                out = run_clean_exit
+                assert_equal :git_failed, out[:status]
+                assert_match(pattern, out[:message])
+                refute out.key?(:recovery_paths)
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  def test_clean_exit_sanitize_diagnostic_text_scrubs_invalid_bytes_and_truncates_multibyte_safely
+    raw = "prefix \xFF\xFE ".b + ("é" * 20).b
+    sanitized = Hive::Stages::CleanExit.sanitize_diagnostic_text(raw, max_bytes: 15)
+    assert sanitized.valid_encoding?
+    assert_operator sanitized.bytesize, :<=, 15
+    assert_includes sanitized, "?"
+  end
+
   def test_clean_exit_run_returns_git_failed_when_safety_inspection_fails
     fake_add = { success: true, stdout: "", stderr: "", timed_out: false, message: nil }
     fake_reset = { success: true, message: nil, timed_out: false }
     fake_staged = { success: true, paths: [ "wiki/foo.md" ], message: nil }
     fake_safety = { success: false, message: "git cat-file failed: missing object" }
     capture = ->(argv, **_kw) { argv.include?("add") ? fake_add : fake_reset }
+    ok_status = { status: :ok, porcelain: "M  wiki/foo.md\0", paths: [ "wiki/foo.md" ], entries: [ { xy: "M ", path: "wiki/foo.md" } ] }
 
-    with_replaced_singleton_method(Hive::Stages::CleanExit, :porcelain_status,
-                                   ->(_path) { { status: :ok, porcelain: "M wiki/foo.md\n" } }) do
-      with_replaced_singleton_method(Hive::Stages::AutoCommit, :capture_git_with_timeout, capture) do
-        with_replaced_singleton_method(Hive::Stages::AutoCommit, :staged_auto_commit_paths,
-                                       ->(_path) { fake_staged }) do
-          with_replaced_singleton_method(Hive::Stages::AutoCommit, :auto_commit_scope_check_enabled?,
-                                         ->(_cfg) { false }) do
-            with_replaced_singleton_method(Hive::Stages::AutoCommit, :auto_commit_sign_policy_for,
-                                           ->(_cfg) { :inherit }) do
-              with_replaced_singleton_method(Hive::Stages::AutoCommit, :auto_commit_sign_policy_failure,
-                                             ->(_path, _policy) { nil }) do
-                with_replaced_singleton_method(Hive::Stages::AutoCommit, :auto_commit_safety_violations,
-                                               ->(_path, _paths, cfg:) { fake_safety }) do
-                  out = run_clean_exit
+    with_replaced_singleton_method(Hive::Stages::CleanExit, :porcelain_status, ->(_path) { ok_status }) do
+      with_replaced_singleton_method(Hive::Stages::CleanExit, :git_operation_state, ->(_path) { { status: :ok } }) do
+        with_replaced_singleton_method(Hive::Stages::AutoCommit, :capture_git_with_timeout, capture) do
+          with_replaced_singleton_method(Hive::Stages::AutoCommit, :staged_auto_commit_paths,
+                                         ->(_path, **_kw) { fake_staged }) do
+            with_replaced_singleton_method(Hive::Stages::AutoCommit, :auto_commit_scope_check_enabled?,
+                                           ->(_cfg) { false }) do
+              with_replaced_singleton_method(Hive::Stages::AutoCommit, :auto_commit_sign_policy_for,
+                                             ->(_cfg) { :inherit }) do
+                with_replaced_singleton_method(Hive::Stages::AutoCommit, :auto_commit_sign_policy_failure,
+                                               ->(_path, _policy) { nil }) do
+                  with_replaced_singleton_method(Hive::Stages::AutoCommit, :auto_commit_safety_violations,
+                                                 ->(_path, _paths, cfg:) { fake_safety }) do
+                    out = run_clean_exit
 
-                  assert_equal :git_failed, out.fetch(:status)
-                  assert_match(/git cat-file failed/, out.fetch(:message))
+                    assert_equal :git_failed, out.fetch(:status)
+                    assert_match(/git cat-file failed/, out.fetch(:message))
+                  end
                 end
               end
             end
@@ -263,27 +350,29 @@ class CleanExitCoverageGapsTest < Minitest::Test
     fake_commit = { success: false, message: "git commit: signature required" }
 
     capture = ->(argv, **_kw) { argv.include?("add") ? fake_add : fake_reset }
+    ok_status = { status: :ok, porcelain: "M  wiki/foo.md\0", paths: [ "wiki/foo.md" ], entries: [ { xy: "M ", path: "wiki/foo.md" } ] }
 
-    with_replaced_singleton_method(Hive::Stages::CleanExit, :porcelain_status,
-                                   ->(_path) { { status: :ok, porcelain: "M wiki/foo.md\n" } }) do
-      with_replaced_singleton_method(Hive::Stages::AutoCommit, :capture_git_with_timeout, capture) do
-        with_replaced_singleton_method(Hive::Stages::AutoCommit, :staged_auto_commit_paths,
-                                       ->(_path) { fake_staged }) do
-          with_replaced_singleton_method(Hive::Stages::AutoCommit, :auto_commit_scope_check_enabled?,
-                                         ->(_cfg) { false }) do
-            with_replaced_singleton_method(Hive::Stages::AutoCommit, :auto_commit_sign_policy_for,
-                                           ->(_cfg) { :inherit }) do
-              with_replaced_singleton_method(Hive::Stages::AutoCommit, :auto_commit_sign_policy_failure,
-                                             ->(_p, _s) { nil }) do
-                with_replaced_singleton_method(
-                  Hive::Stages::AutoCommit, :auto_commit_safety_violations,
-                  ->(_path, _paths, cfg:) { { success: true, violations: [] } }
-                ) do
-                  with_replaced_singleton_method(Hive::Stages::AutoCommit, :auto_commit_git_commit,
-                                                 ->(_p, _s, _m) { fake_commit }) do
-                    out = run_clean_exit
-                    assert_equal :git_failed, out[:status], "commit failure → :git_failed; line 76"
-                    assert_match(/signature required/, out[:message])
+    with_replaced_singleton_method(Hive::Stages::CleanExit, :porcelain_status, ->(_path) { ok_status }) do
+      with_replaced_singleton_method(Hive::Stages::CleanExit, :git_operation_state, ->(_path) { { status: :ok } }) do
+        with_replaced_singleton_method(Hive::Stages::AutoCommit, :capture_git_with_timeout, capture) do
+          with_replaced_singleton_method(Hive::Stages::AutoCommit, :staged_auto_commit_paths,
+                                         ->(_path, **_kw) { fake_staged }) do
+            with_replaced_singleton_method(Hive::Stages::AutoCommit, :auto_commit_scope_check_enabled?,
+                                           ->(_cfg) { false }) do
+              with_replaced_singleton_method(Hive::Stages::AutoCommit, :auto_commit_sign_policy_for,
+                                             ->(_cfg) { :inherit }) do
+                with_replaced_singleton_method(Hive::Stages::AutoCommit, :auto_commit_sign_policy_failure,
+                                               ->(_p, _s) { nil }) do
+                  with_replaced_singleton_method(
+                    Hive::Stages::AutoCommit, :auto_commit_safety_violations,
+                    ->(_path, _paths, cfg:) { { success: true, violations: [] } }
+                  ) do
+                    with_replaced_singleton_method(Hive::Stages::AutoCommit, :auto_commit_git_commit,
+                                                   ->(_p, _s, _m) { fake_commit }) do
+                      out = run_clean_exit
+                      assert_equal :git_failed, out[:status], "commit failure → :git_failed; line 76"
+                      assert_match(/signature required/, out[:message])
+                    end
                   end
                 end
               end

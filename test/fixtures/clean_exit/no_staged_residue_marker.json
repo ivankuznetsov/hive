@@ -1,0 +1,9 @@
+{
+  "reason": "ensure_clean_on_exit_failed",
+  "failure_kind": "git_failed",
+  "detail": "worktree still has uncommitted residue after staging: [ M] vendor/sub",
+  "residue_paths": "vendor/sub",
+  "residue_paths_count": 1,
+  "residue_paths_sha256": "b33e381ee254e0837ebcf1db72d4596100568c6e4b392c9045a06c69e9909e99",
+  "residue_paths_b64": "WyJ2ZW5kb3Ivc3ViIl0="
+}

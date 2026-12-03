@@ -34,6 +34,44 @@ class TaskWorkspaceUsageTest < Minitest::Test
     assert_equal %w[failed succeeded], envelope.fetch("groups").map { |row| row.fetch("outcome") }
   end
 
+  def test_direct_decisions_never_truncate_the_legacy_usage_inventory
+    Dir.mktmpdir do |dir|
+      previous = Hive::UsageDb.instance_variable_get(:@database)
+      db = Hive::RuntimeControlPlane::Database.new(path: File.join(dir, "usage.db")).migrate!
+      Hive::UsageDb.database = db
+      common = {
+        project_slug: "project", task_slug: "task", stage: nil, model: "fixture",
+        started_at: Time.utc(2026, 11, 28), ended_at: Time.utc(2026, 11, 28),
+        input: 1, output: 0, cached: 0
+      }
+      Hive::UsageDb.record!(**common, agent: "legacy")
+      panel = attempts_panel
+      panel.fetch("records").each do |attempt|
+        Hive::UsageDb.record!(
+          **common, agent: "codex", attempt_id: attempt.fetch("attempt_id"),
+          task_generation: 7, session_id: attempt.fetch("sessions").first.fetch("session_id")
+        )
+      end
+      pricing = ->(_) { { coverage: "complete", subtotal_usd: BigDecimal("0") } }
+      read_usage = -> { Hive::TaskWorkspace::Usage.new(attempts_panel: panel, pricing:).call }
+      before = read_usage.call
+      assert_equal "complete", before.fetch("coverage")
+      assert_equal 1, before.fetch("unattributed_legacy_count")
+
+      105.times do
+        Hive::UsageDb.record!(**common, agent: "openai_decisions", source: "decision-client",
+                              session_id: SecureRandom.uuid)
+      end
+      assert_equal before, read_usage.call
+      project_usage = Hive::UsageDb.exact_attempt(attempt_id: "none", project_slug: "project")
+      assert_equal 1, project_usage.fetch(:unattributed_count)
+      refute project_usage.fetch(:unattributed_truncated)
+    ensure
+      Hive::UsageDb.database = previous
+      db&.disconnect
+    end
+  end
+
   def test_unmetered_live_and_truncated_inventories_cannot_look_complete
     attempts = attempts_panel
     attempts["truncated"] = true

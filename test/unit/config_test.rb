@@ -2,6 +2,47 @@ require "test_helper"
 require "hive/config"
 
 class ConfigTest < Minitest::Test
+  def test_decision_model_defaults_and_partial_overrides
+    with_tmp_dir do |dir|
+      defaults = {
+        "enabled" => false, "model" => "gpt-6-luna",
+        "timeout_sec" => 15, "max_input_bytes" => 1_048_576
+      }
+      assert_equal defaults, Hive::Config.load(dir).fetch("decision_model")
+
+      path = File.join(dir, ".hive-state", "config.yml")
+      FileUtils.mkdir_p(File.dirname(path))
+      [
+        { "enabled" => true, "model" => "é" * 128 },
+        { "timeout_sec" => 1, "max_input_bytes" => 1 },
+        { "timeout_sec" => 600, "max_input_bytes" => 16_777_216 }
+      ].each do |override|
+        File.write(path, YAML.dump("decision_model" => override))
+        assert_equal defaults.merge(override), Hive::Config.load(dir).fetch("decision_model")
+      end
+    end
+  end
+
+  def test_decision_model_invalid_fields_are_rejected
+    with_tmp_dir do |dir|
+      path = File.join(dir, ".hive-state", "config.yml")
+      FileUtils.mkdir_p(File.dirname(path))
+      {
+        "api_key" => [ "unexpected" ],
+        "enabled" => [ nil, 1, "true" ],
+        "model" => [ nil, 1, "", "  ", "x\r", "x\u007f", "é" * 129, "\xff".b ],
+        "timeout_sec" => [ 0, 601, "15", 1.5 ],
+        "max_input_bytes" => [ 0, 16_777_217, "1", 1.5 ]
+      }.each do |key, values|
+        values.each do |value|
+          File.write(path, YAML.dump("decision_model" => { key => value }))
+          error = assert_raises(Hive::ConfigError) { Hive::Config.load(dir) }
+          assert_includes error.message, key
+        end
+      end
+    end
+  end
+
   def test_proposal_defaults_are_fail_closed_and_configuration_is_closed
     with_tmp_dir do |dir|
       cfg = Hive::Config.load(dir).fetch("proposals")

@@ -144,6 +144,8 @@ options. `rake test` remains the serial compatibility/debugging command.
 
 `coverage:changed` reports only selected `lib/` sources, disables full-catalog
 preloading and automatic child reports, and merges subprocess evidence once.
+Config and Status also select their indirect command, schema, and configuration
+validation tests through the additional owner list in `test/support/changed_coverage.rb`.
 Unloaded selected sources and corrupt resultsets still fail. Reports use unique
 `coverage/changed-*.json` names. It does not replace the general changed-test
 selector for test-only, component, or Rails work. `HIVE_COVERAGE_BASE` overrides

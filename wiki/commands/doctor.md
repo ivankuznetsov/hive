@@ -3,7 +3,7 @@ title: hive doctor
 type: command
 source: skills/hive/, lib/hive/commands/doctor.rb, lib/hive/agent_skills/{inspector,filesystem_inventory}.rb, lib/hive/agent_skills/adapters/openclaw.rb, lib/hive/skill_check.rb
 created: 2026-05-07
-updated: 2026-11-26
+updated: 2026-11-28
 tags: [command, preflight, skills, hive, openclaw, provisioning]
 ---
 
@@ -18,6 +18,8 @@ the versioned `hive-doctor.v2` contract.
 Legacy Claude auth/config, QMD, and deprecated-config checks remain separate rows. When a
 runtime database or cutover manifest exists, Doctor also reports exact SQLite
 application/schema/integrity health without creating or migrating anything.
+
+The `decision_model` row reports the effective enabled flag, model, timeout, byte cap, and the source of the project configuration. Outside a project root it identifies the defaults. It checks the shape of `OPENAI_API_KEY` in the invoking process. Enabled with an unset key, or a malformed key in either mode, produces an advisory warning. A present key is unverified. This check reads no service environment and makes no API request. [Decisions client](../modules/decision_client.md)
 
 ## Usage
 

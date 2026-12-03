@@ -1,0 +1,5 @@
+[
+  {"type":"predicate","name":"ready","instructions":"Is the item ready?"},
+  {"type":"choice","name":"route","instructions":"Choose a route.","choices":[{"value":true,"description":"Accept"},{"value":"true","description":"Verify"},{"value":false,"description":"Reject"}]},
+  {"type":"score","name":"severity","instructions":"Rate the issue.","levels":[{"label":"low","description":"Cosmetic"},{"label":"medium","description":"Workaround available"},{"label":"high","description":"Blocked"}]}
+]

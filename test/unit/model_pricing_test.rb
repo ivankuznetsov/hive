@@ -5,7 +5,7 @@ require "yaml"
 require "hive/model_pricing"
 
 class ModelPricingTest < Minitest::Test
-  CHECKED_AT = "2026-08-16"
+  CHECKED_AT = "2026-11-28"
   STARTED_AT = "2026-08-16T12:00:00Z"
 
   def setup
@@ -32,6 +32,21 @@ class ModelPricingTest < Minitest::Test
       assert_equal CHECKED_AT, result.dig(:rate_basis, :checked_at)
       assert_match(%r{\Ahttps://}, result.dig(:rate_basis, :source_url))
     end
+  end
+
+  def test_luna_cache_writes_and_zero_decisions_output
+    result = @pricing.estimate(session(provider: "openai", model: "gpt-6-luna", started_at: "2026-11-28T12:00:00Z",
+      input: 100, cache_read: 10, cache_write: 20, input_includes_cache_read: true, input_includes_cache_write: true,
+      output: 0, pricing_dimensions: openai_dimensions))
+    assert_equal "complete", result.fetch(:coverage)
+    assert_equal BigDecimal("0.0000096"), result.fetch(:subtotal_usd)
+    assert_equal 70, result.dig(:quantities, :input)
+  end
+
+  def test_sol_promotion_uses_the_session_date
+    result = @pricing.estimate(session(provider: "openai", model: "gpt-5.6-sol", started_at: "2026-11-28T12:00:00Z",
+      input: 1_000_000, output: 1_000_000, pricing_dimensions: openai_dimensions))
+    assert_equal BigDecimal("24"), result.fetch(:subtotal_usd)
   end
 
   def test_resolves_alias_only_inside_the_rate_cards_effective_interval

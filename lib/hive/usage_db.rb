@@ -11,7 +11,7 @@ module Hive
     AGENTS = %i[claude codex pi grok opencode muse agy].freeze
     BUCKETS = %i[today 7d 30d all].freeze
     BILLING_ROUTES = Hive::BillingEvidence::ROUTES
-    BILLING_EVIDENCE_SOURCES = Hive::BillingEvidence::SOURCES
+    BILLING_EVIDENCE_SOURCES = (Hive::BillingEvidence::SOURCES + Hive::BillingEvidence::USAGE_ONLY_SOURCES).freeze
     CORE_METRICS = %i[input output cached].freeze
     OPTIONAL_METRICS = %i[cache_read cache_write reasoning cost].freeze
     METRICS = (CORE_METRICS + OPTIONAL_METRICS).freeze
@@ -204,6 +204,7 @@ module Hive
         sessions = rows.first(session_limit).map { |row| exact_row(row) }
 
         unattributed = usage.where(attempt_id: nil)
+                            .where(Sequel.lit("source IS NULL OR source != ?", "decision-client"))
         unattributed = unattributed.where(project_slug: project_slug.to_s) unless blank?(project_slug)
         unattributed = unattributed.where(task_slug: task_slug.to_s) unless blank?(task_slug)
         legacy_rows = unattributed.select(*EXACT_COLUMNS).reverse_order(:started_at)

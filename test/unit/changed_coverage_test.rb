@@ -57,6 +57,12 @@ module TestChangedCoverage
       end
     end
 
+    def test_indirect_owner_tests_supplement_mirrored_tests
+      files = HiveChangedCoverage.test_files_for("lib/hive/commands/status.rb")
+      assert_includes files, "test/unit/commands/status_test.rb"
+      assert_includes files, "test/unit/cli_usage_contracts_test.rb"
+    end
+
     def test_deduplicates_shared_test_files_across_sources
       files = HiveChangedCoverage.test_files_for_sources(
         [ "lib/hive/commands/run.rb", "lib/hive/commands/run.rb" ]

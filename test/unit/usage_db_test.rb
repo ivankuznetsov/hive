@@ -562,6 +562,49 @@ class UsageDbTest < Minitest::Test
     end
   end
 
+  def test_direct_api_usage_counts_in_each_scope_without_counting_as_a_spawn_or_legacy_session
+    with_usage_db do
+      now = Time.utc(2026, 11, 28, 12)
+      Hive::UsageDb.record!(
+        agent: "openai_decisions", model: "gpt-6-luna", actual_provider: "openai",
+        project_slug: "alpha", task_slug: "task-a", session_id: "decision-uuid",
+        stage: nil, started_at: now, ended_at: now, input: 19, output: 0, cached: 2,
+        billing_route: "api", billing_evidence_source: "direct_api_transport", source: "decision-client"
+      )
+      record(project_slug: "alpha", task_slug: "task-a", input: 10, started_at: now)
+      [ {}, { project_slug: "alpha" }, { project_slug: "alpha", task_slug: "task-a" } ].each do |scope|
+        aggregate = Hive::UsageDb.aggregate(scope:, now:)
+        Hive::UsageDb::BUCKETS.each do |bucket|
+          assert_equal 19, usage_at(aggregate, :openai_decisions, bucket).fetch(:input)
+          assert_equal 29, aggregate.fetch(:total).fetch(bucket).fetch(:input)
+        end
+        assert_equal 0, Hive::UsageDb.patrol_activity(scope:, now:).fetch(:agent_spawns)
+        exact = Hive::UsageDb.exact_attempt(attempt_id: "unrelated", **scope)
+        assert_equal 1, exact.fetch(:unattributed_count)
+        assert_nil exact.fetch(:unattributed).first.fetch(:source)
+      end
+      @usage_database.read do |db|
+        row = db[:token_usage].where(session_id: "decision-uuid").first
+        assert_equal "direct_api_transport", row.fetch(:billing_evidence_source)
+        assert_nil row.fetch(:attempt_id)
+      end
+    end
+  end
+
+  def test_failed_direct_usage_transaction_reports_persistence_unavailable
+    broken = Object.new
+    broken.define_singleton_method(:transaction) { |**| raise Errno::ENOSPC }
+    Hive::UsageDb.database = broken
+    error = assert_raises(Hive::RuntimeControlPlane::Unavailable) do
+      Hive::UsageDb.record!(
+        agent: "openai_decisions", model: "gpt-6-luna", stage: nil, project_slug: nil, task_slug: nil,
+        started_at: Time.now.utc, ended_at: Time.now.utc, input: 1, output: 0, cached: 0,
+        billing_route: "api", billing_evidence_source: "direct_api_transport", source: "decision-client"
+      )
+    end
+    assert_equal :usage_persistence_failed, error.code
+  end
+
   def test_exact_attempt_corrupt_store_is_reported_as_unavailable
     with_tmp_dir do |dir|
       path = File.join(dir, "usage.db")

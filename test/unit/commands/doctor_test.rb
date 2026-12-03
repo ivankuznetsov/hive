@@ -94,6 +94,61 @@ class HiveCommandsDoctorTest < Minitest::Test
     end
   end
 
+  def test_decision_model_check_is_local_non_failing_and_rendered_in_both_formats
+    with_tmp_global_config(runtime: false) do |home|
+      inspector = Object.new
+      inspector.define_singleton_method(:inspect) { [] }
+      blocked = ->(*) { flunk "local decision diagnostics performed I/O" }
+      [ false, true ].each do |enabled|
+        root = File.join(home, enabled ? "project" : "non-project")
+        FileUtils.mkdir_p(root)
+        settings = { "enabled" => true, "model" => "custom-model", "timeout_sec" => 42, "max_input_bytes" => 512 }
+        path = File.join(root, ".hive-state", "config.yml")
+        write_file(path, { "decision_model" => settings }.to_yaml) if enabled
+        cfg = enabled ? Hive::Config.load(root) : base_config
+        {
+          nil => [ "unset", enabled ? "warning" : "not_applicable" ],
+          "  " => [ "unset", enabled ? "warning" : "not_applicable" ],
+          "secret-sentinel" => [ "present", enabled ? "present" : "not_applicable" ],
+          "secret-sentinel\r" => [ "present but malformed", "warning" ],
+          "secret-sentinel x" => [ "present but malformed", "warning" ],
+          "secret-sentinel\x01" => [ "present but malformed", "warning" ],
+          "secret-sentinel" * 400 => [ "present but malformed", "warning" ]
+        }.each do |key, (key_description, status)|
+          env = { "OPENAI_API_KEY" => key }.compact
+          options = { config: cfg, project_root: root, environment: env, inspector: inspector }
+          text, json = [ false, true ].map do |format_json|
+            output = StringIO.new
+            code = with_replaced_singleton_method(Net::HTTP, :new, blocked) do
+              Hive::Commands::Doctor.new(**options, output:, json: format_json).call
+            end
+            assert_equal 0, code
+            refute_includes output.string, "secret-sentinel"
+            output.string
+          end
+          payload = JSON.parse(json)
+          assert_doctor_schema_valid(payload)
+          row = payload.fetch("checks").last
+          assert_equal [ "decision_model", "decision_model", "openai", "decision_model" ],
+                       row.values_at("stage", "label", "agent", "configured_skill")
+          assert_equal(status == "warning" ? "warning" : "dependency", row.fetch("kind"))
+          assert_equal status, row.fetch("status")
+          model, timeout, bytes = enabled ? [ "custom-model", 42, 512 ] : [ "gpt-6-luna", 15, 1_048_576 ]
+          assert_equal model, row.fetch("skill")
+          message = row.fetch("message")
+          assert_includes text, "[decision_model/openai] #{message}"
+          assert_includes message, "enabled=#{enabled} model=#{model} timeout_sec=#{timeout} max_input_bytes=#{bytes}"
+          assert_includes message, enabled ? path : "no project config here; showing defaults"
+          phrase = "#{key_description} in this process environment"
+          phrase += "; unverified" unless key_description == "unset"
+          assert_includes message, "#{phrase}; service environments not checked"
+        end
+      end
+      refute File.exist?(File.join(home, "decision-receipts"))
+      refute File.exist?(Hive::Paths.runtime_control_plane_path(home))
+    end
+  end
+
   def test_runtime_probe_recommends_current_runtime_setup
     with_tmp_dir do |root|
       File.binwrite(Hive::Paths.runtime_control_plane_path(root), "placeholder")

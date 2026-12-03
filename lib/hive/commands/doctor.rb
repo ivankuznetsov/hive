@@ -4,6 +4,8 @@ require "timeout"
 
 require "hive"
 require "hive/config"
+require "hive/decision_client/status"
+require "hive/terminal_text"
 require "hive/invoked_binary"
 require "hive/agent_profiles"
 require "hive/agent_skills"
@@ -47,7 +49,7 @@ module Hive
       def call
         legacy_rows = check_claude_auth + check_claude_config + check_llm_wiki_qmd + check_project_config +
                       check_plan_review_independence + check_web_environment_aliases +
-                      check_runtime_control_plane + check_mcp
+                      check_runtime_control_plane + check_mcp + check_decision_model
         managed_rows = managed_skill_rows
         @rows = legacy_rows + managed_rows
         if @json
@@ -67,6 +69,22 @@ module Hive
       end
 
       private
+
+      def check_decision_model
+        diagnostic = Hive::DecisionClient::Status.describe(config: @config, environment: @environment)
+        path = File.join(@project_root, ".hive-state", "config.yml") if @project_root
+        source = if path && File.file?(path)
+          "project config #{Hive::TerminalText.escape(path)}"
+        else
+          "no project config here; showing defaults"
+        end
+        [ {
+          kind: diagnostic.status == "warning" ? "warning" : "dependency",
+          stage: "decision_model", label: "decision_model", agent: "openai",
+          configured_skill: "decision_model", skill: diagnostic.model, status: diagnostic.status,
+          message: "#{diagnostic.message} (#{source})"
+        } ]
+      end
 
       def check_mcp
         require "hive/mcp/doctor_check"
@@ -407,7 +425,7 @@ module Hive
         rows.each { |r| @output.puts row_line(r, widths) }
         @output.puts
         rows.each do |r|
-          next if %w[present healthy].include?(r[:status])
+          next if %w[present healthy].include?(r[:status]) && r[:stage] != "decision_model"
 
           @output.puts "[#{r[:label]}/#{r[:agent]}] #{r[:message]}"
           @output.puts "  remediation: #{r[:remediation]}" if r[:remediation]

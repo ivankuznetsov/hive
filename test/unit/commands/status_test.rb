@@ -3995,6 +3995,7 @@ class CommandsStatusTest < Minitest::Test
       original_load = Hive::Config.method(:load)
       config_loads = 0
 
+      command = Hive::Commands::Status.new(operational: true)
       payload = with_replaced_singleton_method(
         Hive::Config,
         :load,
@@ -4003,12 +4004,13 @@ class CommandsStatusTest < Minitest::Test
           original_load.call(path)
         end
       ) do
-        Hive::Commands::Status.new.operational_payload(
+        command.operational_payload(
           [ project ], scheduler_snapshot: nil
         )
       end
 
       assert_equal "unavailable", payload.dig("scheduler", "status")
+      refute_includes capture_io { command.render_operational(payload) }.first, "decision_model"
       assert_equal 1, config_loads,
                    "a full operational scan must parse each project config once"
     end

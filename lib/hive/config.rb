@@ -30,6 +30,12 @@ module Hive
       "worktree_root" => nil,
       "default_branch" => nil,
       "default_workflow" => "coding",
+      "decision_model" => {
+        "enabled" => false,
+        "model" => "gpt-6-luna",
+        "timeout_sec" => 15,
+        "max_input_bytes" => 1_048_576
+      },
       "honeycomb" => {
         "repository" => "ivankuznetsov/honeycomb",
         "base_branch" => "main"
@@ -2263,6 +2269,7 @@ module Hive
     # ever fails validation.
     def validate!(cfg, source_path)
       validate_hash_shaped_keys!(cfg, source_path)
+      validate_decision_model!(cfg.fetch("decision_model"), source_path)
       validate_models!(cfg, source_path)
       validate_plan_review!(cfg, source_path)
       reject_nested_provider_routing!(cfg, source_path)
@@ -2309,6 +2316,7 @@ module Hive
     # `cfg.dig("brainstorm", "agent")`. Surface the shape mismatch loudly at
     # load time with a typed ConfigError instead.
     HASH_SHAPED_KEYS = %w[
+      decision_model
       brainstorm
       claude
       mcp
@@ -2399,6 +2407,20 @@ module Hive
         cfg["models"],
         source: describe_source(source_path)
       )
+    end
+
+    def validate_decision_model!(decision, source_path)
+      validate_closed_mapping!(decision, DEFAULTS.fetch("decision_model").keys, "decision_model", source_path)
+      validate_required_boolean!(decision["enabled"], "decision_model.enabled", source_path)
+      model = decision["model"]
+      unless model.is_a?(String) && model.bytesize.between?(1, 256) &&
+             (model.encoding == Encoding::UTF_8 || model.ascii_only?) && model.valid_encoding? &&
+             model.match?(/[^[:space:]]/) && !model.match?(/[\x00-\x1f\x7f]/)
+        raise ConfigError, "decision_model.model in #{describe_source(source_path)} must be non-blank UTF-8 text " \
+                           "of at most 256 bytes without control characters"
+      end
+      validate_bounded_integer!(decision["timeout_sec"], "decision_model.timeout_sec", 1, 600, source_path)
+      validate_bounded_integer!(decision["max_input_bytes"], "decision_model.max_input_bytes", 1, 16_777_216, source_path)
     end
 
     PLAN_REVIEW_KEYS = %w[

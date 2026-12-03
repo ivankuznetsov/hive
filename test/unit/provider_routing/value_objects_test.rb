@@ -129,10 +129,10 @@ class ProviderRoutingValueObjectsTest < Minitest::Test
     assert_raises(ArgumentError) do
       Hive::ProviderRouting::Account.new(**account_args, billing_route: "invoice")
     end
-    assert_raises(ArgumentError) do
-      Hive::ProviderRouting::Account.new(
-        **account_args, billing_evidence_source: "log_guess"
-      )
+    %w[log_guess direct_api_transport].each do |source|
+      assert_raises(ArgumentError) do
+        Hive::ProviderRouting::Account.new(**account_args, billing_evidence_source: source)
+      end
     end
 
     route_args = {
@@ -143,10 +143,10 @@ class ProviderRoutingValueObjectsTest < Minitest::Test
     assert_raises(ArgumentError) do
       Hive::ProviderRouting::Route.new(**route_args, billing_route: "invoice")
     end
-    assert_raises(ArgumentError) do
-      Hive::ProviderRouting::Route.new(
-        **route_args, billing_evidence_source: "log_guess"
-      )
+    %w[log_guess direct_api_transport].each do |source|
+      assert_raises(ArgumentError) do
+        Hive::ProviderRouting::Route.new(**route_args, billing_evidence_source: source)
+      end
     end
   end
 end

@@ -3,6 +3,11 @@ require "hive/agent_profiles"
 require "hive/billing_evidence"
 
 class BillingEvidenceTest < Minitest::Test
+  def test_direct_api_transport_is_usage_only_evidence
+    assert_includes Hive::BillingEvidence::USAGE_ONLY_SOURCES, "direct_api_transport"
+    refute_includes Hive::BillingEvidence::SOURCES, "direct_api_transport"
+  end
+
   def test_profile_contract_is_the_single_billing_evidence_authority
     Hive::AgentProfiles.registered_names.sort.each do |name|
       profile = Hive::AgentProfiles.lookup(name)

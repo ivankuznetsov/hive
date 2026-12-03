@@ -28,6 +28,8 @@ class PathsTest < Minitest::Test
         assert_equal File.join(dir, "config", "hive"), Hive::Paths.config_home
         assert_equal File.join(dir, "config", "hive", "connections"), Hive::Paths.connection_contexts_home
         assert_equal File.join(dir, "data", "hive"), Hive::Paths.data_home
+        assert_equal File.join(dir, "state", "hive", "decision-receipts", "v1", "unattributed"),
+                     Hive::Paths.decision_receipts_root
         assert_equal File.join(dir, "state", "hive"), Hive::Paths.state_home
         assert_equal File.join(dir, "state", "hive", "runtime-control-plane.sqlite3"),
                      Hive::Paths.runtime_control_plane_path
@@ -70,10 +72,34 @@ class PathsTest < Minitest::Test
       ) do
         assert_equal File.join(dir, "legacy"), Hive::Paths.config_home
         assert_equal File.join(dir, "legacy"), Hive::Paths.data_home
+        assert_equal File.join(dir, "legacy", "decision-receipts", "v1", "projects", "hex-78"),
+                     Hive::Paths.decision_receipts_root("x")
         assert_equal File.join(dir, "legacy"), Hive::Paths.state_home
         assert_equal File.join(dir, "legacy"), Hive::Paths.cache_home
         assert Hive::Paths.hive_home_collapsed?
       end
+    end
+  end
+
+  def test_decision_receipt_paths_round_trip_all_project_names_without_overlap
+    root = "/local"
+    prefix = File.join(root, "decision-receipts", "v1", "projects") + "/"
+    names = [ "_scratch", ".hidden", "my app", "..", "   ", "\t", "界é", "unattributed",
+              "a" * 120, "a" * 121, "a" * 120 + "b", "a" * 240, "a" * 241, "a" * 240 + "b",
+              "a" * 119 + "é" ]
+    paths = names.map do |name|
+      path = Hive::Paths.decision_receipts_root(name, root)
+      assert path.start_with?(prefix)
+      parts = path.delete_prefix(prefix).split("/")
+      parts[0...-1].each { |part| assert_match(/\Apart-[a-f0-9]{240}\z/, part) }
+      assert_match(/\Ahex-(?:[a-f0-9]{2}){1,120}\z/, parts.last)
+      assert_equal name.b, [ parts.map { |part| part.split("-").last }.join ].pack("H*")
+      refute_equal Hive::Paths.decision_receipts_root(nil, root), path
+      path
+    end
+    paths.permutation(2) { |a, b| refute a == b || a.start_with?(b + "/") }
+    [ "", 3, "a\0b", "\xff".b ].each do |name|
+      assert_raises(ArgumentError) { Hive::Paths.decision_receipts_root(name, root) }
     end
   end
 

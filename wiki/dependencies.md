@@ -3,7 +3,7 @@ title: Dependencies
 type: dependencies
 source: Gemfile, hive.gemspec, Gemfile.lock, web/Gemfile, web/Gemfile.lock, .github/workflows, install.sh, components/agent-cli-runtime/mirror, .llm-wiki/post-commit-refresh.sh
 created: 2026-04-25
-updated: 2026-11-15
+updated: 2026-12-02
 tags: [dependencies, gems, runtime, sequel, sqlite]
 ---
 
@@ -298,6 +298,9 @@ CI audits both lockfiles, so security updates must cover both dependency
 resolutions and every locked native `sqlite3` platform.
 
 ## Web app bundle
+
+Action Cable uses `websocket-driver` 0.9.2 with `websocket-extensions` 0.3.0.
+The driver upgrade fixes GHSA-pf93-24xc-xgxc, which affects 0.8.2.
 
 The web lock resolves Loofah 2.25.3, Nokogiri 1.19.7 across its eight native
 platforms, and rails-html-sanitizer 1.7.2. These compatible patches clear the

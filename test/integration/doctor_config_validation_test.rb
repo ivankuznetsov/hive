@@ -8,6 +8,16 @@ class DoctorConfigValidationIntegrationTest < Minitest::Test
   HIVE_BIN = File.expand_path("../../bin/hive", __dir__)
   HIVE_LIB = File.expand_path("../../lib", __dir__)
 
+  def test_doctor_rejects_invalid_decision_model_before_probes
+    with_doctor_project("decision_model" => { "timeout_sec" => 0 }) do |out, err, status, probe_marker, path|
+      assert_equal Hive::ExitCodes::CONFIG, status.exitstatus
+      assert_empty out
+      assert_includes err, "decision_model.timeout_sec"
+      assert_includes err, path
+      refute File.exist?(probe_marker)
+    end
+  end
+
   def test_doctor_rejects_obsolete_root_reviewers_without_running_probes
     with_doctor_project("reviewers" => nil) do |out, err, status, probe_marker, config_path|
       assert_equal Hive::ExitCodes::CONFIG, status.exitstatus

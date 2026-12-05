@@ -11,6 +11,12 @@ module Hive::AgentSupport::Pi
   module_function
 
   def credential_path(home: nil) = File.join(home || Dir.home, ".pi", "agent", "auth.json")
+  def verify_author_credential(profile) = [ File.join(profile.configuration_directory, "auth.json"), ".pi/agent/auth.json" ]
+  def verify_author_isolation_flags = %w[--no-extensions --no-skills --no-prompt-templates --no-context-files]
+  def verify_author_runtime_mounts(host_executable)
+    theme = File.join(File.dirname(host_executable), "theme")
+    File.directory?(theme) ? [ [ theme, "/author-runtime/bin/theme" ] ] : []
+  end
   def execution_identity(model)
     value = model.to_s
     value.include?("/") ? value.split("/", 2) : [ nil, value ]

@@ -35,11 +35,6 @@ module Hive
     class SetupAuthor
       SANDBOX = "/usr/bin/bwrap"
       HOME_DIR = "/author-home"
-      AUTH = {
-        codex: ".codex/auth.json", claude: ".claude/.credentials.json", pi: ".pi/agent/auth.json",
-        grok: ".grok/auth.json", muse: ".config/muse/auth.json",
-        opencode: ".local/share/opencode/auth.json", agy: ".gemini/antigravity-cli/antigravity-oauth-token"
-      }.freeze
 
       def self.call(checkout:, output:, config:, agent:, manifest:)
         new(checkout, output, config, agent, manifest).call
@@ -49,6 +44,7 @@ module Hive
         @checkout, @output, @manifest = checkout, output, manifest
         @config = config.merge("project_root" => checkout.root)
         @profile = Hive::AgentProfiles.lookup(agent, cfg: @config)
+        @support = Hive::AgentSupport.for(@profile)
         @protected = [ manifest.source_root, manifest.state_root ].flat_map do |path|
           repo = SetupRepository.new(path)
           [ path, repo.git("rev-parse", "--path-format=absolute", "--git-common-dir").strip,
@@ -74,7 +70,7 @@ module Hive
           prefix, executable = sandbox(home)
           request = Hive::AgentRuntime::Request.new(
             profile: @profile, executable:, command_prefix: prefix, prompt: prompt,
-            permission_arguments: @profile.name == :opencode ? [] : @profile.permission_flags,
+            permission_arguments: permission_arguments,
             trusted_cli_arguments: isolation_flags,
             **Hive::Stages::Base.model_launch_arguments(@config, "execute_implementation", @profile, current: @config["execute"]),
             max_budget_usd: @config.dig("budget_usd", "execute_implementation")
@@ -111,13 +107,10 @@ module Hive
       end
 
       def install_credential(home)
-        relative = AUTH.fetch(@profile.name) { raise Hive::ConfigError, "unknown credential layout for verification author" }
-        path = case @profile.name
-        when :codex then File.join(@profile.configuration_directory, "auth.json")
-        when :pi then File.join(@profile.configuration_directory, "auth.json")
-        when :claude then File.join(@profile.configuration_directory, ".credentials.json")
-        else Hive::AgentSupport.for(@profile).credential_path
+        unless @support&.respond_to?(:verify_author_credential)
+          raise Hive::ConfigError, "unknown credential layout for verification author"
         end
+        path, relative = @support.verify_author_credential(@profile)
         return unless File.exist?(path) || File.symlink?(path)
 
         absolute = checked_mount(path)
@@ -149,20 +142,12 @@ module Hive
           next unless File.exist?(system_path)
           prefix.concat([ "--ro-bind", checked_mount(system_path), system_path ])
         end
-        # Packaged Codex and Pi carry sibling runtime assets. Never mount an
-        # arbitrary executable's parent (which may be the user's home).
+        # Packaged runtimes may carry sibling assets beside the binary. Never
+        # mount an arbitrary executable's parent (which may be the user's home).
         guest_exe = "/author-runtime/bin/#{@profile.name}"
         prefix.concat([ "--ro-bind", host_exe, guest_exe ])
-        if @profile.name == :codex
-          package = File.dirname(File.dirname(host_exe))
-          %w[codex-resources codex-path].each do |name|
-            path = File.join(package, name)
-            next unless File.directory?(path)
-            prefix.concat([ "--ro-bind", checked_mount(path), "/author-runtime/#{name}" ])
-          end
-        elsif @profile.name == :pi
-          theme = File.join(File.dirname(host_exe), "theme")
-          prefix.concat([ "--ro-bind", checked_mount(theme), "/author-runtime/bin/theme" ]) if File.directory?(theme)
+        runtime_mounts(host_exe).each do |host_path, guest_path|
+          prefix.concat([ "--ro-bind", checked_mount(host_path), guest_path ])
         end
         prefix.concat([ "--ro-bind", @checkout.root, "/source", "--bind", @output.root, "/output",
                         "--bind", checked_mount(home), HOME_DIR, "--setenv", "HOME", HOME_DIR,
@@ -171,15 +156,22 @@ module Hive
         [ prefix, guest_exe ]
       end
 
+      def permission_arguments
+        return @support.verify_author_permission_arguments(@profile) if @support&.respond_to?(:verify_author_permission_arguments)
+
+        @profile.permission_flags
+      end
+
+      def runtime_mounts(host_exe)
+        return @support.verify_author_runtime_mounts(host_exe) if @support&.respond_to?(:verify_author_runtime_mounts)
+
+        []
+      end
+
       def isolation_flags
-        case @profile.name
-        when :codex
-          [ "--ephemeral", "--ignore-user-config", "--ignore-rules", *Hive::AgentSupport::Codex::Runtime::ISOLATION_ARGUMENTS ]
-        when :claude then [ "--safe-mode" ]
-        when :pi then %w[--no-extensions --no-skills --no-prompt-templates --no-context-files]
-        when :opencode then [ "--standalone" ]
-        else []
-        end
+        return @support.verify_author_isolation_flags if @support&.respond_to?(:verify_author_isolation_flags)
+
+        []
       end
     end
   end

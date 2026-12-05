@@ -134,6 +134,9 @@ module Hive::AgentSupport::OpenCode
   def credential_path(home: nil)
     AgentCliRuntime::Profiles.opencode_auth_path(home:, env: ENV)
   end
+  def verify_author_credential(_profile) = [ credential_path, ".local/share/opencode/auth.json" ]
+  def verify_author_permission_arguments(_profile) = []
+  def verify_author_isolation_flags = [ PRIVATE_SERVER_FLAG ]
   def configuration = (@configuration ||= Configuration.new)
   def handles_add_dirs? = true
 

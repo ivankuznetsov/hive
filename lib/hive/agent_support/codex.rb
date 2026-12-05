@@ -54,6 +54,16 @@ module Hive::AgentSupport::Codex
 
   def prepare_capture(**options) = ArtifactPolicy.prepare(**options)
 
+  def verify_author_credential(profile) = [ File.join(profile.configuration_directory, "auth.json"), ".codex/auth.json" ]
+  def verify_author_isolation_flags = [ "--ephemeral", "--ignore-user-config", "--ignore-rules", *Runtime::ISOLATION_ARGUMENTS ]
+  def verify_author_runtime_mounts(host_executable)
+    package = File.dirname(File.dirname(host_executable))
+    %w[codex-resources codex-path].filter_map do |name|
+      path = File.join(package, name)
+      [ path, "/author-runtime/#{name}" ] if File.directory?(path)
+    end
+  end
+
   def validate_capture_profile!(profile:, unsupported:)
     return if profile.workspace_write_supported? && profile.add_dir_flag
 

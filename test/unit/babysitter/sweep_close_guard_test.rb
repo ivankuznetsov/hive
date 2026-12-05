@@ -236,6 +236,7 @@ class BabysitterSweepCloseGuardTest < Minitest::Test
       end
       assert p1.proposed?
       assert_equal HEAD_SHA, p1.proposal["head_sha"]
+      assert_equal "main", p1.proposal["base_ref"]
       assert_equal "SUPERSEDED", p1.proposal["verdict"]
       assert_equal (NOW + 24 * 3600).iso8601, p1.proposal["eligible_at"]
       assert_equal 1, upserts.size
@@ -306,10 +307,11 @@ class BabysitterSweepCloseGuardTest < Minitest::Test
       guard = Hive::Babysitter::SweepCloseGuard.new(project_entry: project, cfg: live_auto_close_cfg, now: NOW)
 
       mismatched_proposals = [
-        [ { "head_sha" => "9" * 40, "verdict" => "SUPERSEDED", "proposed_at" => (NOW - 90_000).iso8601 }, "proposal_head_changed" ],
-        [ { "head_sha" => HEAD_SHA, "verdict" => "STALE_WAIT", "proposed_at" => (NOW - 90_000).iso8601 }, "proposal_verdict_changed" ],
-        [ { "head_sha" => HEAD_SHA, "verdict" => "SUPERSEDED", "proposed_at" => (NOW + 3600).iso8601 }, "proposal_invalid" ],
-        [ { "head_sha" => HEAD_SHA, "verdict" => "SUPERSEDED", "proposed_at" => "not-a-timestamp" }, "proposal_invalid" ]
+        [ { "head_sha" => "9" * 40, "base_ref" => "main", "verdict" => "SUPERSEDED", "proposed_at" => (NOW - 90_000).iso8601 }, "proposal_head_changed" ],
+        [ { "head_sha" => HEAD_SHA, "base_ref" => "release-v2", "verdict" => "SUPERSEDED", "proposed_at" => (NOW - 90_000).iso8601 }, "proposal_base_changed" ],
+        [ { "head_sha" => HEAD_SHA, "base_ref" => "main", "verdict" => "STALE_WAIT", "proposed_at" => (NOW - 90_000).iso8601 }, "proposal_verdict_changed" ],
+        [ { "head_sha" => HEAD_SHA, "base_ref" => "main", "verdict" => "SUPERSEDED", "proposed_at" => (NOW + 3600).iso8601 }, "proposal_invalid" ],
+        [ { "head_sha" => HEAD_SHA, "base_ref" => "main", "verdict" => "SUPERSEDED", "proposed_at" => "not-a-timestamp" }, "proposal_invalid" ]
       ]
 
       snap = live_snapshot
@@ -324,14 +326,14 @@ class BabysitterSweepCloseGuardTest < Minitest::Test
       end
 
       reasons = read_events(project).select { |e| e["outcome"] == "close_blocked" }.map { |e| e["reason"] }
-      assert_equal %w[proposal_head_changed proposal_verdict_changed proposal_invalid proposal_invalid], reasons
+      assert_equal %w[proposal_head_changed proposal_base_changed proposal_verdict_changed proposal_invalid proposal_invalid], reasons
     end
   end
 
   def test_gate_5_human_activity_cooldown_and_intervening_activity_cancel_proposal
     with_tmp_dir do |dir|
       project = project_entry(dir)
-      prior = { "head_sha" => HEAD_SHA, "verdict" => "SUPERSEDED", "proposed_at" => (NOW - 25 * 3600).iso8601 }
+      prior = { "head_sha" => HEAD_SHA, "base_ref" => "main", "verdict" => "SUPERSEDED", "proposed_at" => (NOW - 25 * 3600).iso8601 }
 
       # Human activity 10h ago (< 72h cooldown) cancels proposal
       guard = Hive::Babysitter::SweepCloseGuard.new(project_entry: project, cfg: live_auto_close_cfg, now: NOW)
@@ -487,6 +489,23 @@ class BabysitterSweepCloseGuardTest < Minitest::Test
       assert_equal :blocked, moved_dec.status
       assert_equal "head_sha_changed", moved_dec.reason
       assert_nil moved_dec.proposal
+
+      # Live base_ref retargeted or blank aborts fail-closed
+      retargeted_snap = live_snapshot(base_ref: "release-v2")
+      retargeted_dec = with_replaced_singleton_method(Hive::Babysitter::GhOps, :pr_live_close_snapshot, ->(**_k) { retargeted_snap }) do
+        guard.evaluate(pr: sample_pr, result: sweep_result, existing_proposal: prior)
+      end
+      assert_equal :blocked, retargeted_dec.status
+      assert_equal "base_ref_changed", retargeted_dec.reason
+      assert_nil retargeted_dec.proposal
+
+      blank_base_snap = live_snapshot(base_ref: "")
+      blank_base_dec = with_replaced_singleton_method(Hive::Babysitter::GhOps, :pr_live_close_snapshot, ->(**_k) { blank_base_snap }) do
+        guard.evaluate(pr: sample_pr, result: sweep_result, existing_proposal: prior)
+      end
+      assert_equal :blocked, blank_base_dec.status
+      assert_equal "base_ref_changed", blank_base_dec.reason
+      assert_nil blank_base_dec.proposal
     end
   end
 

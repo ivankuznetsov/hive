@@ -334,7 +334,10 @@ module Hive
 
         author = pr_doc.dig("user", "login").to_s.strip
         author_type = pr_doc.dig("user", "type").to_s.strip
-        reported_commits = pr_doc["commits"].to_i
+        reported_commits = pr_doc["commits"]
+        unless reported_commits.is_a?(Integer) && reported_commits >= 0
+          raise Hive::GhError, "invalid GitHub pull request response: missing commits count"
+        end
         activities = collect_human_activities(
           pr_doc: pr_doc,
           author: author,
@@ -614,8 +617,7 @@ module Hive
         commits.each do |entry|
           next if bot_only_commit?(entry)
 
-          actor = entry["author_login"].to_s.strip
-          actor = entry["committer_login"].to_s.strip if actor.empty?
+          actor = commit_human_actor(entry)
           at = latest_activity_timestamp(entry["authored_at"], entry["committed_at"], context: "PR commit")
           activities << { kind: :commit, actor: actor, at: at }
         end
@@ -634,10 +636,20 @@ module Hive
         return false unless author_is_bot
 
         committer_login = entry["committer_login"].to_s.strip
-        return true if committer_login.empty?
+        return false if committer_login.empty?
 
         committer_login.casecmp?(WEB_FLOW_LOGIN) ||
           bot_account?(committer_login, user_type: entry["committer_type"])
+      end
+
+      def commit_human_actor(entry)
+        author_login = entry["author_login"].to_s.strip
+        if !author_login.empty? && !bot_account?(author_login, user_type: entry["author_type"])
+          return author_login
+        end
+
+        committer_login = entry["committer_login"].to_s.strip
+        committer_login.empty? ? "unattributed" : committer_login
       end
 
       def parse_required_timestamp(raw, context:)

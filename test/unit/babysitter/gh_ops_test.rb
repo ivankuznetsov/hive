@@ -829,16 +829,23 @@ class BabysitterGhOpsTest < Minitest::Test
         "committer_login" => "web-flow", "committer_type" => "User",
         "authored_at" => "2026-12-05T10:00:00Z", "committed_at" => "2026-12-05T10:00:00Z"
       },
-      # Bot-authored + empty committer -> bot-only commit (excluded!)
+      # Bot-authored + empty committer -> fail-closed as human activity (e.g. human rebased bot commit with unlinked email)!
       {
         "sha" => "2" * 40,
         "author_login" => "dependabot[bot]", "author_type" => "Bot",
         "committer_login" => nil, "committer_type" => nil,
         "authored_at" => "2026-12-05T09:00:00Z", "committed_at" => "2026-12-05T09:00:00Z"
       },
-      # Unattributed commit -> fail-closed as human activity!
+      # Human-authored commit
       {
         "sha" => "3" * 40,
+        "author_login" => "eve", "author_type" => "User",
+        "committer_login" => "web-flow", "committer_type" => "User",
+        "authored_at" => "2026-11-30T00:00:00Z", "committed_at" => "2026-12-01T00:00:00Z"
+      },
+      # Unattributed author with human committer -> fail-closed as human activity!
+      {
+        "sha" => "4" * 40,
         "author_login" => nil, "author_type" => nil,
         "committer_login" => "alice", "committer_type" => "User",
         "authored_at" => "2026-11-30T00:00:00Z", "committed_at" => "2026-12-01T00:00:00Z"
@@ -881,6 +888,8 @@ class BabysitterGhOpsTest < Minitest::Test
     assert_includes kinds, [ :review, "bob" ]
     assert_includes kinds, [ :review, "carol" ]
     assert_includes kinds, [ :review_comment, "dave" ]
+    assert_includes kinds, [ :commit, "unattributed" ]
+    assert_includes kinds, [ :commit, "eve" ]
     assert_includes kinds, [ :commit, "alice" ]
     refute kinds.any? { |_k, actor| actor == "dependabot[bot]" || actor == "codecov[bot]" || actor == "bot-reviewer" }
   end
@@ -921,6 +930,23 @@ class BabysitterGhOpsTest < Minitest::Test
       [ ->(*_c, **_k) { [ "[]", "", ok ] }, /unexpected GitHub pull request response/ ],
       [ ->(*_c, **_k) { [ JSON.generate("head" => { "sha" => "a" * 40 }), "", ok ] }, /missing state/ ],
       [ ->(*_c, **_k) { [ JSON.generate("state" => "open", "head" => {}), "", ok ] }, /missing head sha/ ],
+      [ lambda { |*cmd, **_k|
+          endpoint = cmd.find { |token| token.start_with?("repos/") }
+          if endpoint == "repos/acme/demo/pulls/7"
+            doc_no_commits = merged_doc.reject { |k, _| k == "commits" }
+            [ JSON.generate(doc_no_commits), "", ok ]
+          else
+            [ "[]", "", ok ]
+          end
+        }, /missing commits count/ ],
+      [ lambda { |*cmd, **_k|
+          endpoint = cmd.find { |token| token.start_with?("repos/") }
+          if endpoint == "repos/acme/demo/pulls/7"
+            [ JSON.generate(merged_doc.merge("commits" => -1)), "", ok ]
+          else
+            [ "[]", "", ok ]
+          end
+        }, /missing commits count/ ],
       [ lambda { |*cmd, **_k|
           endpoint = cmd.find { |token| token.start_with?("repos/") }
           if endpoint == "repos/acme/demo/pulls/7"

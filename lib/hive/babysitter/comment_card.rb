@@ -102,13 +102,14 @@ module Hive
       end
 
       def render_closed(pr:, verdict:, head_sha:, proof: nil, proposed_at: nil,
-                        details_lines: [], now: Time.now.utc)
+                        proposal_wait_hours: 24, details_lines: [], now: Time.now.utc)
         closed_verdict = sanitize_token(verdict.to_s.upcase, fallback: "SUPERSEDED")
         base_ref = inline_code((pr && pr["baseRefName"]) || "main")
         head_token = normalize_head(head_sha)
         proof_summary = format_proof_summary(proof, base_ref: base_ref, head_sha: head_token)
+        wait_hours = proposal_wait_hours.to_i
 
-        summary = "Closed automatically as `#{closed_verdict}` after the 24h proposal wait " \
+        summary = "Closed automatically as `#{closed_verdict}` after the #{wait_hours}h proposal wait " \
                   "with zero intervening human activity. #{proof_summary}"
 
         rows = [

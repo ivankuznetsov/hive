@@ -461,9 +461,10 @@ class BabysitterCommentCardTest < Minitest::Test
     assert_includes other_proof, "Verified on head"
 
     no_proof = Hive::Babysitter::CommentCard.render_closed(
-      pr: pr, verdict: "STALE_WAIT", head_sha: HEAD_SHA, proof: nil, now: now
+      pr: pr, verdict: "STALE_WAIT", head_sha: HEAD_SHA, proof: nil, proposal_wait_hours: 48, now: now
     )
     assert_includes no_proof, "### \u26AB Closed (STALE_WAIT) \u00b7 Hive Babysitter"
+    assert_includes no_proof, "after the 48h proposal wait"
     assert_includes no_proof, "Non-deterministic (policy-allowed)"
   end
 end

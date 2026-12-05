@@ -105,12 +105,17 @@ module Hive
         end
 
         live_head = snapshot.fetch(:head_sha)
+        live_base = snapshot[:base_ref].to_s.strip
         unless snapshot[:state] == "OPEN"
           return cancel_and_block(pr_number, verdict: verdict, head_sha: live_head, reason: "pr_not_open", snapshot: snapshot)
         end
 
         if live_head != result.signals[:head_sha].to_s
           return cancel_and_block(pr_number, verdict: verdict, head_sha: live_head, reason: "head_sha_changed", snapshot: snapshot)
+        end
+
+        if live_base.empty? || live_base != result.signals[:base_ref].to_s
+          return cancel_and_block(pr_number, verdict: verdict, head_sha: live_head, reason: "base_ref_changed", snapshot: snapshot)
         end
 
         # Gate 3 (live head re-check)
@@ -146,13 +151,13 @@ module Hive
 
         # Gate 5: 72h human-activity cooldown + any non-bot commit/comment/review cancels proposal
         matched_proposal, mismatch_reason = inspect_existing_proposal(
-          existing_proposal, live_head: live_head, verdict: verdict
+          existing_proposal, live_head: live_head, live_base: live_base, verdict: verdict
         )
         if (activity_reason = human_activity_reason(snapshot, matched_proposal: matched_proposal))
           return cancel_and_block(pr_number, verdict: verdict, head_sha: live_head, reason: activity_reason, snapshot: snapshot)
         end
 
-        # Gate 4: two-phase proposal wait (default 24h; headRefOid & verdict unchanged)
+        # Gate 4: two-phase proposal wait (default 24h; headRefOid, baseRefName & verdict unchanged)
         wait_sec = proposal_wait_sec
         unless matched_proposal
           if mismatch_reason
@@ -162,6 +167,7 @@ module Hive
             pr_number: pr_number,
             verdict: verdict,
             live_head: live_head,
+            live_base: live_base,
             proof: result.deterministic_proof,
             wait_sec: wait_sec,
             snapshot: snapshot,
@@ -269,9 +275,10 @@ module Hive
         nil
       end
 
-      def inspect_existing_proposal(existing_proposal, live_head:, verdict:)
+      def inspect_existing_proposal(existing_proposal, live_head:, live_base:, verdict:)
         return [ nil, nil ] unless existing_proposal.is_a?(Hash)
         return [ nil, "proposal_head_changed" ] if existing_proposal["head_sha"].to_s != live_head
+        return [ nil, "proposal_base_changed" ] if existing_proposal["base_ref"].to_s != live_base
         return [ nil, "proposal_verdict_changed" ] if existing_proposal["verdict"].to_s != verdict
 
         proposed_at = Time.parse(existing_proposal["proposed_at"].to_s).utc
@@ -286,10 +293,11 @@ module Hive
         @auto_close_cfg["proposal_wait_hours"].to_i * SECONDS_PER_HOUR
       end
 
-      def propose_close(pr_number:, verdict:, live_head:, proof:, wait_sec:, snapshot:, card_renderer:)
+      def propose_close(pr_number:, verdict:, live_head:, live_base:, proof:, wait_sec:, snapshot:, card_renderer:)
         eligible_at = (@now + wait_sec).iso8601
         proposal = {
           "head_sha" => live_head,
+          "base_ref" => live_base,
           "verdict" => verdict,
           "proposed_at" => @now.iso8601,
           "eligible_at" => eligible_at,
@@ -379,6 +387,7 @@ module Hive
           head_sha: live_head,
           proof: proof,
           proposed_at: existing_proposal["proposed_at"],
+          proposal_wait_hours: @auto_close_cfg["proposal_wait_hours"].to_i,
           now: @now
         )
         card_result = GhOps.upsert_pr_comment(

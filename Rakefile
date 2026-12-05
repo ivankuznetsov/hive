@@ -10,6 +10,7 @@ require_relative "test/support/test_partition"
 # These expensive outer proofs are intentionally separate from the normal local
 # suite. CI runs them as named merge gates.
 HIVE_CI_GATE_TESTS = {
+  "test:verify_vertical_proof" => "test/integration/hive_verify_vertical_proof_test.rb",
   "test:packaged_web_bootstrap" => "test/integration/web_packaged_bootstrap_test.rb",
   "test:tui_reactivity_perf" => "test/integration/tui_reactivity_perf_test.rb",
   "test:setup_agents_integration" => "test/integration/setup_agents_test.rb",

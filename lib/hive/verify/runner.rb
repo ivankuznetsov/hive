@@ -273,6 +273,9 @@ module Hive
             Dir.mkdir(environment[key], 0o700)
           end
           environment["PATH"] = [ File.dirname(RbConfig.ruby), environment["PATH"] ].compact.join(File::PATH_SEPARATOR)
+          # A private HOME hides user-installed Ruby gems. Supply the resolved
+          # installation paths so a Ruby adapter can locate its locked Bundler.
+          environment["HIVE_VERIFY_RUBY_GEM_PATH"] = (Gem.path + Gem.loaded_specs.values.map(&:base_dir)).uniq.join(File::PATH_SEPARATOR)
           environment["HIVE_VERIFY_RUN_ID"] = @run_id if @run_id
           environment["HIVE_VERIFY_SELF_PROOF_MANIFEST"] = @self_proof_manifest if @self_proof_manifest
           environment["HIVE_VERIFY_BUNDLE_CACHE_ROOT"] = @cache_root if @cache_root

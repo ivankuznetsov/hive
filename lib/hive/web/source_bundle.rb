@@ -30,13 +30,14 @@ module Hive
       )
 
       def initialize(source_root:, cache_root: nil, runner: nil, source_validator: nil,
-                     clock: -> { Time.now.utc }, environment: ENV)
+                     clock: -> { Time.now.utc }, environment: ENV, self_proof_manifest: nil)
         @source_root = File.expand_path(source_root)
         @cache_root = File.expand_path(cache_root || File.join(Hive::Paths.data_home, "web-capture-bundles"))
         @runner = runner || method(:default_runner)
         @source_validator = source_validator || method(:validate_source!)
         @clock = clock
         @environment = environment.to_h
+        @self_proof_manifest = self_proof_manifest
       end
 
       def ensure!
@@ -289,14 +290,67 @@ module Hive
 
         dirty, dirty_err, dirty_status = Open3.capture3(
           { "GIT_CONFIG_NOSYSTEM" => "1" },
-          "git", "-C", root, "status", "--porcelain=v1", "--untracked-files=normal"
+          "git", "-C", root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"
         )
         raise BootstrapError, "source cleanliness check failed: #{dirty_err.strip}" unless dirty_status.success?
-        raise BootstrapError, "source worktree is dirty; capture requires an exact clean HEAD" unless dirty.empty?
+        if @self_proof_manifest
+          verify_proposed_source!(root, sha, dirty)
+        elsif !dirty.empty?
+          raise BootstrapError, "source worktree is dirty; capture requires an exact clean HEAD"
+        end
 
         sha
       rescue Errno::ENOENT, Errno::ENOTDIR => e
         raise BootstrapError, "source worktree is unavailable: #{e.message}"
+      end
+
+      # Only verify init supplies this private file, from outside its disposable
+      # checkout. Ordinary evidence collection requires the clean commit above.
+      def verify_proposed_source!(root, sha, dirty)
+        require "hive/verify/setup_repository"
+        path = File.expand_path(@self_proof_manifest)
+        unless File.realpath(path) == path && !path.start_with?(root + "/")
+          raise BootstrapError, "self-proof manifest must be outside the source checkout"
+        end
+        descriptor = File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |io|
+          stat = io.stat
+          unless stat.file? && stat.uid == Process.uid && (stat.mode & 0o022).zero? && stat.size <= 1024 * 1024
+            raise BootstrapError, "invalid self-proof manifest"
+          end
+          JSON.parse(io.read(1024 * 1024), allow_duplicate_key: false)
+        end
+        unless descriptor.is_a?(Hash) && descriptor["source_sha"] == sha && descriptor["files"].is_a?(Hash)
+          raise BootstrapError, "self-proof manifest does not describe this commit"
+        end
+        repo = Hive::Verify::SetupRepository.new(root)
+        adapter = descriptor.fetch("verify_path")
+        repo.path(adapter)
+        files = descriptor.fetch("files")
+        unless dirty.split("\0").all? { |row| [ "??", " M", " D" ].include?(row[0, 2]) && files.key?(row[3..]) }
+          raise BootstrapError, "source has staged or unproved changes outside its self-proof manifest"
+        end
+        directory = File.dirname(adapter)
+        prefix = directory == "." ? "" : directory + "/"
+        files.each do |relative, image|
+          target = repo.path(relative)
+          allowed = if directory == ".hive/verify"
+            relative.start_with?(prefix)
+          else
+            relative == adapter || relative == prefix + "SKILL.md" ||
+              relative.match?(/\A#{Regexp.escape(prefix)}features\/[a-zA-Z0-9_-]+\.md\z/)
+          end
+          if !allowed || %w[Gemfile.lock web/Gemfile.lock].include?(relative)
+            raise BootstrapError, "invalid self-proof path: #{relative}"
+          end
+          valid = if image.nil?
+            !File.exist?(target)
+          elsif image.is_a?(Hash) && File.file?(target)
+            File.stat(target).mode & 0o777 == image["mode"] && Digest::SHA256.file(target).hexdigest == image["sha256"]
+          end
+          raise BootstrapError, "source differs from proposed verification file: #{relative}" unless valid
+        end
+      rescue JSON::ParserError, KeyError, TypeError, SystemCallError, Hive::ConfigError => error
+        raise BootstrapError, "invalid self-proof manifest: #{error.message}"
       end
 
       def write_json_atomic(path, document)

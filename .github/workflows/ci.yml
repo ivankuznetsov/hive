@@ -150,6 +150,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - name: project verification CLI and Web lifecycle
+            task: test:verify_vertical_proof
           - name: packaged Hive web bootstrap
             task: test:packaged_web_bootstrap
           - name: TUI reactivity performance
@@ -168,6 +170,13 @@ jobs:
         with:
           ruby-version: "3.4"
           bundler-cache: true
+      - name: Install Rails dependencies for the verification journey
+        if: ${{ matrix.task == 'test:verify_vertical_proof' }}
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+          working-directory: web
       - name: Cache pinned Betterleaks archives
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

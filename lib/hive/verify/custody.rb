@@ -255,7 +255,12 @@ module Hive
           deadline = now + request.fetch("timeout")
           status = nil
           loop do
-            status ||= Process.waitpid2(pid, Process::WNOHANG)&.last
+            # Reap any exited supervised daemon while the active verb runs so
+            # cleanup/restart callers checking pid_alive? do not see a zombie
+            # waiting for the subreaper anchor to finish this verb.
+            while (waited = reap_one_child)
+              status = waited.last if waited.first == pid
+            end
             # Once the verb exits, drain buffered output without waiting for a
             # daemon which inherited a write descriptor to close its copy.
             ready = IO.select([ STDIN, *readers.reject(&:closed?) ], nil, nil, status ? 0 : POLL)&.first || []
@@ -278,6 +283,12 @@ module Hive
           reap_supervised_children
           { "stdout" => Base64.strict_encode64(buffers.first), "stderr" => Base64.strict_encode64(buffers.last),
             "exitstatus" => status.exitstatus || 128 + status.termsig }
+        end
+
+        def reap_one_child
+          Process.waitpid2(-1, Process::WNOHANG)
+        rescue Errno::ECHILD
+          nil
         end
 
         def terminate_descendants!

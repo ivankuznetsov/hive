@@ -74,7 +74,7 @@ class VerifyCustodyTest < Minitest::Test
         execute(anchor, 'warn "a" * 1024', stderr_limit: 100)
       }.message)
       assert_match(/timed out/, assert_raises(Hive::Verify::AdapterDefectError) {
-        execute(anchor, 'sleep', timeout: 0.05)
+        execute(anchor, "sleep", timeout: 0.05)
       }.message)
       assert_equal [ "ok", "", 0 ], execute(anchor, 'print "ok"')
     end
@@ -91,7 +91,7 @@ class VerifyCustodyTest < Minitest::Test
         anchor = Hive::Verify::Custody.start!(receipt_path: receipt)
         writer.puts(JSON.generate(anchor.identity))
         writer.close
-        execute(anchor, 'File.write(ARGV[0], Process.pid.to_s); Process.setsid; sleep', child_id, timeout: 60)
+        execute(anchor, "File.write(ARGV[0], Process.pid.to_s); Process.setsid; sleep", child_id, timeout: 60)
         exit! 1
       end
       writer.close
@@ -115,7 +115,7 @@ class VerifyCustodyTest < Minitest::Test
 
   def test_recovery_reaps_running_anchor_by_its_persisted_identity
     with_anchor do |anchor|
-      out, = execute(anchor, 'puts(fork { Process.setsid; sleep })')
+      out, = execute(anchor, "puts(fork { Process.setsid; sleep })")
       Hive::Verify::Custody.reconcile!(anchor.identity)
       assert_raises(Errno::ESRCH) { Process.kill(0, Integer(out)) }
     end
@@ -161,7 +161,7 @@ class VerifyContainerCustodyTest < Minitest::Test
   def respond(state, method, url)
     if url.start_with?("/containers/json?")
       filters = URI.decode_www_form(URI.parse(url).query).to_h.fetch("filters")
-      visible = state[:exists] && JSON.parse(filters).fetch("label") == ["hive.verify.run_id=#{state[:label]}"]
+      visible = state[:exists] && JSON.parse(filters).fetch("label") == [ "hive.verify.run_id=#{state[:label]}" ]
       [ 200, visible ? [ { "Id" => state[:id] } ] : [] ]
     elsif method == "DELETE"
       state[:deletes] << url
@@ -191,11 +191,11 @@ class VerifyContainerCustodyTest < Minitest::Test
   def test_listener_is_bound_to_reported_container_port_and_creation_time_label
     with_engine do |custody, state|
       resource = { "runtime" => "docker", "kind" => "container", "id" => state.fetch(:id) }
-      assert custody.owns_listener?(resources: [resource], run_id: "run1", port: 5900)
-      refute custody.owns_listener?(resources: [resource], run_id: "run1", port: 5901)
+      assert custody.owns_listener?(resources: [ resource ], run_id: "run1", port: 5900)
+      refute custody.owns_listener?(resources: [ resource ], run_id: "run1", port: 5901)
       state[:label] = "another-run"
       assert_raises(Hive::Verify::AdapterDefectError) do
-        custody.cleanup!(resources: [resource], run_id: "run1")
+        custody.cleanup!(resources: [ resource ], run_id: "run1")
       end
       assert_empty state.fetch(:deletes)
     end
@@ -204,5 +204,39 @@ class VerifyContainerCustodyTest < Minitest::Test
   def test_unavailable_recorded_endpoint_is_typed_capability_failure
     custody = Hive::Verify::ContainerCustody.new({ "docker" => "/missing/hive-verify/runtime.sock" })
     assert_raises(Hive::ConfigError) { custody.cleanup!(resources: [], run_id: "run1") }
+  end
+
+  def test_anchor_reaps_stopped_daemon_while_cleanup_verb_is_running
+    skip "Linux subreaper required" unless RUBY_PLATFORM.include?("linux")
+
+    anchor = Hive::Verify::Custody.start!
+    Dir.mktmpdir do |dir|
+      pidfile = File.join(dir, "daemon.pid")
+      start_daemon = <<~'RUBY'
+        pid = Process.spawn(RbConfig.ruby, "-e", "sleep 60", in: File::NULL, out: File::NULL, err: File::NULL, pgroup: true)
+        File.write(ARGV.fetch(0), pid.to_s)
+      RUBY
+      _, err, code = anchor.run!(argv: [ RbConfig.ruby, "-e", start_daemon, pidfile ], env: {}, chdir: dir, timeout: 5)
+      assert_equal 0, code, err
+      daemon_pid = Integer(File.read(pidfile))
+
+      stop_daemon = <<~'RUBY'
+        pid = Integer(ARGV.fetch(0))
+        Process.kill("TERM", pid)
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 3
+        loop do
+          Process.kill(0, pid)
+          abort "daemon stayed zombie under subreaper" if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+          sleep 0.02
+        rescue Errno::ESRCH
+          break
+        end
+      RUBY
+      _, err, code = anchor.run!(argv: [ RbConfig.ruby, "-e", stop_daemon, daemon_pid.to_s ], env: {}, chdir: dir, timeout: 5)
+      assert_equal 0, code, err
+    end
+    anchor.close!
+  ensure
+    anchor&.close!
   end
 end

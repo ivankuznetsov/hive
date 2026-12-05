@@ -11,6 +11,7 @@ module HiveChangedCoverage
   SOURCE_PATTERN = %r{\Alib/.*\.rb\z}
   TEST_ROOTS = %w[test/unit test/integration test/babysitter].freeze
   CI_GATE_FILES = %w[
+    test/integration/hive_verify_vertical_proof_test.rb
     test/integration/web_packaged_bootstrap_test.rb
     test/integration/tui_reactivity_perf_test.rb
     test/integration/setup_agents_test.rb
@@ -22,6 +23,11 @@ module HiveChangedCoverage
   # Deliberate source-to-test exceptions where naming conventions do not hold.
   # Values are repo-relative test files or empty arrays (no focused test).
   SOURCE_TEST_OVERRIDES = {
+    "lib/hive/linux_subreaper.rb" => %w[
+      test/unit/verify/custody_test.rb
+      test/unit/web/project_capture_provider_test.rb
+      test/unit/web/project_capture_provider_coverage_test.rb
+    ],
     "lib/hive/version.rb" => [],
     "lib/hive/errors.rb" => [],
     "lib/hive/commands/migrate.rb" => [ "test/integration/migrate_test.rb" ],

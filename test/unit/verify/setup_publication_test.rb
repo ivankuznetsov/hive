@@ -60,7 +60,7 @@ class VerifySetupPublicationTest < Minitest::Test
       assert_equal @images.keys.sort, @source.git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").lines.map(&:strip).sort
       assert_equal "100755", @source.index_image(@adapter).fetch("mode")
       assert_equal "operator edit", File.read(@source.path("README.md"))
-      assert_equal ["README.md", "config.yml"], @state.staged.sort
+      assert_equal [ "README.md", "config.yml" ], @state.staged.sort
       assert_equal "staged for later", @state.git("show", ":README.md")
       assert_equal "test\n", @state.git("show", "HEAD:README.md")
       assert_equal @images.keys.sort, JSON.parse(@state.git("show", "HEAD:verify-manifest.json")).fetch("paths").sort
@@ -114,7 +114,7 @@ class VerifySetupPublicationTest < Minitest::Test
 
   def test_each_worktrees_branch_and_commit_are_pinned_even_when_trees_are_identical
     with_project do
-      [@source, @state].each do |repo|
+      [ @source, @state ].each do |repo|
         pub = publication
         obs = pub.observe!
         branch = repo.ref.delete_prefix("refs/heads/")
@@ -163,7 +163,7 @@ class VerifySetupPublicationTest < Minitest::Test
 
   def test_refuses_drift_in_either_index_or_ownership_before_source_writes
     with_project(adapter: "run") do
-      [ [@source, "run"], [@state, "config.yml"], [@state, "verify-manifest.json"] ].each do |repo, path|
+      [ [ @source, "run" ], [ @state, "config.yml" ], [ @state, "verify-manifest.json" ] ].each do |repo, path|
         pub = publication
         obs = pub.observe!
         previous = repo.image(path)
@@ -189,7 +189,7 @@ class VerifySetupPublicationTest < Minitest::Test
       @source.git("add", @adapter)
       put(@source, @adapter, "local C", 0o755)
       put(@source, "README.md", "unrelated")
-      before = [@source.head, @source.index_image(@adapter), @source.image(@adapter), @state.head, @state.image("config.yml")]
+      before = [ @source.head, @source.index_image(@adapter), @source.image(@adapter), @state.head, @state.image("config.yml") ]
       pub = publication
       obs = pub.observe!
       original = @source.method(:git)
@@ -203,7 +203,7 @@ class VerifySetupPublicationTest < Minitest::Test
       end
       assert_raises(Hive::ConfigError) { publish(pub, obs) }
       assert failed
-      assert_equal before, [@source.head, @source.index_image(@adapter), @source.image(@adapter), @state.head, @state.image("config.yml")]
+      assert_equal before, [ @source.head, @source.index_image(@adapter), @source.image(@adapter), @state.head, @state.image("config.yml") ]
       assert_equal "unrelated", File.read(@source.path("README.md"))
       assert_empty @state.staged
     end
@@ -216,7 +216,7 @@ class VerifySetupPublicationTest < Minitest::Test
       put(@state, "config.yml", "setting: working-only\n", 0o644)
       @images["features/README.md"] = image("[Demo](demo.md)")
       @claims = @images.keys
-      before = [@state.head, @state.index_image("config.yml"), @state.image("config.yml"), @source.index]
+      before = [ @state.head, @state.index_image("config.yml"), @state.image("config.yml"), @source.index ]
       pub = publication
       obs = pub.observe!
       pid = fork do
@@ -244,7 +244,7 @@ class VerifySetupPublicationTest < Minitest::Test
       @state.write("config.yml", published_config)
 
       recovered = publication.observe!
-      assert_equal before, [@state.head, @state.index_image("config.yml"), @state.image("config.yml"), @source.index]
+      assert_equal before, [ @state.head, @state.index_image("config.yml"), @state.image("config.yml"), @source.index ]
       assert_nil @source.image("run")
       assert_nil @state.image("verify-manifest.json")
       refute recovered.fetch(:manifest_reader).within?("features/README.md")

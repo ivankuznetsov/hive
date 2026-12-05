@@ -23,10 +23,10 @@ class VerifyInitTest < Minitest::Test
   def author(checkout:, output:, **)
     assert_equal "", checkout.git("status", "--porcelain")
     {
-      ".hive/verify/run" => ["#!/bin/sh\n", 0o755],
-      ".hive/verify/SKILL.md" => ["Verify saved answers.", 0o644],
-      ".hive/verify/features/README.md" => ["[Answer](answer.md)", 0o644],
-      ".hive/verify/features/answer.md" => ["Submit and read back one answer.", 0o644]
+      ".hive/verify/run" => [ "#!/bin/sh\n", 0o755 ],
+      ".hive/verify/SKILL.md" => [ "Verify saved answers.", 0o644 ],
+      ".hive/verify/features/README.md" => [ "[Answer](answer.md)", 0o644 ],
+      ".hive/verify/features/answer.md" => [ "Submit and read back one answer.", 0o644 ]
     }.each do |path, (text, mode)|
       output.write(path, { "mode" => mode, "bytes" => Base64.strict_encode64(text) })
     end

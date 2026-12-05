@@ -65,7 +65,7 @@ module Hive
       private
 
       def check_worktrees!
-        dirs = [@source, @state].map do |repo|
+        dirs = [ @source, @state ].map do |repo|
           unless File.realpath(repo.git("rev-parse", "--show-toplevel").strip) == repo.root
             raise Hive::ConfigError, "verification setup requires separate source and state Git worktrees"
           end
@@ -80,7 +80,7 @@ module Hive
       end
 
       def observation
-        state_files = [CONFIG, OWNERSHIP].to_h { |path| [path, @state.image(path)] }
+        state_files = [ CONFIG, OWNERSHIP ].to_h { |path| [ path, @state.image(path) ] }
         raise Hive::ConfigError, "verification setup requires .hive-state/config.yml" unless state_files.fetch(CONFIG)
         # A previous process might have crashed after replacing the ownership
         # file. Always derive the authority again after recovery, under lock.
@@ -141,9 +141,9 @@ module Hive
         committed = { CONFIG => @state.index_entry(with_verify(head_config, verify)) }
         staged = if index_config
                    @state.index_entry(with_verify(work_image(index_config), verify))
-                 elsif head_config.nil?
+        elsif head_config.nil?
                    committed.fetch(CONFIG)
-                 end
+        end
         index = { CONFIG => staged }
         unless obs.fetch(:manifest_reader).dedicated?
           paths = images.select { |_path, image| image }.keys.sort
@@ -179,14 +179,14 @@ module Hive
             field += ", " unless root.children.empty?
             content.insert(offset.call(root.start_line, root.start_column) + 1, field)
           end
-          lines = [content]
+          lines = [ content ]
         elsif node && root.style == Psych::Nodes::Mapping::BLOCK && node.first.start_column.zero?
           key, last = node
           while last.children && !last.children.empty? && last.style == Psych::Nodes::Mapping::BLOCK
             last = last.children.last
           end
           finish = last.end_line + (last.end_column.zero? ? 0 : 1)
-          lines[key.start_line...finish] = [new_field]
+          lines[key.start_line...finish] = [ new_field ]
         elsif root.is_a?(Psych::Nodes::Mapping) && root.style == Psych::Nodes::Mapping::BLOCK && !node
           lines.insert(root.start_line, new_field)
         elsif root.nil?
@@ -223,7 +223,7 @@ module Hive
             parent = File.dirname(parent)
           end
           index = repo.index_image(path)
-          [path, { "work" => before[path], "next_work" => after, "index" => index, "next_index" => staging ? staging.fetch(path) : index }]
+          [ path, { "work" => before[path], "next_work" => after, "index" => index, "next_index" => staging ? staging.fetch(path) : index } ]
         end
         {
           "root" => repo.root, "ref" => ref, "head" => head,
@@ -290,7 +290,7 @@ module Hive
               if original && (original["intent"] || original.fetch("tag") != "H")
                 # Recreating extended flags takes several Git commands. Record
                 # the one path for which an interrupted flag restore is legal.
-                record["restoring_flags"] = [repo.root, path]
+                record["restoring_flags"] = [ repo.root, path ]
                 Hive::AtomicFile.write(@journal, JSON.generate(record), mode: 0o600)
                 Hive::AtomicFile.fsync_directory(File.dirname(@journal))
               end
@@ -310,7 +310,7 @@ module Hive
 
       def check_images!(record, recover:)
         each_repo(record) do |repo, section|
-          heads = recover ? section.values_at("head", "next_head") : [section.fetch("head")]
+          heads = recover ? section.values_at("head", "next_head") : [ section.fetch("head") ]
           unless repo.root == section.fetch("root") && repo.ref == section.fetch("ref") && heads.include?(repo.head)
             raise Hive::ConfigError, "verification setup repository or HEAD changed"
           end
@@ -319,7 +319,7 @@ module Hive
             index = repo.index_image(path)
             known_work = work == entry["work"] || (recover && work == entry["next_work"])
             known_index = index == entry["index"] || (recover && index == entry["next_index"])
-            if recover && record["restoring_flags"] == [repo.root, path]
+            if recover && record["restoring_flags"] == [ repo.root, path ]
               original = entry.fetch("index")
               known_index ||= (original["intent"] && index.nil?) ||
                               (index && %w[H S].include?(index["tag"]) && index.except("tag") == original.except("tag"))

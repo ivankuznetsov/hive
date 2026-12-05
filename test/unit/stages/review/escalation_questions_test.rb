@@ -28,10 +28,10 @@ class ReviewEscalationQuestionsTest < Minitest::Test
         type = Hive::Stages::Review::UnrunHigh
         guard = type.capture(ctx, head: "a" * 40)
         high = case classification
-               when :correct then "- [ ] #{original}"
-               when :selected then "- [x] AUTO-FIX: #{original}"
-               when :rewritten then "- [x] AUTO-FIX: Serialize all writes"
-               end
+        when :correct then "- [ ] #{original}"
+        when :selected then "- [x] AUTO-FIX: #{original}"
+        when :rewritten then "- [x] AUTO-FIX: Serialize all writes"
+        end
         File.write(findings, "## High\n#{high}\n## Medium\n- [x] AUTO-FIX: #{medium}\n")
         path = Hive::ReviewEscalations.path(dir, 1)
         if classification == :correct
@@ -42,7 +42,7 @@ class ReviewEscalationQuestionsTest < Minitest::Test
         assert_equal 1, questions.size, classification
         assert_includes questions.first[:body], original
         assert_equal 1, guard.pending_count
-        assert_equal ["AUTO-FIX: #{medium}"], File.readlines(findings).filter_map { |l| l[/^- \[x\] (.+)/, 1] }
+        assert_equal [ "AUTO-FIX: #{medium}" ], File.readlines(findings).filter_map { |l| l[/^- \[x\] (.+)/, 1] }
         File.open(path, "a") { |file| file.puts("Preserve the existing locking strategy.") }
         resumed = type.load(ctx)
         resumed.resume!

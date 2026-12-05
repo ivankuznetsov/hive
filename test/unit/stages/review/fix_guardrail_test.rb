@@ -54,8 +54,8 @@ class FixGuardrailTest < Minitest::Test
         File.write(File.join(dir, path), "#!/bin/sh\n")
         run!("git", "-C", dir, "add", path)
         run!("git", "-C", dir, "commit", "-qm", "add verification")
-        base = IO.popen(["git", "-C", dir, "rev-parse", "HEAD"], &:read).strip
-        args = action == "delete" ? ["rm", path] : ["mv", path, "old-run"]
+        base = IO.popen([ "git", "-C", dir, "rev-parse", "HEAD" ], &:read).strip
+        args = action == "delete" ? [ "rm", path ] : [ "mv", path, "old-run" ]
         run!("git", "-C", dir, *args)
         run!("git", "-C", dir, "commit", "-qm", "remove verification")
         result = Hive::Stages::Review::FixGuardrail.run!(cfg: cfg, ctx: make_ctx(dir), base_sha: base, head_sha: "HEAD")
@@ -66,12 +66,12 @@ class FixGuardrailTest < Minitest::Test
 
   def test_auto_fix_protects_gate_files_comments_and_skips
     {
-      "web/config/brakeman.ignore" => ["{}", "security_ignore_edit"],
-      ".rubocop_todo.yml" => ["{}", "security_ignore_edit"],
-      "lib/app.js" => ["// eslint-disable-next-line", "linter_disable_comment"],
-      "lib/check.js" => ["it.skip('disabled')", "test_skip_added"],
-      "test/component_test.rb" => ["  skip 'disabled'", "ruby_test_skip"],
-      "lib/component.rb" => ["  def skip_check = 0", nil]
+      "web/config/brakeman.ignore" => [ "{}", "security_ignore_edit" ],
+      ".rubocop_todo.yml" => [ "{}", "security_ignore_edit" ],
+      "lib/app.js" => [ "// eslint-disable-next-line", "linter_disable_comment" ],
+      "lib/check.js" => [ "it.skip('disabled')", "test_skip_added" ],
+      "test/component_test.rb" => [ "  skip 'disabled'", "ruby_test_skip" ],
+      "lib/component.rb" => [ "  def skip_check = 0", nil ]
     }.each do |file, (line, expected)|
       with_two_commits(file: file, content: line) do |dir, base, head|
         result = Hive::Stages::Review::FixGuardrail.run!(cfg: cfg, ctx: make_ctx(dir), base_sha: base, head_sha: head)

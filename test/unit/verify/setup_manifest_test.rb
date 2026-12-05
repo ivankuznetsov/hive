@@ -41,14 +41,14 @@ class VerifySetupManifestTest < Minitest::Test
         output = Hive::Verify::SetupRepository.new(File.join(tmp, "output"))
         state = source.independent_checkout(File.join(tmp, "state"), source.head)
         state.write("verify-manifest.json", { "mode" => 0o644, "bytes" => Base64.strict_encode64(
-          JSON.generate("verify_path" => "run", "paths" => ["features/roadmap.md"])) })
+          JSON.generate("verify_path" => "run", "paths" => [ "features/roadmap.md" ])) })
         manifest = Hive::Verify::SetupManifest.new(source, state, "run")
-        ["run", "SKILL.md", "features/README.md", "features/answer.md"].each do |file|
+        [ "run", "SKILL.md", "features/README.md", "features/answer.md" ].each do |file|
           bytes = file.end_with?("README.md") ? "[Answer](answer.md)" : "verify answer"
           output.write(file, { "bytes" => Base64.strict_encode64(bytes), "mode" => 0o644 })
         end
         images, claims, journeys = manifest.proposal(output, manifest.baseline)
-        assert_equal ["features/answer.md"], journeys
+        assert_equal [ "features/answer.md" ], journeys
         assert_equal images.keys.sort, claims.sort
         output.write("features/roadmap.md", source.image("features/roadmap.md"))
         assert_raises(Hive::ConfigError) { manifest.proposal(output, manifest.baseline) }

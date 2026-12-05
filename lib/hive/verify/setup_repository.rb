@@ -57,7 +57,7 @@ module Hive
 
       def path(relative)
         if relative.empty? || relative.match?(/[[:cntrl:]\\]/) ||
-           relative.split("/", -1).any? { |part| ["", ".", "..", ".git", ".hive-state"].include?(part) }
+           relative.split("/", -1).any? { |part| [ "", ".", "..", ".git", ".hive-state" ].include?(part) }
           raise Hive::ConfigError, "unsafe verification setup path #{relative.inspect}"
         end
         current = root
@@ -88,7 +88,7 @@ module Hive
         if image
           parent = File.dirname(file)
           FileUtils.mkdir_p(parent)
-          Tempfile.create([".verify-", ".tmp"], parent) do |tmp|
+          Tempfile.create([ ".verify-", ".tmp" ], parent) do |tmp|
             tmp.binmode
             tmp.write(Base64.strict_decode64(image.fetch("bytes")))
             tmp.flush

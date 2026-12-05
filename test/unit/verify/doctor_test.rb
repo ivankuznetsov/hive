@@ -57,6 +57,9 @@ class VerifyDoctorTest < Minitest::Test
     assert doctor({ "verify" => { "mode" => "disabled" } }).call.fetch("ok")
     File.symlink("dangling", @adapter)
     refute doctor.unconfigured?
+    FileUtils.rm_rf(File.join(@root, ".hive"))
+    File.write(File.join(@root, ".hive"), "not a directory")
+    refute doctor.unconfigured?
   end
 
   private

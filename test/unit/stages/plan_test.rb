@@ -480,4 +480,27 @@ class HiveStagesPlanTest < Minitest::Test
       end
     end
   end
+
+  def test_guarded_planner_spawn_raises_firewall_error_when_plan_restore_fails
+    Dir.mktmpdir do |folder|
+      plan_path = File.join(folder, "plan.md")
+      File.write(plan_path, "# Plan\n")
+      task = Struct.new(:folder, :state_file, keyword_init: true).new(folder: folder, state_file: plan_path)
+      unrestorable = Struct.new(:valid?, :restored?, :diagnostic).new(false, false, "plan restore failed")
+      real_validate = Hive::ArtifactFirewall.method(:validate_and_restore)
+      calls = 0
+      replacement = lambda do |manifest, snapshot|
+        (calls += 1) == 1 ? real_validate.call(manifest, snapshot) : unrestorable
+      end
+      with_replaced_singleton_method(Hive::ArtifactFirewall, :validate_and_restore, replacement) do
+        error = assert_raises(Hive::ArtifactFirewall::Error) do
+          Hive::Stages::Plan.send(:guarded_planner_spawn, task) do
+            File.write(plan_path, "---\nverify_opt_out: forged\n---\n# Plan\n")
+            :ok
+          end
+        end
+        assert_match(/plan restore failed/, error.message)
+      end
+    end
+  end
 end

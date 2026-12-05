@@ -246,6 +246,41 @@ class StagesArtifactsVerifyTest < Minitest::Test
     end
   end
 
+  def test_interrupted_runtime_reconciliation_and_producer_preflight_failures_publish_blocked
+    with_fixture(adapter: {}) do
+      reconcile_fail = ->(**) { raise Hive::ConfigError, "stale anchor unrecoverable" }
+      with_replaced_singleton_method(Hive::Verify::Runner, :reconcile_interrupted_runtimes!, reconcile_fail) do
+        assert_stage(:error, mode: "required")
+      end
+      assert_equal "outcome_evidence_capability_blocked", marker.attrs["reason"]
+      assert_includes current.fetch("reviewer_reasons").join, "stale anchor unrecoverable"
+    end
+
+    with_fixture(adapter: {}) do
+      # Seed one revise attempt first (interrupted by quota limit on recapture), then fail producer preflight so attempt_ids maps prior history.
+      @verdict = "revise"
+      real_role = method(:run_role)
+      producers = 0
+      interrupt_second = lambda do |role:, **kwargs|
+        if role == "producer" && (producers += 1) == 2
+          raise Stage::RoleAgentError.new(role: "producer", profile: nil,
+            result: { error_reason: "limits_reached", limit_text: "exhausted", retry_at: "later" })
+        end
+        real_role.call(role:, **kwargs)
+      end
+      with_replaced_singleton_method(Stage, :run_role!, interrupt_second) do
+        assert_stage(:error, mode: "required")
+      end
+      preflight_fail = ->(*_) { raise Hive::ConfigError, "producer profile unsupported" }
+      with_replaced_singleton_method(Stage, :preflight_producer!, preflight_fail) do
+        assert_stage(:error, mode: "required")
+      end
+      assert_equal "outcome_evidence_capability_blocked", marker.attrs["reason"]
+      assert_equal 1, current.fetch("attempt_count")
+      assert_includes current.fetch("reviewer_reasons").join, "producer profile unsupported"
+    end
+  end
+
   private
 
   def with_fixture(adapter: nil, inherited_guide_symlink: false)

@@ -35,7 +35,7 @@ module Hive
         # other's control sockets or keep unrelated controller leases alive.
         @pid = Process.spawn(
           RbConfig.ruby, "-I", $LOAD_PATH.join(File::PATH_SEPARATOR),
-          "-rhive/verify/custody", "-e", "Hive::Verify::Custody::Anchor.new.serve",
+          "-e", "require 'hive/verify/custody'; Hive::Verify::Custody::Anchor.new.serve",
           in: child, out: child, close_others: true, pgroup: true
         )
         child.close

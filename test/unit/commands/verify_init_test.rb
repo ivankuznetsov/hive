@@ -83,4 +83,44 @@ class VerifyInitTest < Minitest::Test
       assert File.executable?(live.path(".hive/verify/run"))
     end
   end
+
+  def test_setup_validates_state_worktree_copies_existing_before_and_snapshots_symlinks_and_deletions
+    with_tmp_git_repo do |uninitialized|
+      assert_match(/hive init/, assert_raises(Hive::ConfigError) { command(uninitialized).call }.message)
+    end
+
+    with_project do |root, state|
+      # Wrong branch in .hive-state fails closed.
+      state.git("checkout", "-qb", "not-hive-state")
+      assert_match(/hive\/state/, assert_raises(Hive::ConfigError) { command(root).call }.message)
+      state.git("checkout", "-q", "hive/state")
+
+      # Pre-existing .hive/verify files are seeded into checkout & output; snapshot handles symlinks and deleted tracked files.
+      live = Hive::Verify::SetupRepository.new(root)
+      FileUtils.mkdir_p(File.join(root, ".hive/verify/features"))
+      File.write(File.join(root, ".hive/verify/run"), "#!/bin/sh\n")
+      File.chmod(0o755, File.join(root, ".hive/verify/run"))
+      File.write(File.join(root, "deletable.txt"), "bye")
+      File.symlink("deletable.txt", File.join(root, "sym.txt"))
+      live.git("add", ".hive/verify/run", "deletable.txt", "sym.txt")
+      live.git("commit", "-qm", "seed verify and symlink")
+      File.unlink(File.join(root, "deletable.txt"))
+
+      setup = command(root, force: true)
+      assert_equal 4, setup.send(:snapshot, live).length
+      setup.call
+      assert File.executable?(live.path(".hive/verify/run"))
+
+      # Author checkout containing tracked .hive-state fails closed.
+      setup = command(root, force: true)
+      source = setup.instance_variable_get(:@source)
+      real_checkout = source.method(:independent_checkout)
+      source.define_singleton_method(:independent_checkout) do |dest, sha|
+        copy = real_checkout.call(dest, sha)
+        File.write(File.join(copy.root, ".hive-state"), "tracked")
+        copy
+      end
+      assert_match(/tracked \.hive-state/, assert_raises(Hive::ConfigError) { setup.call }.message)
+    end
+  end
 end

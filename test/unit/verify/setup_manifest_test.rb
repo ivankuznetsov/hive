@@ -52,6 +52,45 @@ class VerifySetupManifestTest < Minitest::Test
         assert_equal images.keys.sort, claims.sort
         output.write("features/roadmap.md", source.image("features/roadmap.md"))
         assert_raises(Hive::ConfigError) { manifest.proposal(output, manifest.baseline) }
+
+        # Committed verify-manifest.json is read and validated; invalid paths, corrupt JSON, and >32 MiB fail closed.
+        state.write("verify-manifest.json", { "mode" => 0o644, "bytes" => Base64.strict_encode64(
+          JSON.generate("verify_path" => "run", "paths" => [ "run", "SKILL.md", "features/README.md", "features/answer.md" ])) })
+        state.git("add", "verify-manifest.json")
+        state.git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "commit ownership")
+        committed = Hive::Verify::SetupManifest.new(source, state, "run")
+        assert committed.within?("features/answer.md")
+        assert_raises(Hive::ConfigError) { committed.bounded!({ "big" => { "bytes" => "x" * (32 * 1024 * 1024 + 1) } }) }
+
+        state.write("verify-manifest.json", { "mode" => 0o644, "bytes" => Base64.strict_encode64(
+          JSON.generate("verify_path" => "run", "paths" => [ "outside.txt" ])) })
+        state.git("add", "verify-manifest.json")
+        state.git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "bad ownership path")
+        assert_match(/invalid verification ownership manifest/, assert_raises(Hive::ConfigError) {
+          Hive::Verify::SetupManifest.new(source, state, "run")
+        }.message)
+
+        state.write("verify-manifest.json", { "mode" => 0o644, "bytes" => Base64.strict_encode64("{bad") })
+        state.git("add", "verify-manifest.json")
+        state.git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "corrupt ownership")
+        assert_match(/invalid verification ownership manifest/, assert_raises(Hive::ConfigError) {
+          Hive::Verify::SetupManifest.new(source, state, "run")
+        }.message)
+
+        # SetupRepository boundary checks: unsafe paths, non-dir parent, directory image, oversized index blob, and force-remove.
+        assert_raises(Hive::ConfigError) { source.path("../escape") }
+        File.write(source.path("plain"), "x")
+        assert_raises(Hive::ConfigError) { source.path("plain/child") }
+        assert_raises(Hive::ConfigError) { source.image("features") }
+        source.git("add", "plain")
+        real_git = source.method(:git)
+        source.define_singleton_method(:git) do |*args, **kwargs|
+          args.first(2) == [ "cat-file", "-s" ] ? (9 * 1024 * 1024).to_s : real_git.call(*args, **kwargs)
+        end
+        assert_match(/oversized staged/, assert_raises(Hive::ConfigError) { source.index_image("plain") }.message)
+        source.define_singleton_method(:git) { |*args, **kwargs| real_git.call(*args, **kwargs) }
+        source.set_index("plain", nil)
+        assert_nil source.index_image("plain")
       end
     end
   end

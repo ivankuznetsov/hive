@@ -101,4 +101,10 @@ class VerifyDoctorCommandTest < Minitest::Test
       refute payload.key?("schema")
     end
   end
+
+  def test_cli_usage_contract_matches_verify_doctor_only
+    assert_equal({ schema: "hive-verify-doctor", error_kind: "usage" },
+                 Hive::CliUsageContracts.contract(%w[verify doctor --json]))
+    assert_nil Hive::CliUsageContracts.contract(%w[verify init --agent codex --json])
+  end
 end

@@ -113,6 +113,56 @@ class VerifySetupProofTest < Minitest::Test
     end
   end
 
+  def test_self_proof_rejects_bad_manifest_paths_unhealthy_doctor_and_invalid_producer_evidence
+    with_proof_fixture do |options, tmp|
+      # Manifest inside checkout or absent fails closed.
+      inside = File.join(options[:checkout].root, "manifest.json")
+      File.write(inside, JSON.generate(options[:descriptor]))
+      assert_match(/invalid self-proof source or manifest/, assert_raises(Hive::Verify::AdapterDefectError) {
+        Hive::Verify::SetupProof.call(**options.merge(manifest_path: inside))
+      }.message)
+      assert_match(/invalid self-proof manifest/, assert_raises(Hive::Verify::AdapterDefectError) {
+        Hive::Verify::SetupProof.call(**options.merge(manifest_path: File.join(tmp, "missing.json")))
+      }.message)
+
+      # Failing doctor check raises AdapterDefectError with joined messages.
+      File.chmod(0o644, options[:checkout].path("run"))
+      options[:descriptor]["files"]["run"]["mode"] = 0o644
+      File.write(options[:manifest_path], JSON.generate(options[:descriptor]))
+      assert_raises(Hive::Verify::AdapterDefectError) { Hive::Verify::SetupProof.call(**options) }
+
+      # validate_evidence! and produce! reject malformed proof payloads.
+      proof = Hive::Verify::SetupProof.new(options[:checkout], options[:config], options[:descriptor], options[:manifest_path])
+      proof.instance_variable_set(:@docs, { "SKILL.md" => "skill" })
+      assert_match(/expected managed runtime proof/, assert_raises(Hive::Verify::AdapterDefectError) {
+        proof.send(:validate_evidence!, [], %w[terminal], "features/a.md")
+      }.message)
+      assert_match(/unexpected proof kind/, assert_raises(Hive::Verify::AdapterDefectError) {
+        proof.send(:validate_evidence!, [ { "kind" => "screenshot", "claims" => [ "journey" ] } ], %w[terminal], "features/a.md")
+      }.message)
+      assert_match(/inside the capture directory/, assert_raises(Hive::Verify::AdapterDefectError) {
+        proof.send(:validate_evidence!, [ { "kind" => "terminal", "claims" => [ "journey" ], "representations" => [ { "path" => "other/a.txt" } ] } ],
+                   %w[terminal], "features/a.md")
+      }.message)
+
+      profile = Hive::AgentProfiles.lookup("codex", cfg: options[:config])
+      toolkit = Struct.new(:producer_runtime_policy, :producer_permission_arguments, :producer_add_dirs, :launch_environment)
+                      .new(nil, [], [], {})
+      [
+        [ "plain non-json text\n", /complete proof descriptor/ ],
+        [ JSON.generate(type: "item.completed", item: { type: "agent_message", text: JSON.generate(evidence: [], extra: 1) }) + "\n", /only evidence/ ],
+        [ JSON.generate(type: "item.completed", item: { type: "agent_message", text: "{bad" }) + "\n", /invalid JSON proof descriptor/ ]
+      ].each do |raw_output, pattern|
+        with_replaced_singleton_method(Hive::Verify::SetupAgent, :run, ->(*_, **_) { raw_output }) do
+          error = assert_raises(Hive::Verify::AdapterDefectError) do
+            proof.send(:produce!, toolkit, profile, {}, tmp, "features/a.md", "doc")
+          end
+          assert_match(pattern, error.message)
+        end
+      end
+    end
+  end
+
   private
 
   def live_capture_available?

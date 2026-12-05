@@ -690,6 +690,28 @@ class ArtifactsCaptureToolkitCoverageGapsTest < Minitest::Test
     assert_nil toolkit.instance_variable_get(:@project_runtime_root)
   end
 
+  def test_proxy_errors_and_terminal_sandbox_preflight_failures_are_normalized
+    proxy = Object.new
+    proxy.define_singleton_method(:quiesce_for_restart!) { raise Hive::Artifacts::CaptureProxy::ProxyError, "proxy wedged" }
+    toolkit = Toolkit.new
+    toolkit.instance_variable_set(:@verify_runner, Object.new)
+    toolkit.instance_variable_set(:@browser_gateway, Object.new)
+    toolkit.instance_variable_set(:@capture_proxy, proxy)
+    assert_match(/proxy wedged/, assert_raises(Hive::Verify::AdapterDefectError) { toolkit.verify_session_health!([]) }.message)
+
+    reply = toolkit.send(:handle_capture_request, "operation" => "restart")
+    refute reply.fetch("ok")
+    assert_match(/proxy wedged/, reply.fetch("error"))
+
+    sandbox = Object.new
+    sandbox.define_singleton_method(:preflight!) { raise Hive::Artifacts::ProjectCommandSandbox::SandboxError, "no bwrap" }
+    sandbox.define_singleton_method(:close) { nil }
+    term_toolkit = Toolkit.new(project_sandbox_factory: ->(**) { sandbox })
+    assert_match(/terminal capture sandbox is unavailable: no bwrap/, assert_raises(Hive::ConfigError) {
+      term_toolkit.send(:preflight_terminal!)
+    }.message)
+  end
+
 
   private
 

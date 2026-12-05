@@ -350,6 +350,45 @@ class WebSourceBundleTest < Minitest::Test
         repo.git("restore", "--staged", ".hive/verify/run")
         File.write(File.join(source, "web/Gemfile.lock"), "altered")
         assert_raises(Hive::Web::SourceBundle::BootstrapError, &validate)
+        repo.git("checkout", "--", "web/Gemfile.lock")
+
+        # Manifest inside source checkout, writable permissions, mismatched sha, invalid JSON, disallowed path, and custom verify_path.
+        inside = File.join(source, "inside-manifest.json")
+        File.write(inside, "{}")
+        assert_match(/outside the source checkout/, assert_raises(Hive::Web::SourceBundle::BootstrapError) {
+          Hive::Web::SourceBundle.new(source_root: source, self_proof_manifest: inside).send(:validate_source!, source)
+        }.message)
+        File.unlink(inside)
+
+        File.chmod(0o666, manifest)
+        assert_match(/invalid self-proof manifest/, assert_raises(Hive::Web::SourceBundle::BootstrapError) { validate.call }.message)
+        File.chmod(0o600, manifest)
+
+        File.write(manifest, "{bad")
+        assert_match(/invalid self-proof manifest/, assert_raises(Hive::Web::SourceBundle::BootstrapError) { validate.call }.message)
+
+        File.write(manifest, JSON.generate("source_sha" => "0" * 40, "verify_path" => ".hive/verify/run", "files" => files))
+        assert_match(/does not describe this commit/, assert_raises(Hive::Web::SourceBundle::BootstrapError) { validate.call }.message)
+
+        File.write(manifest, JSON.generate("source_sha" => repo.head, "verify_path" => ".hive/verify/run",
+                                           "files" => files.merge("web/Gemfile.lock" => nil)))
+        assert_match(/invalid self-proof path/, assert_raises(Hive::Web::SourceBundle::BootstrapError) { validate.call }.message)
+
+        # Custom (non-.hive/verify) verify_path allows adapter, SKILL.md, and features/*.md only.
+        FileUtils.mkdir_p(File.join(source, "bin/features"))
+        custom_run = File.join(source, "bin/run")
+        custom_doc = File.join(source, "bin/features/demo.md")
+        File.write(custom_run, "custom")
+        File.chmod(0o755, custom_run)
+        File.write(custom_doc, "demo")
+        File.unlink(run)
+        repo.git("checkout", "--", ".hive/verify/obsolete")
+        custom_files = {
+          "bin/run" => { "mode" => 0o755, "sha256" => Digest::SHA256.file(custom_run).hexdigest },
+          "bin/features/demo.md" => { "mode" => 0o644, "sha256" => Digest::SHA256.file(custom_doc).hexdigest }
+        }
+        File.write(manifest, JSON.generate("source_sha" => repo.head, "verify_path" => "bin/run", "files" => custom_files))
+        assert_equal repo.head, validate.call
       end
     end
   end

@@ -142,14 +142,13 @@ class ArtifactsCaptureMailboxTest < Minitest::Test
     writer.close
 
     mailbox = Hive::Artifacts::CaptureMailbox.new(handler: ->(*) { })
+    chunks = [ "x" * (Hive::Artifacts::CaptureMailbox::MAX_REQUEST_BYTES + 1), "remainder\n" ]
     request = Object.new
-    request.define_singleton_method(:read_nonblock) do |*|
-      "x" * (Hive::Artifacts::CaptureMailbox::MAX_REQUEST_BYTES + 1)
-    end
+    request.define_singleton_method(:read_nonblock) { |*| chunks.shift || :wait_readable }
     calls = 0
     mailbox.define_singleton_method(:closed?) do
       calls += 1
-      calls > 1
+      calls > 2
     end
     mailbox.instance_variable_set(:@request, request)
     with_replaced_singleton_method(IO, :select, ->(*) { true }) do
@@ -188,6 +187,7 @@ class ArtifactsCaptureMailboxTest < Minitest::Test
     abandoned = File.join(mailbox.root, "reply-#{'c' * 24}.fifo")
     File.mkfifo(abandoned, 0o600)
     assert_nil mailbox.send(:respond, abandoned, "ok" => true)
+    assert_nil mailbox.send(:respond, abandoned, "stdout" => "x" * Hive::Artifacts::CaptureMailbox::MAX_RESPONSE_BYTES)
   ensure
     mailbox&.close
   end

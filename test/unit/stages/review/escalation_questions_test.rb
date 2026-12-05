@@ -53,6 +53,40 @@ class ReviewEscalationQuestionsTest < Minitest::Test
     end
   end
 
+  def test_unrun_high_merges_unbound_capture_reconciles_on_resume_and_matches_title_region
+    with_tmp_dir do |dir|
+      ctx = make_ctx(dir, dir)
+      reviews = File.join(dir, "reviews")
+      Dir.mkdir(reviews)
+      name = "codex-ce-code-review-01.md"
+      findings = File.join(reviews, name)
+      first = "Lost update: [unrun] two writers may overwrite an answer"
+      second = "Missing check: [unrun] verifier skipped edge path"
+      File.write(findings, "## High\n- [ ] #{first}\n")
+      type = Hive::Stages::Review::UnrunHigh
+      type.capture(ctx, head: "a" * 40)
+
+      # Second capture at same head before bindings keeps prior unsettled requirement.
+      File.write(findings, "## High\n- [ ] #{second}\n")
+      merged = type.capture(ctx, head: "a" * 40)
+      assert_equal 2, merged.required.size
+
+      # Escalation referencing only title region matches uniquely; resume! reconciles when bindings absent.
+      path = Hive::ReviewEscalations.path(dir, 1)
+      File.write(path, "### Q1. How to handle?\nSource: #{name}\nFinding: Lost update\n### A1.\n")
+      merged.resume!
+      questions = Hive::ReviewEscalations.questions(path)
+      assert_equal 2, questions.size
+      assert_includes questions.first[:body], first
+      assert_equal 2, merged.pending_count
+
+      # Re-capturing at a new head with no unrun High findings clears the stale registry file.
+      File.write(findings, "## Medium\n- [ ] Minor formatting note\n")
+      assert_nil type.capture(ctx, head: "b" * 40)
+      refute_path_exists type.path(ctx)
+    end
+  end
+
   def test_count_escalations_counts_unanswered_q_and_a_items
     with_tmp_dir do |dir|
       task_folder = File.join(dir, ".hive-state", "stages", "5-review", "demo")

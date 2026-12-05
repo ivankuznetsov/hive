@@ -24,6 +24,7 @@ class VerifyOptOutTest < Minitest::Test
     refute_equal a, Reader.read_content(frontmatter("verify_opt_out: résumé"))
     refute_nil Reader.read_content(frontmatter("verify_opt_out: [unterminated"))
     refute_nil Reader.read_content(frontmatter("verify_opt_out: false"))
+    refute_nil Reader.read_content("---\nverify_opt_out: missing-closing-fence\n")
   end
 
   def test_malformed_or_indirect_waivers_fail_closed_in_both_anchors

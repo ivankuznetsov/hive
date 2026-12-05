@@ -66,13 +66,20 @@ class VerifyContractTest < Minitest::Test
       assert_equal [ "EXAMPLE" ], Contract.prompt_safe_receipt_metadata(launch).fetch("env_keys")
       refute_includes JSON.generate(Contract.prompt_safe_receipt_metadata(launch)), "private-value"
       [ dir, File.dirname(dir), File.join(dir, "control"), File.join(dir, "control/runtime"),
-       File.join(dir, "alias") ].each do |path|
+       File.join(dir, "alias"), File.join(dir, "missing") ].each do |path|
         assert_raises(Defect) { parse.call(launch.merge("writable_paths" => [ path ])) }
       end
+      regular_file = File.join(dir, "regular-file")
+      File.write(regular_file, "x")
+      assert_raises(Defect) { parse.call(launch.merge("writable_paths" => [ regular_file ])) }
       [ { "source_sha" => "b" * 40 }, { "port" => 5011 }, { "base_url" => "http://example.org:5010" },
-        { "surfaces" => %w[cli] } ].each do |invalid|
+        { "base_url" => "http://127.0.0.1:5011" }, { "surfaces" => %w[cli] } ].each do |invalid|
         assert_raises(Defect) { parse.call(launch.merge(invalid)) }
       end
+      assert_raises(Defect) do
+        Contract.launch!(JSON.generate(launch), source_sha: SHA, allocated_port: 5010, data_dir: dir, surfaces: %w[web])
+      end
+      assert_raises(Defect) { Contract.adapter!(dir, "bad\0path") }
       File.write(File.join(workspace, "lifecycle.json"), "{}")
       assert_raises(Defect) { parse.call(launch) }
     end

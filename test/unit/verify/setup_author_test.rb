@@ -72,6 +72,75 @@ class VerifySetupAuthorTest < Minitest::Test
     end
   end
 
+  def test_author_confinement_edge_cases_runtime_mounts_and_fallback_hooks
+    skip "Linux bubblewrap unavailable" unless sandbox_available?
+    with_author do |live, checkout, output, manifest, tmp|
+      # Non-linux guard fails closed.
+      original_platform = RUBY_PLATFORM
+      prev_verbose = $VERBOSE
+      begin
+        $VERBOSE = nil
+        Object.const_set(:RUBY_PLATFORM, "darwin")
+        assert_match(/Linux bubblewrap/, assert_raises(Hive::ConfigError) {
+          Hive::Verify::SetupAuthor.call(checkout:, output:, manifest:, config: {}, agent: "codex")
+        }.message)
+      ensure
+        Object.const_set(:RUBY_PLATFORM, original_platform)
+        $VERBOSE = prev_verbose
+      end
+
+      # Overlap with live checkout and overlap between checkout and output fail closed.
+      assert_match(/overlap the live checkout/, assert_raises(Hive::ConfigError) {
+        Hive::Verify::SetupAuthor.call(checkout: live, output:, manifest:, config: {}, agent: "codex")
+      }.message)
+      assert_match(/separate output directory/, assert_raises(Hive::ConfigError) {
+        Hive::Verify::SetupAuthor.call(checkout:, output: checkout, manifest:, config: {}, agent: "codex")
+      }.message)
+
+      # Hardlinked credential file fails unsafe credential check.
+      cred_dir = File.join(tmp, "cred")
+      Dir.mkdir(cred_dir)
+      cred = File.join(cred_dir, "auth.json")
+      File.write(cred, "{}")
+      File.link(cred, File.join(cred_dir, "hardlink.json"))
+      with_test_env("HIVE_CODEX_BIN" => nil, "CODEX_HOME" => cred_dir) do
+        assert_match(/unsafe verification author credential/, assert_raises(Hive::ConfigError) {
+          Hive::Verify::SetupAuthor.call(checkout:, output:, manifest:, config: { "agents" => { "codex" => { "bin" => "/usr/bin/true" } } }, agent: "codex")
+        }.message)
+      end
+
+      # Sibling codex-resources mount is added to sandbox prefix.
+      pkg = File.join(tmp, "codex-pkg")
+      FileUtils.mkdir_p(File.join(pkg, "bin"))
+      FileUtils.mkdir_p(File.join(pkg, "codex-resources"))
+      tool = File.join(pkg, "bin", "codex")
+      File.write(tool, "#!/bin/sh\ntest -d /author-runtime/codex-resources\n")
+      File.chmod(0o755, tool)
+      with_test_env("HIVE_CODEX_BIN" => nil, "CODEX_HOME" => File.join(tmp, "absent")) do
+        assert Hive::Verify::SetupAuthor.call(checkout:, output:, manifest:, config: { "agents" => { "codex" => { "bin" => tool } } }, agent: "codex")
+      end
+
+      # Agent without runtime_mounts / isolation_flags (grok) uses fallback empty arrays; unknown support fails closed.
+      grok_tool = File.join(tmp, "fake-grok")
+      File.write(grok_tool, "#!/bin/sh\nexit 0\n")
+      File.chmod(0o755, grok_tool)
+      with_test_env("HIVE_GROK_BIN" => nil, "GROK_HOME" => File.join(tmp, "absent-grok")) do
+        assert Hive::Verify::SetupAuthor.call(checkout:, output:, manifest:, config: { "agents" => { "grok" => { "bin" => grok_tool } } }, agent: "grok")
+      end
+
+      author = Hive::Verify::SetupAuthor.new(checkout, output, {}, "codex", manifest)
+      author.instance_variable_set(:@support, nil)
+      assert_match(/unknown credential layout/, assert_raises(Hive::ConfigError) { author.send(:install_credential, tmp) }.message)
+
+      # SystemCallError during confinement setup maps to ConfigError.
+      with_replaced_singleton_method(Dir, :mktmpdir, ->(*_) { raise Errno::EACCES, "denied" }) do
+        assert_match(/confinement unavailable/, assert_raises(Hive::ConfigError) {
+          Hive::Verify::SetupAuthor.call(checkout:, output:, manifest:, config: {}, agent: "codex")
+        }.message)
+      end
+    end
+  end
+
   private
 
   def sandbox_available?

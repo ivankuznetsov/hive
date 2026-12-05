@@ -163,7 +163,8 @@ module Hive
 
         # Keep the project's comments, ordering and formatting outside the
         # changed setting. The parsed result also covers flow-style YAML.
-        root = Psych.parse(content)&.root
+        parsed = Psych.parse(content)
+        root = parsed ? parsed.root : nil
         lines = content.lines
         node = root&.children&.each_slice(2)&.find { |key, _value| key.respond_to?(:value) && key.value == "verify" }
         new_field = YAML.dump({ "verify" => verify }).delete_prefix("---\n")

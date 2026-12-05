@@ -484,4 +484,98 @@ class BabysitterStateCorrelatorTest < Minitest::Test
       end
     end
   end
+
+  def test_close_safety_audit_fails_closed_on_symlinks_unreadable_dirs_and_corrupt_worktree
+    with_tmp_dir do |dir|
+      # 1. Missing stages dir is safe (untracked project)
+      audit_missing = Hive::Babysitter::StateCorrelator.new(project_entry(dir)).close_safety_audit("number" => 1)
+      assert audit_missing[:safe]
+
+      # 2. Regular non-directory file (.gitkeep) inside stages root is safe
+      stages_root = File.join(dir, ".hive-state", "stages")
+      FileUtils.mkdir_p(File.join(stages_root, "9-done"))
+      File.write(File.join(stages_root, ".gitkeep"), "")
+      File.write(File.join(stages_root, "9-done", ".gitkeep"), "")
+      audit_gitkeep = Hive::Babysitter::StateCorrelator.new(project_entry(dir)).close_safety_audit("number" => 1)
+      assert audit_gitkeep[:safe]
+
+      # 3. Symlinked task directory triggers state_unreadable
+      outside = File.join(dir, "outside")
+      FileUtils.mkdir_p(outside)
+      File.symlink(outside, File.join(stages_root, "9-done", "sym-task"))
+      audit_sym_task = Hive::Babysitter::StateCorrelator.new(project_entry(dir)).close_safety_audit("number" => 1)
+      refute audit_sym_task[:safe]
+      assert_equal "state_unreadable", audit_sym_task[:reason]
+      File.unlink(File.join(stages_root, "9-done", "sym-task"))
+
+      # 4. Symlinked stage directory triggers state_unreadable
+      File.symlink(outside, File.join(stages_root, "sym-stage"))
+      audit_sym_stage = Hive::Babysitter::StateCorrelator.new(project_entry(dir)).close_safety_audit("number" => 1)
+      refute audit_sym_stage[:safe]
+      assert_equal "state_unreadable", audit_sym_stage[:reason]
+      File.unlink(File.join(stages_root, "sym-stage"))
+
+      # 5. Symlinked stages root triggers state_unreadable
+      sym_proj = File.join(dir, "sym-proj")
+      FileUtils.mkdir_p(File.join(sym_proj, ".hive-state"))
+      File.symlink(outside, File.join(sym_proj, ".hive-state", "stages"))
+      audit_sym_root = Hive::Babysitter::StateCorrelator.new(project_entry(sym_proj)).close_safety_audit("number" => 1)
+      refute audit_sym_root[:safe]
+      assert_equal "state_unreadable", audit_sym_root[:reason]
+
+      # 6. Unreadable stages root / stage dir / lstat errors fail closed
+      c_unreadable_root = Hive::Babysitter::StateCorrelator.new(project_entry(dir))
+      audit_dir_err = with_replaced_singleton_method(Dir, :children, ->(_p) { raise Errno::EACCES, "denied" }) do
+        c_unreadable_root.close_safety_audit("number" => 1)
+      end
+      refute audit_dir_err[:safe]
+      assert_equal "state_unreadable", audit_dir_err[:reason]
+
+      # Stage children listing error
+      call_count = 0
+      real_children = Dir.method(:children)
+      c_stage_err = Hive::Babysitter::StateCorrelator.new(project_entry(dir))
+      audit_stage_err = with_replaced_singleton_method(Dir, :children, lambda { |path|
+        call_count += 1
+        call_count == 1 ? real_children.call(path) : raise(Errno::EACCES, "denied")
+      }) do
+        c_stage_err.close_safety_audit("number" => 1)
+      end
+      refute audit_stage_err[:safe]
+      assert_equal "state_unreadable", audit_stage_err[:reason]
+
+      # lstat SystemCallError on stages_root / symlink_or_dir_entry / task_branch_strict
+      c_lstat = Hive::Babysitter::StateCorrelator.new(project_entry(dir))
+      audit_lstat = with_replaced_singleton_method(File, :lstat, ->(_p) { raise Errno::EACCES, "denied" }) do
+        c_lstat.close_safety_audit("number" => 1)
+      end
+      refute audit_lstat[:safe]
+      assert_equal "state_unreadable", audit_lstat[:reason]
+      assert_equal true, c_lstat.send(:symlink_or_dir_entry?, File.join(dir, "missing-path"))
+
+      # 7. Corrupt/symlinked worktree.yml in a non-terminal task triggers ownership_unreadable
+      bad_wt_folder = create_task(dir, stage: "4-execute", slug: "bad-wt")
+      File.write(File.join(bad_wt_folder, "worktree.yml"), ": [broken\n")
+      audit_wt = Hive::Babysitter::StateCorrelator.new(project_entry(dir)).close_safety_audit("number" => 1)
+      refute audit_wt[:safe]
+      assert_equal "ownership_unreadable", audit_wt[:reason]
+
+      # lstat error on worktree.yml itself fails closed
+      c_wt_err = Hive::Babysitter::StateCorrelator.new(project_entry(dir))
+      branch, unreadable = with_replaced_singleton_method(File, :lstat, ->(_p) { raise Errno::EACCES, "denied" }) do
+        c_wt_err.send(:task_branch_strict, bad_wt_folder)
+      end
+      assert_nil branch
+      assert_equal true, unreadable
+      FileUtils.rm_rf(bad_wt_folder)
+
+      # 8. Matched unreadable task returns ownership_unreadable directly
+      corrupt_matched = create_task(dir, stage: "9-done", slug: "corrupt-done", pr_md: "---\n: [broken\n---\n", branch: "feat/x")
+      audit_matched_corrupt = Hive::Babysitter::StateCorrelator.new(project_entry(dir))
+        .close_safety_audit("number" => 99, "headRefName" => "feat/x")
+      refute audit_matched_corrupt[:safe]
+      assert_equal "ownership_unreadable", audit_matched_corrupt[:reason]
+      FileUtils.rm_rf(corrupt_matched)
+    end
+  end
 end

@@ -3,7 +3,7 @@ title: hive babysit
 type: command
 source: lib/hive/cli.rb, lib/hive/commands/babysit.rb, lib/hive/babysitter/git_policy.rb, lib/hive/babysitter/gh_policy.rb, lib/hive/babysitter/passthrough_runner.rb, bin/hive-babysitter-stub-git, bin/hive-babysitter-stub-gh.rb
 created: 2026-05-26
-updated: 2026-12-03
+updated: 2026-12-05
 tags: [command, babysitter, daemon, github, systemd, launchd]
 ---
 
@@ -114,6 +114,11 @@ babysitter:
     interval: 6h
     dry_run: true
     max_prs_per_sweep: 10
+    max_llm_evals_per_sweep: 3
+    llm_eval: false
+    agent: ~
+    budget_minutes: 5
+    budget_usd: 2
     post_comments: true
     post_ready_cards: false
     stale_days: 14
@@ -122,6 +127,11 @@ babysitter:
     sensitive_paths: [".github/workflows/release*.yml", ".github/actions/**", "packaging/**"]
     auto_close:
       enabled: false
+      allowed_verdicts: [SUPERSEDED]
+      proposal_wait_hours: 24
+      human_cooldown_hours: 72
+      never_close_authors: []
+      require_deterministic_proof: true
 
 models:
   babysitter:
@@ -135,7 +145,31 @@ models:
 
 `hive babysit sweep PROJECT [--dry-run] [--json]` runs one immediate deterministic sweep pass (`force: true`, bypassing `sweep.interval`) under `ProjectGuard` for the named registered project. When `babysitter.sweep.enabled: true` is configured, `ProjectTick` also runs the same `Hive::Babysitter::SweepPass` automatically after the repair loop whenever `babysitter.sweep.interval` (default `6h`) has elapsed in `.hive-state/babysitter/sweep-state.json`.
 
-Defaults are strictly fail-safe: `enabled: false`, `dry_run: true`, `llm_eval: false`, `post_ready_cards: false`, and `auto_close.enabled: false`. Each evaluated PR receives one deterministic verdict in precedence order (`UNSAFE_DEP` > `SUPERSEDED` > `NEEDS_REDESIGN` > `NEEDS_POLISH` > `STALE_WAIT` > `READY_TO_MERGE`) backed by read-only git checks (`git cherry`, `git merge-tree --write-tree`), workflow trigger/sensitive-path/bot supply-chain checks, and `.hive-state/` task correlation (`StateCorrelator`, including `hive task <slug>` recovery hints for stalled `6-review` tasks and fail-closed `borrowed_pr?` handling). Reports are written atomically to `.hive-state/babysitter/sweep-reports/pr-<n>.md`. When running live (`dry_run: false` without CLI `--dry-run`) and `post_comments: true`, `SweepPass` upserts a single viewer-owned `mode=sweep` visual status card via `CommentCard.render_sweep` + `GhOps.upsert_pr_comment` while respecting `post_ready_cards: false` (never creating a brand-new card for `READY_TO_MERGE`). Deterministic sweep mode never spawns an LLM and never closes PRs; `PrFixer` also suppresses `auto_rebase` on green-but-`BEHIND` PRs touching `sensitive_paths` or non-PR-triggered workflows (`skipped`/`unsafe_dep`).
+Defaults are strictly fail-safe: `enabled: false`, `dry_run: true`, `llm_eval: false`, `post_ready_cards: false`, and `auto_close.enabled: false`. Each evaluated PR receives one deterministic verdict in precedence order (`UNSAFE_DEP` > `SUPERSEDED` > `NEEDS_REDESIGN` > `NEEDS_POLISH` > `STALE_WAIT` > `READY_TO_MERGE`) backed by read-only git checks (`git cherry`, `git merge-tree --write-tree`), workflow trigger/sensitive-path/bot supply-chain checks, and `.hive-state/` task correlation (`StateCorrelator`, including `hive task <slug>` recovery hints for stalled `6-review` tasks and fail-closed `borrowed_pr?` handling). Reports are written atomically to `.hive-state/babysitter/sweep-reports/pr-<n>.md`. When running live (`dry_run: false` without CLI `--dry-run`) and `post_comments: true`, `SweepPass` upserts a single viewer-owned `mode=sweep` visual status card via `CommentCard.render_sweep` + `GhOps.upsert_pr_comment` while respecting `post_ready_cards: false` (never creating a brand-new card for `READY_TO_MERGE`). `PrFixer` also suppresses `auto_rebase` on green-but-`BEHIND` PRs touching `sensitive_paths` or non-PR-triggered workflows (`skipped`/`unsafe_dep`).
+
+### Optional Read-Only LLM Sweep Review (`SweepLlmEvaluator`)
+
+When `babysitter.sweep.llm_eval: true` is explicitly configured (bounded by `max_llm_evals_per_sweep`, default `3`), `SweepPass` invokes `Hive::Babysitter::SweepLlmEvaluator` after deterministic evaluation. The LLM boundary is **always** hermetic and read-only — even when `babysitter.sweep.dry_run: false`:
+
+- Unconditionally runs under `DryRunEnv.with_env` inside an isolated ephemeral sandbox directory (`0700`, `pin_git_config: false`, `isolate_environment: true`) with native `read-only` tool scoping where supported.
+- Protected by `Hive::ArtifactFirewall::AgentCustody` anchoring controller files, `sweep-state.json`, `events.jsonl`, `agent-limit-hold.json`, `config.yml`, `sweep-reports/pr-<n>.md`, and `sweep-input.json` (`permitted_writable_roots: []`). Any tampering is restored and rejects the LLM output.
+- Wraps all untrusted PR metadata/diff context in a per-spawn `user_supplied_tag` nonce and validates responses against a strict closed JSON schema (`schema_version: 1`, closed 6-verdict enum, no extra/duplicate keys).
+- Zero GitHub mutations occur in the LLM path; all GitHub actions stay in trusted Ruby (`GhOps`). LLM output can only raise verdict severity or add advisory evidence — it can never downgrade deterministic blockers (such as `UNSAFE_DEP`) or fabricate `deterministic_proof`.
+- Provider, quota, capacity, auth, model-unsupported, timeout, custody, and schema errors stay strictly local (`events.jsonl` `sweep-llm` events and logs, zero PR comments or labels) and fall back cleanly to the deterministic verdict.
+
+### 9-Gate Guarded Two-Phase Auto-Close (`SweepCloseGuard` & `GhOps.close_pr`)
+
+Auto-close is disabled by default (`auto_close.enabled: false`) and re-verifies all 9 mandatory gates live against GitHub and `.hive-state/` immediately before proposing or executing `gh pr close`:
+
+1. **Double opt-in:** `sweep.enabled == true`, `sweep.dry_run == false`, `babysitter.dry_run != true`, `auto_close.enabled == true`, no CLI `--dry-run`, and not `observe_only`.
+2. **Verdict allowlist:** verdict must be in `auto_close.allowed_verdicts` (default `["SUPERSEDED"]` only; `UNSAFE_DEP`, `NEEDS_POLISH`, and `READY_TO_MERGE` are never auto-closed).
+3. **Deterministic proof:** when `require_deterministic_proof: true` (default), requires a live-verified git (`git_ancestor` / `git_cherry` / `git_merge_tree` matching live `head_sha`) or `9-done` archive proof.
+4. **Two-phase proposal wait:** first sweep records a close proposal in `sweep-state.json` and publishes the proposal notice on the status card (fail-closed if card publish fails), then waits `proposal_wait_hours` (default `24h`) with both `headRefOid` and verdict unchanged before closing.
+5. **Human-activity cooldown:** checks live paginated PR commits, issue comments (excluding the babysitter's own status card), reviews, and inline review comments; any non-bot human activity within `human_cooldown_hours` (default `72h`) or after proposal creation cancels the proposal.
+6. **Label & author exemptions:** live checks against `babysitter.labels_ignore`, permanent `keep-open` / `babysitter/keep-open` labels, and `auto_close.never_close_authors`.
+7. **`.hive-state/` & `borrowed_pr?` protection:** fresh `StateCorrelator#close_safety_audit` aborts on any active/stalled/finalized pipeline task, `borrowed_pr?`, unreadable ownership/worktree metadata, or symlinked/unreadable `.hive-state/stages`.
+8. **Never deletes branch:** `GhOps.close_pr` strictly invokes `gh pr close <number>` and **never** passes `--delete-branch`, preserving 1-click GitHub Reopen revival.
+9. **In-place closure card & audit event:** updates the single status card in place to `⚫ Closed (<VERDICT>)` with exact commit/archive proof and emits a `sweep-close` event.
 
 ## PR Processing
 

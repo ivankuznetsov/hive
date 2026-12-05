@@ -123,6 +123,32 @@ module Hive
         @records ||= scan_stages
       end
 
+      # Fail-closed `.hive-state/` & `borrowed_pr?` audit for Gate 7 before
+      # auto-close proposal or execution. Aborts if `.hive-state/stages` exists
+      # and is symlinked/unreadable, if any matched task is active/finalized/
+      # stalled/borrowed/unreadable, or if any non-terminal task folder has
+      # unreadable ownership or worktree metadata (since it could own the PR).
+      def close_safety_audit(pr)
+        records
+        return { safe: false, reason: "state_unreadable", correlation: untracked_correlation } if @scan_unreadable
+
+        corr = correlate(pr)
+        if corr.tracked?
+          return { safe: false, reason: "ownership_unreadable", correlation: corr } if corr.ownership_unreadable
+          return { safe: false, reason: "borrowed_pr", correlation: corr } if corr.borrowed_pr?
+          return { safe: false, reason: "active_pipeline_task", correlation: corr } unless corr.status == :archived_done
+        end
+
+        unreadable_active = records.find do |record|
+          !record[:terminal] && (record[:ownership_unreadable] || record[:worktree_unreadable])
+        end
+        if unreadable_active
+          return { safe: false, reason: "ownership_unreadable", correlation: corr }
+        end
+
+        { safe: true, reason: nil, correlation: corr }
+      end
+
       private
 
       def hive_state_path
@@ -131,19 +157,43 @@ module Hive
       end
 
       def scan_stages
+        @scan_unreadable = false
         stages_root = File.join(hive_state_path, "stages")
+        return [] unless path_exists_lstat?(stages_root)
+
         confined_root = confined_root_dir(stages_root)
-        return [] unless confined_root
+        unless confined_root
+          @scan_unreadable = true
+          return []
+        end
 
         terminal_dirs = terminal_stage_dirs
         entries = []
-        safe_dir_children(confined_root).each do |stage_dir|
-          stage_path = File.join(confined_root, stage_dir)
-          next unless confined_directory?(stage_path, confined_root)
+        stage_names = list_dir_children_strict(confined_root)
+        unless stage_names
+          @scan_unreadable = true
+          return []
+        end
 
-          safe_dir_children(stage_path).each do |slug|
+        stage_names.each do |stage_dir|
+          stage_path = File.join(confined_root, stage_dir)
+          unless confined_directory?(stage_path, confined_root)
+            @scan_unreadable = true if symlink_or_dir_entry?(stage_path)
+            next
+          end
+
+          task_names = list_dir_children_strict(stage_path)
+          unless task_names
+            @scan_unreadable = true
+            next
+          end
+
+          task_names.each do |slug|
             task_folder = File.join(stage_path, slug)
-            next unless confined_directory?(task_folder, confined_root)
+            unless confined_directory?(task_folder, confined_root)
+              @scan_unreadable = true if symlink_or_dir_entry?(task_folder)
+              next
+            end
 
             entries << inspect_task_folder(
               stage: stage_dir,
@@ -156,6 +206,29 @@ module Hive
         entries
       end
 
+      def path_exists_lstat?(path)
+        File.lstat(path)
+        true
+      rescue Errno::ENOENT
+        false
+      rescue SystemCallError
+        @scan_unreadable = true
+        false
+      end
+
+      def symlink_or_dir_entry?(path)
+        stat = File.lstat(path)
+        stat.symlink? || stat.directory?
+      rescue SystemCallError
+        true
+      end
+
+      def list_dir_children_strict(dir)
+        Dir.children(dir).sort
+      rescue SystemCallError
+        nil
+      end
+
       def confined_root_dir(path)
         lstat = File.lstat(path)
         return nil unless lstat.directory? && !lstat.symlink?
@@ -163,12 +236,6 @@ module Hive
         File.realpath(path)
       rescue SystemCallError
         nil
-      end
-
-      def safe_dir_children(dir)
-        Dir.children(dir).sort
-      rescue SystemCallError
-        []
       end
 
       def confined_directory?(path, root)
@@ -215,7 +282,7 @@ module Hive
         pr_identity = parse_pr_url(safe_pr_fm["pr_url"])
         pr_url = canonical_url(safe_pr_fm["pr_url"], parsed: pr_identity)
         pr_number = positive_int(safe_pr_fm["pr_number"]) || pr_identity&.fetch("number")
-        branch = task_branch(folder)
+        branch, worktree_unreadable = task_branch_strict(folder)
 
         state_file = resolve_state_file(stage, folder)
         marker_state = state_file ? Hive::Markers.current(state_file) : Hive::Markers::State.new(name: :none, attrs: {}, raw: nil)
@@ -228,6 +295,7 @@ module Hive
           terminal: terminal,
           workflow: workflow,
           branch: branch,
+          worktree_unreadable: worktree_unreadable,
           pr_number: pr_number,
           pr_url: pr_url,
           pr_identity: pr_identity,
@@ -268,15 +336,24 @@ module Hive
         nil
       end
 
-      def task_branch(folder)
+      def task_branch_strict(folder)
         pointer_path = File.join(folder, "worktree.yml")
-        return nil unless confined_regular_file?(pointer_path, folder)
+        begin
+          File.lstat(pointer_path)
+        rescue Errno::ENOENT
+          return [ nil, false ]
+        rescue SystemCallError
+          return [ nil, true ]
+        end
+        return [ nil, true ] unless confined_regular_file?(pointer_path, folder)
 
         pointer = Hive::Worktree.read_pointer(folder)
-        branch = pointer && pointer["branch"].to_s.strip
-        branch.nil? || branch.empty? ? nil : branch
+        return [ nil, true ] unless pointer.is_a?(Hash)
+
+        branch = pointer["branch"].to_s.strip
+        [ branch.empty? ? nil : branch, false ]
       rescue StandardError
-        nil
+        [ nil, true ]
       end
 
       def resolve_state_file(stage, folder)

@@ -88,7 +88,7 @@ class BabysitterEventsTest < Minitest::Test
   def test_emit_accepts_sweep_actions_and_outcomes
     with_tmp_dir do |dir|
       project = project_entry(dir)
-      %w[sweep-eval sweep-card sweep-close-propose sweep-close].each do |action|
+      %w[sweep-eval sweep-llm sweep-card sweep-close-propose sweep-close].each do |action|
         record = Hive::Babysitter::Events.emit(project: project, pr: 42, action: action, outcome: "success")
         assert_equal action, record.fetch("action")
       end

@@ -728,4 +728,248 @@ class BabysitterGhOpsTest < Minitest::Test
     end
     refute called
   end
+
+  def test_close_pr_never_passes_delete_branch_and_honors_dry_run_and_errors
+    ok = Hive::Gh::CommandStatus.new(exitstatus: 0)
+    bad = Hive::Gh::CommandStatus.new(exitstatus: 1)
+
+    called = false
+    with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { called = true }) do
+      dry = Hive::Babysitter::GhOps.close_pr(repo_root: "/tmp/wt", pr_number: 42, cfg: {}, dry_run: true)
+      assert dry.success?
+      assert_includes dry.stdout, "dry-run"
+    end
+    refute called
+
+    captured = nil
+    with_replaced_singleton_method(Hive::Gh, :capture3, lambda { |*cmd, **kwargs|
+      captured = [ cmd, kwargs ]
+      [ "Closed #42", "", ok ]
+    }) do
+      res = Hive::Babysitter::GhOps.close_pr(repo_root: "/tmp/wt", pr_number: 42, cfg: {}, dry_run: false)
+      assert res.success?
+    end
+    assert_equal %w[gh pr close 42], captured.first
+    refute_includes captured.first, "--delete-branch"
+    refute_includes captured.first, "-d"
+    assert_equal "/tmp/wt", captured.last.fetch(:chdir)
+
+    with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ "", "forbidden", bad ] }) do
+      failed = Hive::Babysitter::GhOps.close_pr(repo_root: "/tmp/wt", pr_number: 42, cfg: {}, dry_run: false)
+      refute failed.success?
+      assert_equal "forbidden", failed.stderr
+    end
+
+    with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { raise Hive::GhError, "timeout" }) do
+      errored = Hive::Babysitter::GhOps.close_pr(repo_root: "/tmp/wt", pr_number: 42, cfg: {}, dry_run: false)
+      refute errored.success?
+      assert_equal "timeout", errored.stderr
+    end
+
+    invalid = Hive::Babysitter::GhOps.close_pr(repo_root: "/tmp/wt", pr_number: 0, cfg: {}, dry_run: false)
+    refute invalid.success?
+    assert_includes invalid.stderr, "pull request number"
+  end
+
+  def test_bot_account_and_pr_live_close_snapshot_classify_human_vs_bot_activity
+    assert Hive::Babysitter::GhOps.bot_account?("dependabot[bot]")
+    assert Hive::Babysitter::GhOps.bot_account?("app/renovate")
+    assert Hive::Babysitter::GhOps.bot_account?("custom-ci", user_type: "Bot")
+    refute Hive::Babysitter::GhOps.bot_account?("alice", user_type: "User")
+    refute Hive::Babysitter::GhOps.bot_account?("")
+
+    ok = Hive::Gh::CommandStatus.new(exitstatus: 0)
+    now = Time.utc(2026, 12, 5, 12, 0, 0)
+    repo_id = { "host" => "github.com", "repository" => "acme/demo" }
+    own_card = "<!-- hive-babysitter:status v=1 -->\ncard\n" \
+               "<!-- hive-babysitter:meta head=#{'a' * 40} verdict=SUPERSEDED mode=sweep content_hash=1234567890ab updated_at=2026-12-05T11:00:00Z -->"
+
+    pr_doc = {
+      "state" => "open",
+      "merged" => false,
+      "html_url" => "https://github.com/acme/demo/pull/42",
+      "created_at" => "2026-11-20T00:00:00Z",
+      "updated_at" => "2026-12-05T11:00:00Z",
+      "commits" => 2,
+      "user" => { "login" => "dependabot[bot]", "type" => "Bot" },
+      "head" => { "sha" => "a" * 40, "ref" => "dependabot/foo", "repo" => { "full_name" => "acme/demo" } },
+      "base" => { "ref" => "main", "repo" => { "full_name" => "acme/demo" } },
+      "labels" => [ { "name" => "dependencies" }, "  " ]
+    }
+    issue_comments = [
+      # Viewer's own babysitter card MUST NOT count as human activity
+      {
+        "id" => 100, "login" => "operator", "user_type" => "User",
+        "body" => own_card, "created_at" => "2026-12-04T00:00:00Z", "updated_at" => "2026-12-05T11:55:00Z"
+      },
+      # Bot comment excluded
+      {
+        "id" => 101, "login" => "codecov[bot]", "user_type" => "Bot",
+        "body" => "coverage", "created_at" => "2026-12-05T11:00:00Z", "updated_at" => "2026-12-05T11:00:00Z"
+      },
+      # Viewer's ordinary human comment DOES count!
+      {
+        "id" => 102, "login" => "operator", "user_type" => "User",
+        "body" => "Hold on, let me check this", "created_at" => "2026-12-01T10:00:00Z", "updated_at" => "2026-12-01T12:00:00Z"
+      }
+    ]
+    reviews = [
+      { "login" => "bot-reviewer", "user_type" => "Bot", "state" => "COMMENTED", "submitted_at" => "2026-12-05T11:00:00Z" },
+      { "login" => "bob", "user_type" => "User", "state" => "COMMENTED", "submitted_at" => "2026-12-02T08:00:00Z" },
+      { "login" => "carol", "user_type" => "User", "state" => "PENDING", "submitted_at" => nil }
+    ]
+    review_comments = [
+      { "login" => "dave", "user_type" => "User", "created_at" => "2026-12-01T15:00:00Z", "updated_at" => "2026-12-01T16:00:00Z" }
+    ]
+    commits = [
+      # Bot-authored + web-flow committer -> bot-only commit (excluded!)
+      {
+        "sha" => "1" * 40,
+        "author_login" => "dependabot[bot]", "author_type" => "Bot",
+        "committer_login" => "web-flow", "committer_type" => "User",
+        "authored_at" => "2026-12-05T10:00:00Z", "committed_at" => "2026-12-05T10:00:00Z"
+      },
+      # Bot-authored + empty committer -> bot-only commit (excluded!)
+      {
+        "sha" => "2" * 40,
+        "author_login" => "dependabot[bot]", "author_type" => "Bot",
+        "committer_login" => nil, "committer_type" => nil,
+        "authored_at" => "2026-12-05T09:00:00Z", "committed_at" => "2026-12-05T09:00:00Z"
+      },
+      # Unattributed commit -> fail-closed as human activity!
+      {
+        "sha" => "3" * 40,
+        "author_login" => nil, "author_type" => nil,
+        "committer_login" => "alice", "committer_type" => "User",
+        "authored_at" => "2026-11-30T00:00:00Z", "committed_at" => "2026-12-01T00:00:00Z"
+      }
+    ]
+
+    capture_stub = lambda do |*cmd, **_k|
+      endpoint = cmd.find { |token| token.start_with?("repos/") }
+      case endpoint
+      when "repos/acme/demo/pulls/42"
+        [ JSON.generate(pr_doc), "", ok ]
+      when "repos/acme/demo/issues/42/comments?per_page=100"
+        [ JSON.generate(issue_comments), "", ok ]
+      when "repos/acme/demo/pulls/42/reviews?per_page=100"
+        [ JSON.generate(reviews), "", ok ]
+      when "repos/acme/demo/pulls/42/comments?per_page=100"
+        [ JSON.generate(review_comments), "", ok ]
+      when "repos/acme/demo/pulls/42/commits?per_page=100"
+        [ JSON.generate(commits), "", ok ]
+      else
+        [ "operator\n", "", ok ]
+      end
+    end
+
+    snap = with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(_p, **_k) { repo_id }) do
+      with_replaced_singleton_method(Hive::Gh, :capture3, capture_stub) do
+        Hive::Babysitter::GhOps.pr_live_close_snapshot(repo_root: "/tmp/wt", pr_number: 42, cfg: {}, now: now)
+      end
+    end
+
+    assert_equal "OPEN", snap[:state]
+    assert_equal "a" * 40, snap[:head_sha]
+    assert_equal [ "dependencies" ], snap[:labels]
+    assert_equal false, snap[:is_cross_repository]
+    assert_equal false, snap[:commits_truncated]
+    assert_equal 100, snap[:existing_status_comment][:id]
+    assert_equal now, snap[:last_human_activity_at], "PENDING human review must register as active at now"
+    kinds = snap[:human_activities].map { |a| [ a[:kind], a[:actor] ] }
+    assert_includes kinds, [ :comment, "operator" ]
+    assert_includes kinds, [ :review, "bob" ]
+    assert_includes kinds, [ :review, "carol" ]
+    assert_includes kinds, [ :review_comment, "dave" ]
+    assert_includes kinds, [ :commit, "alice" ]
+    refute kinds.any? { |_k, actor| actor == "dependabot[bot]" || actor == "codecov[bot]" || actor == "bot-reviewer" }
+  end
+
+  def test_pr_live_close_snapshot_handles_merged_fork_and_fails_closed_on_malformed_responses
+    ok = Hive::Gh::CommandStatus.new(exitstatus: 0)
+    bad = Hive::Gh::CommandStatus.new(exitstatus: 1)
+    repo_id = { "host" => "github.com", "repository" => "acme/demo" }
+
+    # Merged PR + cross-repo (deleted fork head.repo nil) + human PR creation
+    merged_doc = {
+      "state" => "closed",
+      "merged" => true,
+      "created_at" => "2026-11-25T00:00:00Z",
+      "commits" => 5,
+      "user" => { "login" => "alice", "type" => "User" },
+      "head" => { "sha" => "b" * 40, "ref" => "feat/fork", "repo" => nil },
+      "base" => { "ref" => "main", "repo" => { "full_name" => "acme/demo" } },
+      "labels" => []
+    }
+    snap = with_replaced_singleton_method(Hive::Gh, :capture3, lambda { |*cmd, **_k|
+      endpoint = cmd.find { |token| token.start_with?("repos/") }
+      endpoint == "repos/acme/demo/pulls/7" ? [ JSON.generate(merged_doc), "", ok ] : [ "[]", "", ok ]
+    }) do
+      Hive::Babysitter::GhOps.pr_live_close_snapshot(
+        repo_root: "/tmp/wt", pr_number: 7, cfg: {}, viewer_login: "bot", identity: repo_id
+      )
+    end
+    assert_equal "MERGED", snap[:state]
+    assert_equal true, snap[:is_cross_repository]
+    assert_equal true, snap[:commits_truncated]
+    assert_equal Time.utc(2026, 11, 25, 0, 0, 0), snap[:last_human_activity_at]
+
+    # Fail-closed error cases
+    error_cases = [
+      [ ->(*_c, **_k) { [ "", "500 err", bad ] }, /gh api repos\/acme\/demo\/pulls\/7.*failed/ ],
+      [ ->(*_c, **_k) { [ "{bad-json", "", ok ] }, /invalid GitHub pull request response/ ],
+      [ ->(*_c, **_k) { [ "[]", "", ok ] }, /unexpected GitHub pull request response/ ],
+      [ ->(*_c, **_k) { [ JSON.generate("head" => { "sha" => "a" * 40 }), "", ok ] }, /missing state/ ],
+      [ ->(*_c, **_k) { [ JSON.generate("state" => "open", "head" => {}), "", ok ] }, /missing head sha/ ],
+      [ lambda { |*cmd, **_k|
+          endpoint = cmd.find { |token| token.start_with?("repos/") }
+          if endpoint == "repos/acme/demo/pulls/7"
+            [ JSON.generate(merged_doc.merge("created_at" => "")), "", ok ]
+          else
+            [ "[]", "", ok ]
+          end
+        }, /PR created_at timestamp: missing/ ],
+      [ lambda { |*cmd, **_k|
+          endpoint = cmd.find { |token| token.start_with?("repos/") }
+          if endpoint == "repos/acme/demo/pulls/7"
+            [ JSON.generate(merged_doc.merge("created_at" => "not-a-date")), "", ok ]
+          else
+            [ "[]", "", ok ]
+          end
+        }, /PR created_at timestamp/ ],
+      [ lambda { |*cmd, **_k|
+          endpoint = cmd.find { |token| token.start_with?("repos/") }
+          case endpoint
+          when "repos/acme/demo/pulls/7"
+            [ JSON.generate(merged_doc), "", ok ]
+          when "repos/acme/demo/issues/7/comments?per_page=100"
+            [ JSON.generate([ { "id" => 1, "login" => "alice", "user_type" => "User", "body" => "hi", "created_at" => nil, "updated_at" => nil } ]), "", ok ]
+          else
+            [ "[]", "", ok ]
+          end
+        }, /issue comment timestamp: missing/ ],
+      [ lambda { |*cmd, **_k|
+          endpoint = cmd.find { |token| token.start_with?("repos/") }
+          case endpoint
+          when "repos/acme/demo/pulls/7"
+            [ JSON.generate(merged_doc), "", ok ]
+          when "repos/acme/demo/issues/7/comments?per_page=100"
+            [ JSON.generate([ { "id" => 1, "login" => "alice", "user_type" => "User", "body" => "hi", "created_at" => "bad-ts" } ]), "", ok ]
+          else
+            [ "[]", "", ok ]
+          end
+        }, /issue comment timestamp/ ]
+    ]
+
+    error_cases.each do |stub, pattern|
+      err = assert_raises(Hive::GhError) do
+        with_replaced_singleton_method(Hive::Gh, :capture3, stub) do
+          Hive::Babysitter::GhOps.pr_live_close_snapshot(
+            repo_root: "/tmp/wt", pr_number: 7, cfg: {}, viewer_login: "bot", identity: repo_id
+          )
+        end
+      end
+      assert_match pattern, err.message
+    end
+  end
 end

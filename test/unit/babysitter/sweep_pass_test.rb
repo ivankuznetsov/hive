@@ -467,8 +467,244 @@ class BabysitterSweepPassTest < Minitest::Test
       assert_includes report_42, "Borrowed (`borrowed-slug`)"
       assert_includes report_42, "Missing required check(s)"
       assert_includes report_43, "Task `final-slug`"
-      assert_includes report_44, "Eligible verdict (auto-close disabled in deterministic sweep)."
+      assert_includes report_44, "Eligible verdict (auto-close disabled)."
       assert_includes report_45, "Truncated file list (1/200 inspected)"
+    end
+  end
+
+  def test_optional_llm_eval_caps_budget_merges_verdict_and_keeps_provider_errors_local
+    with_tmp_dir do |dir|
+      project = project_entry(dir)
+      prs = [ sample_pr(50), sample_pr(51), sample_pr(52) ]
+      make_status = method(:green_status)
+      llm_calls = []
+      upserts = []
+      labels_added = []
+
+      # PR 50: LLM upgrades READY_TO_MERGE -> UNSAFE_DEP
+      # PR 51: LLM hits provider quota (:limits_reached) -> stays strictly local, halts PR 52!
+      outcomes = [
+        Hive::Babysitter::SweepLlmEvaluator::Outcome.new(
+          status: :ok, verdict: "UNSAFE_DEP", confidence: "high",
+          headline: "Unsafe release script edit",
+          summary: "Modifies signing step without PR CI coverage.",
+          next_action: "Audit signing script manually.",
+          findings: [ "script/sign.sh changed" ],
+          provider: "claude",
+          skipped_commands: [ "[dry-run] gh pr close 50 skipped" ]
+        ),
+        Hive::Babysitter::SweepLlmEvaluator::Outcome.new(
+          status: :limits_reached, provider: "claude",
+          reason: "limits_reached", message: "You've hit your limit"
+        )
+      ]
+      logger_events = []
+      fake_logger = Struct.new(:events) do
+        def event(*args, **kwargs)
+          events << [ args, kwargs ]
+        end
+      end.new(logger_events)
+
+      live_cfg = cfg(
+        "enabled" => true,
+        "dry_run" => false,
+        "llm_eval" => true,
+        "max_llm_evals_per_sweep" => 3,
+        "post_comments" => true
+      )
+      ok_comment = Hive::Babysitter::GhOps::CommentResult.new(
+        success: true, action: :created, comment_id: 99, stdout: "{}", stderr: ""
+      )
+
+      fake_eval = lambda do |pr:, **_k|
+        llm_calls << pr["number"]
+        outcomes.shift
+      end
+
+      with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(_p, n, **_k) { make_status.call(n) }) do
+        with_replaced_singleton_method(Hive::Gh, :pr_changed_files, ->(_p, _n, **_k) { [ "lib/app.rb" ] }) do
+          with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(_p, **_k) { { "host" => "github.com", "repository" => "acme/demo" } }) do
+            with_replaced_singleton_method(Hive::Gh, :required_status_check_contexts, ->(**_k) { [] }) do
+              with_replaced_singleton_method(Hive::Babysitter::GhOps, :find_status_comment, ->(**_k) { nil }) do
+                with_replaced_singleton_method(Hive::Babysitter::GhOps, :upsert_pr_comment, ->(**k) { upserts << k; ok_comment }) do
+                  with_replaced_singleton_method(Hive::Babysitter::GhOps, :add_label, ->(*a, **_k) { labels_added << a }) do
+                    Hive::Babysitter::SweepLlmEvaluator.alias_method :__orig_evaluate_for_test, :evaluate
+                    Hive::Babysitter::SweepLlmEvaluator.define_method(:evaluate) { |**kw| fake_eval.call(**kw) }
+                    begin
+                      summary = Hive::Babysitter::SweepPass.run(
+                        project, live_cfg, open_prs: prs, logger: fake_logger, now: NOW
+                      )
+                      assert summary[:ran]
+                      assert_equal 3, summary[:evaluated]
+                      by_num = summary[:prs].to_h { |row| [ row[:number], row ] }
+                      assert_equal "UNSAFE_DEP", by_num[50][:verdict]
+                      assert_equal :ok, by_num[50][:llm_status]
+                      assert_equal "READY_TO_MERGE", by_num[51][:verdict]
+                      assert_equal :limits_reached, by_num[51][:llm_status]
+                      assert_equal "READY_TO_MERGE", by_num[52][:verdict]
+                      assert_nil by_num[52][:llm_status], "provider halt must stop further LLM calls in the tick"
+                    ensure
+                      Hive::Babysitter::SweepLlmEvaluator.alias_method :evaluate, :__orig_evaluate_for_test
+                      Hive::Babysitter::SweepLlmEvaluator.remove_method :__orig_evaluate_for_test
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+
+      assert_equal [ 50, 51 ], llm_calls
+      assert_empty labels_added, "LLM errors must never apply GitHub labels"
+      # Only PR 50 (UNSAFE_DEP) gets a sweep card; PR 51 (quota error + READY_TO_MERGE) gets ZERO comments!
+      assert_equal [ 50 ], upserts.map { |u| u[:pr_number] }
+      assert_includes upserts.first[:body], "UNSAFE_DEP"
+      assert_includes upserts.first[:body], "Blocked (`UNSAFE_DEP` is never auto-closed)."
+
+      llm_events = read_events(project).select { |e| e["action"] == "sweep-llm" }
+      assert_equal 2, llm_events.size
+      assert_equal "success", llm_events[0]["outcome"]
+      assert_equal 1, llm_events[0]["skipped_commands"]
+      assert_equal "limits_reached", llm_events[1]["outcome"]
+      assert_equal 1, logger_events.size
+    end
+  end
+
+  def test_emit_sweep_llm_event_maps_all_outcome_variants
+    with_tmp_dir do |dir|
+      project = project_entry(dir)
+      pass = Hive::Babysitter::SweepPass.new(project, cfg("enabled" => true), now: NOW)
+      started = Time.now
+
+      {
+        ok: "success",
+        limits_reached: "limits_reached",
+        provider_error: "provider_error",
+        held: "limits_reached",
+        model_unsupported: "model_unsupported",
+        timeout: "timeout",
+        budget_exhausted: "budget_exhausted",
+        shutdown: "shutdown",
+        tampered: "failure"
+      }.each do |status, expected_outcome|
+        outcome = Hive::Babysitter::SweepLlmEvaluator::Outcome.new(
+          status: status, provider: "claude", reason: status.to_s, message: "msg"
+        )
+        pass.send(:emit_sweep_llm_event, 77, outcome, started)
+        last = read_events(project).last
+        assert_equal "sweep-llm", last["action"]
+        assert_equal expected_outcome, last["outcome"]
+      end
+    end
+  end
+
+  def test_end_to_end_two_phase_auto_close_lifecycle_via_sweep_pass
+    with_tmp_dir do |dir|
+      project = project_entry(dir)
+      head_sha = format("%040x", 60)
+      pr = sample_pr(60, "headRefName" => "feat/done-60", "headRefOid" => head_sha)
+      done_folder = File.join(project.fetch("hive_state_path"), "stages", "9-done", "done-60")
+      FileUtils.mkdir_p(done_folder)
+      File.write(File.join(done_folder, "pr.md"), "---\npr_number: 60\n---\n")
+      File.write(File.join(done_folder, "closure.json"), JSON.generate("reason" => "already_delivered"))
+
+      auto_cfg = cfg(
+        "enabled" => true,
+        "dry_run" => false,
+        "post_comments" => true,
+        "auto_close" => { "enabled" => true, "proposal_wait_hours" => 24, "human_cooldown_hours" => 72 }
+      )
+      make_status = method(:green_status)
+      card_store = { body: nil }
+      closed_calls = []
+
+      snapshot_stub = lambda do |**_k|
+        {
+          number: 60, state: "OPEN", head_sha: head_sha, head_ref: "feat/done-60", base_ref: "main",
+          url: pr["url"], labels: [], author: "alice", author_type: "User", is_cross_repository: false,
+          viewer_login: "bot",
+          existing_status_comment: card_store[:body] ? { id: 500, login: "bot", body: card_store[:body], legacy: false } : nil,
+          human_activities: [], last_human_activity_at: NOW - 10 * 86_400, commits_truncated: false
+        }
+      end
+      upsert_stub = lambda do |body:, existing_comment: nil, **_k|
+        if existing_comment && Hive::Babysitter::CommentCard.same_state?(existing_comment[:body], body)
+          Hive::Babysitter::GhOps::CommentResult.new(success: true, action: :unchanged, comment_id: 500, stdout: "", stderr: "")
+        else
+          action = card_store[:body] ? :updated : :created
+          card_store[:body] = body
+          Hive::Babysitter::GhOps::CommentResult.new(success: true, action: action, comment_id: 500, stdout: "{}", stderr: "")
+        end
+      end
+      close_stub = lambda do |pr_number:, **_k|
+        closed_calls << pr_number
+        Hive::Gh::PushResult.new(success: true, stdout: "closed", stderr: "")
+      end
+
+      run_pass = lambda do |at|
+        with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(_p, n, **_k) { make_status.call(n) }) do
+          with_replaced_singleton_method(Hive::Gh, :pr_changed_files, ->(_p, _n, **_k) { [ "lib/app.rb" ] }) do
+            with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(_p, **_k) { { "host" => "github.com", "repository" => "acme/demo" } }) do
+              with_replaced_singleton_method(Hive::Gh, :required_status_check_contexts, ->(**_k) { [] }) do
+                with_replaced_singleton_method(Hive::Babysitter::GhOps, :pr_live_close_snapshot, snapshot_stub) do
+                  with_replaced_singleton_method(Hive::Babysitter::GhOps, :upsert_pr_comment, upsert_stub) do
+                    with_replaced_singleton_method(Hive::Babysitter::GhOps, :close_pr, close_stub) do
+                      Hive::Babysitter::SweepPass.run(project, auto_cfg, open_prs: [ pr ], force: true, now: at)
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+
+      # Tick 1 (T=0): proposes close, posts proposal card, persists close_proposal, zero closes
+      s1 = run_pass.call(NOW)
+      assert_equal :proposed, s1[:prs].first[:close_status]
+      assert_equal :created, s1[:prs].first[:comment_action]
+      assert_empty closed_calls
+      assert_includes card_store[:body], "Auto-close proposed (`SUPERSEDED`)"
+      state1 = JSON.parse(File.read(File.join(project.fetch("hive_state_path"), "babysitter", "sweep-state.json")))
+      assert_equal NOW.iso8601, state1.dig("prs", "60", "close_proposal", "proposed_at")
+
+      # Tick 2 (T+12h): still waiting -> :proposal_pending, card unchanged, zero closes
+      s2 = run_pass.call(NOW + 12 * 3600)
+      assert_equal :proposal_pending, s2[:prs].first[:close_status]
+      assert_equal :unchanged, s2[:prs].first[:comment_action]
+      assert_empty closed_calls
+
+      # Tick 3 (T+24h): executes close, updates card in place to ⚫ Closed (SUPERSEDED), writes closed card to report
+      s3 = run_pass.call(NOW + 24 * 3600)
+      assert_equal :closed, s3[:prs].first[:close_status]
+      assert_equal :updated, s3[:prs].first[:comment_action]
+      assert_equal [ 60 ], closed_calls
+      assert_includes card_store[:body], "\u26AB Closed (SUPERSEDED)"
+      assert_includes card_store[:body], "done-60"
+      report = File.read(File.join(project.fetch("hive_state_path"), "babysitter", "sweep-reports", "pr-60.md"))
+      assert_includes report, "\u26AB Closed (SUPERSEDED)"
+      state3 = JSON.parse(File.read(File.join(project.fetch("hive_state_path"), "babysitter", "sweep-state.json")))
+      assert_nil state3.dig("prs", "60", "close_proposal")
+
+      # Also cover proposal_card_failed branch inside SweepPass
+      fail_comment = Hive::Babysitter::GhOps::CommentResult.new(success: false, action: :failed, comment_id: nil, stdout: "", stderr: "502")
+      s_fail = with_replaced_singleton_method(Hive::Gh, :pr_status_rollup, ->(_p, n, **_k) { make_status.call(n) }) do
+        with_replaced_singleton_method(Hive::Gh, :pr_changed_files, ->(_p, _n, **_k) { [ "lib/app.rb" ] }) do
+          with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(_p, **_k) { { "host" => "github.com", "repository" => "acme/demo" } }) do
+            with_replaced_singleton_method(Hive::Gh, :required_status_check_contexts, ->(**_k) { [] }) do
+              with_replaced_singleton_method(Hive::Babysitter::GhOps, :pr_live_close_snapshot, snapshot_stub) do
+                with_replaced_singleton_method(Hive::Babysitter::GhOps, :upsert_pr_comment, ->(**_k) { fail_comment }) do
+                  Hive::Babysitter::SweepPass.run(project, auto_cfg, open_prs: [ pr ], force: true, now: NOW + 48 * 3600)
+                end
+              end
+            end
+          end
+        end
+      end
+      assert_equal :blocked, s_fail[:prs].first[:close_status]
+      assert_equal "proposal_card_failed", s_fail[:prs].first[:close_reason]
+      assert_equal :failed, s_fail[:prs].first[:comment_action]
     end
   end
 end

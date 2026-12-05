@@ -18,6 +18,7 @@ module Hive
         give-up
         dry_run
         sweep-eval
+        sweep-llm
         sweep-card
         sweep-close-propose
         sweep-close

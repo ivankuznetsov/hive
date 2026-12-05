@@ -3,8 +3,8 @@ title: 3-plan stage
 type: stage
 source: lib/hive/stages/plan.rb, lib/hive/plan_dependency_adoption.rb, templates/plan_prompt.md.erb
 created: 2026-04-25
-updated: 2026-10-30
-tags: [stage, plan, llm-wiki, ce-plan, critique, dependencies]
+updated: 2026-12-05
+tags: [stage, plan, llm-wiki, ce-plan, critique, dependencies, verify]
 ---
 
 **TLDR**: Agent reads `brainstorm.md`, runs Hive's configured wiki-first planning skill to generate a structured `plan.md`, and waits for human review/edits via `<!-- WAITING -->` until ready (`<!-- COMPLETE -->`). A readable built-in coding plan then enters the conditional [[modules/plan_review]] substate before execute: `skip`, `standard`, or `mandatory` policy evidence and a current resolution—not the marker alone—authorize `4-execute`. The default planner is agent-aware: Claude uses `/plan`, Codex uses `/llm-wiki:wiki-plan`, and Pi receives `/skill:wiki-plan` after profile formatting.
@@ -30,6 +30,25 @@ tags: [stage, plan, llm-wiki, ce-plan, critique, dependencies]
 2. If `plan.md` exists, integrate inline user feedback. End with `<!-- COMPLETE -->` only if no follow-up questions remain; otherwise `<!-- WAITING -->`.
 
 Agent must not modify any file other than `plan.md`. Must not execute code in the project (execution happens in 4-execute).
+
+### Project verification planning and `verify_opt_out` custody
+
+`templates/plan_prompt.md.erb` directs planners to inspect `.hive/verify/` when
+present, name concrete user actions plus observable read-back proof (and a
+baseline failure reproduction for bug fixes), and include creating or extending
+`.hive/verify/` in the same PR whenever a task either introduces a new uncovered
+runnable surface (`web`, `cli`, `api`, `worker`) OR introduces enforced runtime
+claims on an affected existing surface where `.hive/verify/` is absent or lacks
+that surface (respecting document-only tasks under `verify.mode: auto` and
+legacy policy under `verify.mode: disabled` or operator `verify_opt_out`).
+
+Operator-authored `verify_opt_out: "<non-empty reason>"` frontmatter in
+`idea.md` or `plan.md` is protected against agent tampering: `Stages::Plan`
+protects `idea.md` and restores pre-spawn `plan.md` bytes (or initial absence)
+if the planner injects, edits, or removes `verify_opt_out`, while
+`PlanReview::PlannerRevision#call` and `PlanReview::Orchestrator#promote_candidate!`
+enforce verbatim `verify_opt_out` preservation across plan revisions and
+promotion. See [[commands/verify]] and [[modules/protected_files]].
 
 Long plans are checkpointed directly in `plan.md`. Before launching the agent,
 Hive atomically seeds an empty or marker-only artifact with the five required
@@ -155,6 +174,7 @@ retries, or downgrades.
 
 ## Backlinks
 
-- [[stages/brainstorm]] · [[stages/execute]]
+- [[stages/brainstorm]] · [[stages/execute]] · [[stages/artifacts]]
+- [[commands/verify]] · [[modules/protected_files]]
 - [[modules/agent]] · [[modules/markers]] · [[modules/plan_review]]
 - [[state-model]]

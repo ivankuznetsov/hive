@@ -3,8 +3,8 @@ title: 4-execute stage
 type: stage
 source: lib/hive/stages/execute.rb, templates/execute_prompt.md.erb
 created: 2026-04-25
-updated: 2026-11-20
-tags: [stage, execute, worktree, plan-review]
+updated: 2026-12-05
+tags: [stage, execute, worktree, plan-review, verify]
 ---
 
 **TLDR**: Implementation-only since U9 (ADR-014). Entry from built-in coding plan first requires a current [[modules/plan_review]] resolution; raw movement into execute revalidates existing review evidence and writes a compatibility receipt only for a task with no review root. First implementation entry creates a feature worktree at `<worktree_root>/<slug>`, records its baseline HEAD in `worktree.yml`, spawns the implementation agent, captures its final message into `task.md`, and finalises with `EXECUTE_COMPLETE` only when the worktree stays on the task branch, descends from the baseline, has a new commit, and is clean. A reviewed `7-artifacts` implementation defect can also rearm the same owned worktree into execute with digest-bound reviewer feedback and protected evidence receipts. Clean no-change exits pause as `EXECUTE_WAITING reason=no_worktree_changes`; a rework whose reviewed-to-final repository diff is empty is a recoverable `ERROR`, never a fresh artifacts submission. Provider quota walls write `ERROR reason=limits_reached`; typed non-limit provider failures and agent-owned dirty progress also become recoverable errors. The daemon submits ordinary exact error generations to `RecoveryCoordinator` after the shared cooldown instead of hot-looping. The user `mv`s completed tasks to `6-review/` to enter the autonomous review loop. No PR review/iteration logic lives in 4-execute — that all moved to [[stages/review]].
@@ -19,12 +19,19 @@ base is allowed, as is existing task progress. The same checks still run after
 the agent exits. `hive run` retains its existing rebase policy, and review
 freshness is still checked by the plan-review transition guard before entry.
 
-Screenshots and other outcome capture remain best-effort, including when an
-older plan calls missing evidence mandatory. Implementers continue available
-checks and record the precise verification limitation in their final output.
-This does not waive product failures or unfinished implementation. Known
-technical pauses, including a clean no-change exit, display as execution repair
-rather than a presumed user question; see [[modules/execute_waiting_action]].
+When a plan or `7-artifacts` controller rework requires creating or updating
+`.hive/verify/` (`run`, fixtures/seeds, `SKILL.md`, `features/*.md`),
+`templates/execute_prompt.md.erb` instructs implementers to ship those adapter
+and journey updates inline in the same PR and drive the affected journey before
+finishing. When host capture prerequisites are genuinely absent during
+`4-execute`, implementers run available automated checks and record the exact
+verification limitation without waiving product failures or omitting planned
+`.hive/verify/` deliverables; final runtime proof enforcement happens fail-closed
+in [[stages/artifacts]] under `verify.mode: auto|required` (while
+`verify.mode: disabled` or operator `verify_opt_out` preserves legacy best-effort
+collection). Known technical pauses, including a clean no-change exit, display
+as execution repair rather than a presumed user question; see
+[[modules/execute_waiting_action]].
 
 Every mutating completion boundary reconciles exact HEAD/diff and durable
 attempt health, appends one authoritative observation batch, publishes its
@@ -116,7 +123,7 @@ consume another evidence generation or rework authorization.
 - **Budgets**: `cfg["budget_usd"]["execute_implementation"]` (100), `cfg["timeout_sec"]["execute_implementation"]` (2700).
 - **Log label**: `execute-impl`.
 - **Final message capture**: `Hive::Agent` records the last `result`, `item.completed agent_message`, `assistant` stream-json message, or plain stdout tail. After the implementer custody report closes cleanly, `Stages::Execute` writes that controller-owned output to `task.md` before the terminal marker so investigation work is not trapped only in raw logs. A nil spawn result is treated as no final message, leaving the state file unchanged so the normal implementation-failure path can classify and recover the attempt. Only structured final messages count as research-mode output; plain stdout/stderr progress is preserved but does not complete research mode.
-- Agent must commit each logical unit in the worktree and run lint/tests as it goes. Existing task-folder artifacts, including `task.md`, `plan.md`, and `worktree.yml`, are protected and read-only to the implementer; only an exact optional context-receipt `.json.next` slot supplied for the attempt may be created (ADR-013).
+- Agent must commit each logical unit in the worktree and run lint/tests as it goes. Existing task-folder artifacts, including `idea.md`, `task.md`, `plan.md`, and `worktree.yml`, are protected and read-only to the implementer (`Hive::Stages::Execute::PROTECTED_FILES` includes `idea.md` to protect operator-authored `verify_opt_out`); only an exact optional context-receipt `.json.next` slot supplied for the attempt may be created (ADR-013).
 - The firewall also protects the task journal/projection and every promoted
   `context-receipts` and `activity-operations` record. Because those immutable
   histories grow on retries, Execute partitions them into manifests of at most
@@ -141,7 +148,8 @@ consume another evidence generation or rework authorization.
 
 ## Backlinks
 
-- [[stages/plan]] · [[stages/open-pr]] · [[stages/review]]
+- [[stages/plan]] · [[stages/open-pr]] · [[stages/review]] · [[stages/artifacts]]
+- [[commands/verify]] · [[modules/protected_files]]
 - [[modules/worktree]] · [[modules/agent]] · [[modules/markers]] · [[modules/git_ops]] · [[modules/findings]] · [[modules/plan_review]]
 - [[commands/findings]] — list and toggle the `[x]` accepted-flag on findings this stage produces
 - [[state-model]] · [[decisions]]

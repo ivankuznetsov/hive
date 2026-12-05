@@ -4,7 +4,7 @@ type: module
 source: lib/hive/config.rb
 created: 2026-04-25
 updated: 2026-12-05
-tags: [config, yaml, validation, plan-review, opencode, daily-digest]
+tags: [config, yaml, validation, plan-review, opencode, daily-digest, verify]
 ---
 
 **TLDR**: Two YAML configs — global at `~/.config/hive/config.yml` (registered projects plus daemon, bot, daily digest, update, web, and Screenote base-url settings, including voice-transcription defaults; `HIVE_HOME/config.yml` when overridden) and per-project at `<project>/.hive-state/config.yml` (default branch, default workflow, worktree root, budgets, timeouts, **stage agents**, project-owned `models`, project/top-level and per-stage `permissions`, project-global `claude.permission_mode` plus `claude.model`/`claude.effort` pins, an optional project-owned artifact capture provider, review-stage roles, daemon enrollment, experimental babysitter enrollment, ordinary patrol, and scheduled architecture patrol). Project config root keys are strict: `Config.load(project_root)` rejects unsupported keys before merging defaults, while registered workflow stage names remain the sanctioned dynamic extension for stage overrides. Architecture-patrol discovery, issue review output, and automatic mutation remain separate settings. Fresh init enables issue output with discovery as the default review surface; config that omits `issue_filing.enabled` remains effect-free. `Config.load(project_root)` captures frozen raw field provenance for implementation-owning `agent`/`model`/`effort` keys before it **recursively** deep-merges project values onto `Config::DEFAULTS`, then runs `validate!`. Arrays are replaced wholesale, never per-element merged. Screenote OAuth tokens live outside YAML in `screenote.json`, created by `hive connect screenote`.
@@ -98,6 +98,39 @@ Named launch bindings are compared by effective identity. Credential-directory
 bindings are expanded and canonicalized, including symlink resolution when the
 target exists, so two symbolic aliases cannot silently share one billing
 context while claiming separate account concurrency and fallback.
+
+## Project verification (`verify:`)
+
+`verify:` is a validated top-level project config mapping (included in
+`Config::DEFAULTS` and `templates/project_config.yml.erb`):
+
+```yaml
+verify:
+  mode: auto              # auto | required | disabled (default: auto)
+  path: .hive/verify/run  # traversal-free project-relative path
+  launch_timeout_sec: 120 # integer 10..600 (default: 120)
+```
+
+- `mode: auto` (default) enforces `.hive/verify/` in `7-artifacts` whenever
+  inference emits runtime claims (`screenshot`, `video`, `terminal`) while
+  allowing `document`-only tasks without an adapter.
+- `mode: required` enforces `.hive/verify/` for every coding task.
+- `mode: disabled` skips adapter enforcement and preserves legacy capture and
+  best-effort `7-artifacts` completion.
+- Rollout applicability: current effective policy applies on the next
+  `7-artifacts` run with no rollout-cohort grandfathering. Individual tasks can
+  opt out only via operator-authored `verify_opt_out: "<non-empty reason>"`
+  YAML frontmatter in `idea.md` or `plan.md`.
+- `artifacts.evidence.producer.agent` stays defaulted to capture-capable
+  `codex`. `artifacts.capture.provider` remains supported as a legacy/superseded
+  media-capture mechanism (including alongside a valid verification adapter),
+  but does not waive missing-adapter enforcement under `auto`/`required`.
+- `review.browser_test` is soft-deprecated (defaults to `enabled: false`; when
+  enabled, `hive doctor` emits a non-failing deprecation warning).
+- **Downgrade limit:** Pre-upgrade Hive binaries enforce
+  `validate_project_top_level_keys!` and reject top-level `verify:` in
+  `.hive-state/config.yml` (and reject `hive-outcome-evidence-current.v2.json`
+  pointers). See [[commands/verify]] for the rollback/downgrade procedure.
 
 ## Outcome-evidence roles and project capture provider
 

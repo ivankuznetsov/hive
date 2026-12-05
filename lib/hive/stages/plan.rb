@@ -149,7 +149,7 @@ module Hive
           if changed || idea.report&.tampered?
             restored = Hive::ArtifactFirewall.validate_and_restore(plan, before)
             unless restored.valid? || restored.restored?
-              raise Hive::ProtectedFiles::RestoreError, restored.diagnostic
+              raise Hive::ArtifactFirewall::Error, restored.diagnostic
             end
             ensure_durable_checkpoint!(task)
             reason = changed ? "plan_opt_out_tampered" : "plan_tampered"

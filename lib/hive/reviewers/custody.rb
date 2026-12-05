@@ -57,7 +57,7 @@ module Hive
 
       def new_window(root, ctx)
         manifest = Hive::ArtifactFirewall::Manifest.new(
-          root: root, protected_anchors: Hive::ProtectedFiles::ORCHESTRATOR_OWNED + Hive::Stages::Review::UnrunHigh.anchors(ctx)
+          root: root, protected_anchors: Hive::ArtifactFirewall::ORCHESTRATOR_OWNED + Hive::Stages::Review::UnrunHigh.anchors(ctx)
         )
         Window.new(manifest, Hive::ArtifactFirewall.capture(manifest), 0, ConditionVariable.new, [])
       end

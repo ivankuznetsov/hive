@@ -26,6 +26,9 @@ module Hive
       module_function
 
       def call(ctx, outputs:, phase: :reviewers)
+        unless ctx&.respond_to?(:task_folder) && ctx.task_folder
+          raise Hive::ArtifactFirewall::CaptureError, "reviewer custody requires a task folder"
+        end
         root = File.realpath(ctx.task_folder)
         reviews = File.join(root, "reviews")
         FileUtils.mkdir_p(reviews)

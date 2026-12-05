@@ -460,6 +460,8 @@ reference.
  "execute" => {"agent" => "claude"},
  "conditions" => {"authority" => "markers", "stages" => {}},
  "open_pr" => {},
+ "verify" =>
+  {"mode" => "auto", "path" => ".hive/verify/run", "launch_timeout_sec" => 120},
  "artifacts" =>
   {"agent" => "claude",
    "evidence" =>
@@ -580,7 +582,9 @@ reference.
            "composer.json",
            "mix.exs"],
          "denied_paths" =>
-          [".git/**",
+          [".hive/verify/**",
+           ".hive/verify/**/*",
+           ".git/**",
            ".git/**/*",
            "bin/**",
            "bin/**/*",

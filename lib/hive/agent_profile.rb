@@ -294,9 +294,17 @@ module Hive
       else
         requested_effort
       end
+      effective_native_effort = effort_argument_builder ? native_effort : nil
+      support = Hive::AgentSupport.for(self)
+      cli_model = if pin_model && effective_native_effort &&
+                     support&.respond_to?(:model_for_effort)
+        support.model_for_effort(normalized_model, effective_native_effort)
+      else
+        normalized_model
+      end
       package_identity = @runtime_profile.identity_arguments(
-        model: normalized_model,
-        effort: effort_argument_builder ? native_effort : nil,
+        model: cli_model,
+        effort: effective_native_effort,
         pin_model: pin_model
       )
       native_arguments = Hive::ImplementationIdentity.validate_native_arguments(
@@ -388,13 +396,18 @@ module Hive
         )
       end
 
+      effort_arguments = []
+      effective_effort = append_routing_argument(
+        effort_arguments, @routed_effort_argument_builder, resolution.effort, "effort"
+      )
+      effective_effort = nil if effort_arguments.empty?
+
       native_arguments = []
       append_routing_argument(
-        native_arguments, @routed_model_argument_builder, resolution.model, "model"
+        native_arguments, @routed_model_argument_builder, resolution.model, "model",
+        effort: effective_effort
       )
-      append_routing_argument(
-        native_arguments, @routed_effort_argument_builder, resolution.effort, "effort"
-      )
+      native_arguments.concat(effort_arguments)
       native_arguments =
         Hive::ImplementationIdentity.validate_native_arguments(native_arguments)
       global_arguments =
@@ -658,11 +671,24 @@ module Hive
       }
     end
 
-    def append_routing_argument(arguments, builder, value, field)
+    def append_routing_argument(arguments, builder, value, field, effort: nil)
       return unless builder && !value.nil?
 
       normalized = normalize_routed_value(value, "effective routed #{field}")
-      arguments.concat(Array(builder.call(normalized)))
+      rendered =
+        if accepts_effort_keyword?(builder)
+          builder.call(normalized, effort: effort)
+        else
+          builder.call(normalized)
+        end
+      arguments.concat(Array(rendered))
+      normalized
+    end
+
+    def accepts_effort_keyword?(builder)
+      builder.respond_to?(:parameters) && builder.parameters.any? do |kind, name|
+        (%i[key keyreq].include?(kind) && name == :effort) || kind == :keyrest
+      end
     end
 
     def normalize_routed_value(value, path)

@@ -399,7 +399,13 @@ representation decision.
   `~/.gemini/config` (relocated only via `HOME`); settings and fallback OAuth
   token live under `~/.gemini/antigravity-cli/{settings.json,antigravity-oauth-token}`
   (checked via binary read). `default_model` normalizes Antigravity display
-  names (e.g. `Gemini 4 Neon (XHigh)`) to slug IDs. Min version `1.5.17`.
+  names (e.g. `Gemini 4 Neon (XHigh)`) to slug IDs, and `model_for_effort`
+  strips a conflicting trailing effort suffix (`-low`/`-medium`/`-high`/`-xhigh`/`-max`)
+  from `--model` when an explicit `--effort` differs (for example,
+  `gemini-4-neon-high` + `--effort medium` compiles `--model gemini-4-neon --effort medium`,
+  preventing `agy`'s invalid-model-selection conflict across routed stages and
+  `ImplementationIdentity::Resolver` downstream effort policies while keeping
+  matching tiers, effort-free launches, and non-tiered orchestrator IDs intact). Min version `1.5.17`.
   `:output_file_exists`. `Hive::AgentSupport::Agy::Skills` resolves flat skill
   ids across workspace `.agents/skills`, `.agent/skills`, workspace plugins,
   `~/.gemini/config/skills`, `~/.agents/skills`, and enabled

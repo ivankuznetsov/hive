@@ -74,7 +74,9 @@ module Hive
           "reason" => transport_reason(error, total_deadline: total_deadline),
           "error_class" => error.class.name
         }
-        logger.warn(JSON.generate(payload))
+        logger&.warn(JSON.generate(payload))
+      rescue StandardError
+        nil
       end
 
       def initialize(config:, logger:, http: Net::HTTP)

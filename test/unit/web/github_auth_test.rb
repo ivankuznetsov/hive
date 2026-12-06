@@ -341,6 +341,23 @@ class GithubAuthTest < Minitest::Test
     logger.warnings.each { |line| refute_includes line, SENTINEL_TOKEN }
   end
 
+  def test_raising_or_nil_logger_still_raises_normalized_error_with_nil_cause
+    raising_logger = Object.new
+    raising_logger.define_singleton_method(:warn) { |_msg| raise IOError, "log sink write failed" }
+
+    [ raising_logger, nil ].each do |logger|
+      auth = Hive::Web::GithubAuth.new(
+        config: { "github" => { "client_id" => "cid", "owner" => "octo" } },
+        http: RaisingHttp.new(OpenSSL::SSL::SSLError.new(SENTINEL_MESSAGE)),
+        logger: logger
+      )
+
+      error = assert_raises(Hive::Error) { auth.start_device_flow }
+      assert_equal Hive::Web::GithubAuth::TRANSPORT_ERROR_MESSAGE, error.message
+      assert_nil error.cause
+    end
+  end
+
   def test_non_transport_http_json_and_payload_errors_emit_no_transport_warning
     bad_status_logger = RecordingLogger.new
     bad_status_auth, = build_auth(

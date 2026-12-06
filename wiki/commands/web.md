@@ -347,7 +347,11 @@ guidance. Expiry of `GithubApi`'s own total request timer is signaled
 exclusively through its private `TotalDeadlineExceeded` class, retaining
 `reason: "deadline_exceeded"`, message
 `GitHub API request exceeded its total deadline`, and warning reason
-`total_deadline`.
+`total_deadline`. With the shipped defaults (`OPEN_TIMEOUT = 5`,
+`READ_TIMEOUT = 10`, `TOTAL_TIMEOUT = 10`), a response that stalls after
+connecting hits the total timer first and is reported as `deadline_exceeded`
+(`GitHub API request exceeded its total deadline`) rather than the shared
+connection guidance.
 
 Operators see that shared guidance on the 422 sign-in error page, in the inline
 error banner on the Projects/Repos page (`ReposController`), and in the task
@@ -366,7 +370,9 @@ with a fresh `ActiveSupport::Logger::SimpleFormatter` so warnings write one
 parseable JSON line to the configured log destination without mutating the
 active request logger's formatter or tag stack; non-request
 `Hive::CommandMaintenanceAuthority.github` owner checks pass a null logger.
-Each warning emitted by `Hive::Web::GithubAuth.warn_transport` contains only
+Warning emission in `Hive::Web::GithubAuth.warn_transport` is best-effort so a
+failing or `nil` logger cannot mask the typed error or re-attach the raw cause;
+each warning contains only
 four allowlisted keys—`event` (`github_transport_error`), literal `operation`
 (`github_device_authorization`, `github_device_grant_poll`,
 `github_user_lookup`, `github_api_repositories`, or

@@ -3,7 +3,7 @@ title: Generation-scoped task conditions
 type: module
 source: lib/hive/conditions/, lib/hive/task_journal.rb, lib/hive/task_projection.rb, lib/hive/task_projection/reader.rb
 created: 2026-07-17
-updated: 2026-11-09
+updated: 2026-12-06
 tags: [conditions, projection, journal, execute, migration, bounded-storage]
 ---
 
@@ -46,10 +46,16 @@ generation, and durable attempt before append. Legacy `Hive::Events.emit`
 remains separate fail-soft telemetry in `<task>/events.jsonl`.
 
 `Hive::TaskProjection::Reader` is a direct journal reader, not a store. It
-takes a shared lock, validates complete JSON lines, the hash chain, one task /
-workflow stream, and stable attempt bindings, then folds them in memory through
-`Hive::TaskProjection`. Routine scheduling reads cover the complete journal;
-only task-workspace presentation applies the 1 MiB / 2,000-event limits.
+takes a shared lock, streams complete JSON lines under hard safety bounds
+(64 MiB total, 256 KiB per line, and 250,000 lines, enforced incrementally
+across `read`, `read_routine`, and `read_bounded` as `JournalTooLarge`),
+validates the hash chain, one task / workflow stream, and stable attempt
+bindings, then folds them in memory through `Hive::TaskProjection`. Routine
+scheduling reads and default `read_bounded` operational callers (such as
+`ReviewBudget` and recovery) cover multi-MiB histories up to those hard reader
+ceilings; only callers passing explicit `TaskWorkspace::Limits` (task-workspace
+presentation) or tighter byte/event arguments apply the 1 MiB / 2,000-event
+presentation caps.
 Historical replay is self-contained: it performs no SQLite, git, GitHub, or
 subprocess lookup. The fold derives retry lineage from journal provenance, so
 causal order wins over wall-clock regression.

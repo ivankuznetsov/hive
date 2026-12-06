@@ -910,6 +910,78 @@ class ReviewBudgetTest < Minitest::Test
     end
   end
 
+  def test_review_budget_reads_multi_pass_journals_beyond_one_mib_and_fails_closed_on_hard_bounds
+    with_fixture do |budget, task|
+      journal_path = File.join(task.folder, Hive::TaskJournal::JOURNAL_BASENAME)
+      padding = "p" * 1_400
+      File.open(journal_path, "ab") do |file|
+        900.times do |index|
+          event = Hive::TaskJournal::Envelope.authoritative({
+            event_type: "activity_recorded",
+            task: { id: 42, slug: "example" },
+            workflow: "coding",
+            stage: "6-review",
+            attempt_id: "attempt-long",
+            task_generation: 0,
+            reason: "long_review_history",
+            occurred_at: NOW.iso8601,
+            provenance: { "source" => "test" },
+            payload: {
+              "activity_kind" => "review_observed",
+              "operation_id" => "review-long-#{index}",
+              "detail" => padding
+            }
+          })
+          file.write("#{JSON.generate(event)}\n")
+        end
+      end
+
+      assert_operator File.size(journal_path), :>, 1024 * 1024
+      snapshot = budget.observe
+      assert_equal "eligible", snapshot.state, snapshot.remediation
+      assert_match(/\A[0-9a-f]{64}\z/, snapshot.evidence_token)
+      receipt = record(budget, passes: 2)
+      assert_equal 2, receipt.fetch("amount")
+
+      # Hard single-line bound still fails closed.
+      File.binwrite(journal_path, "{\"pad\":\"#{'x' * (Hive::TaskProjection::Reader::MAX_LINE_BYTES + 1)}\"}\n")
+      oversized_line = budget.observe
+      assert_equal "refused", oversized_line.state
+      assert_equal "invalid_task_history", oversized_line.reason
+
+      # Hard journal ceiling still fails closed.
+      File.open(journal_path, "wb") do |file|
+        file.truncate(Hive::TaskProjection::Reader::MAX_JOURNAL_BYTES + 1)
+      end
+      oversized_file = budget.observe
+      assert_equal "refused", oversized_file.state
+      assert_equal "invalid_task_history", oversized_file.reason
+
+      # Symlinked journal still fails closed.
+      target = File.join(task.folder, "journal-target.jsonl")
+      File.write(target, "")
+      File.unlink(journal_path)
+      File.symlink(target, journal_path)
+      symlinked = budget.observe
+      assert_equal "refused", symlinked.state
+      assert_equal "invalid_task_history", symlinked.reason
+
+      # Exclusive writer lock still fails closed without blocking.
+      File.unlink(journal_path)
+      File.write(journal_path, "")
+      lock_path = File.join(task.folder, Hive::TaskJournal::LOCK_BASENAME)
+      File.write(lock_path, "")
+      lock = File.open(lock_path, File::RDWR)
+      lock.flock(File::LOCK_EX)
+      busy = budget.observe
+      assert_equal "refused", busy.state
+      assert_equal "invalid_task_history", busy.reason
+    ensure
+      lock&.flock(File::LOCK_UN)
+      lock&.close
+    end
+  end
+
   private
 
   def record(budget, passes: 1)

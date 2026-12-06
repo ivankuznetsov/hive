@@ -1,5 +1,6 @@
 require "test_helper"
 require "hive/task_projection/reader"
+require "hive/task_workspace/limits"
 require "weakref"
 
 class TaskProjectionReaderTest < Minitest::Test
@@ -92,14 +93,25 @@ class TaskProjectionReaderTest < Minitest::Test
     end
   end
 
-  def test_routine_read_folds_history_beyond_workspace_event_and_byte_limits
+  def test_default_and_routine_reads_fold_history_beyond_workspace_event_and_byte_limits
     with_tmp_dir do |dir|
       events = 2_001.times.map { |index| condition_event("event-#{index}") }
       write_journal(dir, events)
       reader = Hive::TaskProjection::Reader.new(task_folder: dir)
 
       assert_operator File.size(reader.journal_path), :>, 1024 * 1024
-      assert_equal "invalid", reader.read_bounded.state
+
+      workspace = reader.read_bounded(limits: Hive::TaskWorkspace::Limits.new)
+      assert_equal "invalid", workspace.state
+      assert workspace.truncated
+      assert_equal "Hive::TaskProjection::JournalTooLarge",
+                   workspace.diagnostics.first.dig("details", "error_class")
+
+      bounded = reader.read_bounded
+      assert bounded.current?
+      refute bounded.truncated
+      assert_equal 2_001, bounded.journal_records.size
+
       routine = reader.read_routine
       assert routine.current?
       assert_equal 2_001, routine.journal_record_count
@@ -349,6 +361,14 @@ class TaskProjectionReaderTest < Minitest::Test
 
       error = assert_raises(Hive::TaskProjection::InvalidJournal) { reader.read }
       assert_includes error.message, "different task"
+
+      matching_task = Struct.new(:slug, :id, :workflow).new("task", "42", workflow)
+      matched = Hive::TaskProjection::Reader.new(task_folder: dir, task: matching_task).read_routine
+      mismatched = Hive::TaskProjection::Reader.new(task_folder: dir, task: task).read_routine
+
+      assert matched.current?
+      assert_equal "invalid", mismatched.state
+      assert_includes mismatched.diagnostics.first.fetch("message"), "different task"
     end
   end
 
@@ -447,6 +467,148 @@ class TaskProjectionReaderTest < Minitest::Test
       ).read
 
       assert_equal "satisfied", projection.current_condition("AgentHealthy").fetch("state")
+    end
+  end
+
+  def test_reader_enforces_hard_journal_byte_ceiling_across_all_read_modes
+    with_tmp_dir do |dir|
+      path = File.join(dir, Hive::TaskJournal::JOURNAL_BASENAME)
+      max_bytes = Hive::TaskProjection::Reader::MAX_JOURNAL_BYTES
+      File.open(path, "wb") { |file| file.truncate(max_bytes + 1) }
+      reader = Hive::TaskProjection::Reader.new(task_folder: dir)
+
+      assert_raises(Hive::TaskProjection::JournalTooLarge) { reader.read }
+
+      bounded = reader.read_bounded
+      assert_equal "invalid", bounded.state
+      assert bounded.truncated
+      assert_equal "Hive::TaskProjection::JournalTooLarge",
+                   bounded.diagnostics.first.dig("details", "error_class")
+
+      clamped = reader.read_bounded(journal_suffix_max_bytes: max_bytes + 4096)
+      assert_equal "invalid", clamped.state
+      assert clamped.truncated
+      assert_equal "Hive::TaskProjection::JournalTooLarge",
+                   clamped.diagnostics.first.dig("details", "error_class")
+
+      routine = reader.read_routine
+      assert_equal "invalid", routine.state
+      assert routine.truncated
+      assert_equal "Hive::TaskProjection::JournalTooLarge",
+                   routine.diagnostics.first.dig("details", "error_class")
+    end
+  end
+
+  def test_reader_enforces_per_line_byte_bound_incrementally_without_reading_tail
+    with_tmp_dir do |dir|
+      path = File.join(dir, Hive::TaskJournal::JOURNAL_BASENAME)
+      max_line = Hive::TaskProjection::Reader::MAX_LINE_BYTES
+      oversized = "{\"pad\":\"#{'x' * (max_line + 1024)}\"}\n"
+      tail = "{\"pad\":\"#{'y' * (512 * 1024)}\"}\n"
+      File.binwrite(path, oversized + tail)
+      reader = Hive::TaskProjection::Reader.new(task_folder: dir)
+
+      error = assert_raises(Hive::TaskProjection::JournalTooLarge) { reader.read }
+      assert_includes error.message, "line 1 exceeds #{max_line} bytes"
+
+      bounded = reader.read_bounded
+      assert_equal "invalid", bounded.state
+      assert bounded.truncated
+      assert_equal "Hive::TaskProjection::JournalTooLarge",
+                   bounded.diagnostics.first.dig("details", "error_class")
+
+      routine = reader.read_routine
+      assert_equal "invalid", routine.state
+      assert routine.truncated
+      assert_equal "Hive::TaskProjection::JournalTooLarge",
+                   routine.diagnostics.first.dig("details", "error_class")
+
+      clamped = reader.read_bounded(max_line_bytes: max_line * 2)
+      assert_equal "invalid", clamped.state
+      assert clamped.truncated
+
+      # Verify incremental streaming stops near the line cap rather than reading the tail.
+      observed_pos = nil
+      File.open(path, "rb") do |io|
+        assert_raises(Hive::TaskProjection::JournalTooLarge) do
+          reader.send(:read_journal_stream, io)
+        end
+        observed_pos = io.pos
+      end
+      assert_operator observed_pos, :<, oversized.bytesize
+    end
+  end
+
+  def test_reader_accepts_exact_line_limit_and_rejects_one_byte_over
+    with_tmp_dir do |dir|
+      event = condition_event("event-exact")
+      encoded = JSON.generate(event)
+      File.binwrite(File.join(dir, Hive::TaskJournal::JOURNAL_BASENAME), "#{encoded}\n")
+      reader = Hive::TaskProjection::Reader.new(task_folder: dir)
+
+      exact = reader.read_bounded(max_line_bytes: encoded.bytesize)
+      assert exact.current?
+      refute exact.truncated
+
+      over = reader.read_bounded(max_line_bytes: encoded.bytesize - 1)
+      assert_equal "invalid", over.state
+      assert over.truncated
+      assert_equal "Hive::TaskProjection::JournalTooLarge",
+                   over.diagnostics.first.dig("details", "error_class")
+
+      # Final line without trailing newline is also bounded identically.
+      File.binwrite(File.join(dir, Hive::TaskJournal::JOURNAL_BASENAME), encoded)
+      exact_eof = reader.read_bounded(max_line_bytes: encoded.bytesize)
+      assert exact_eof.current?
+
+      over_eof = reader.read_bounded(max_line_bytes: encoded.bytesize - 1)
+      assert_equal "invalid", over_eof.state
+      assert over_eof.truncated
+    end
+  end
+
+  def test_reader_enforces_streaming_byte_bound_when_file_grows_past_stat_size
+    with_tmp_dir do |dir|
+      write_journal(dir, [ condition_event("event-1"), condition_event("event-2") ])
+      path = File.join(dir, Hive::TaskJournal::JOURNAL_BASENAME)
+      byte_limit = 128
+      reader = Hive::TaskProjection::Reader.new(task_folder: dir)
+
+      File.open(path, "rb") do |io|
+        underreported = Struct.new(:size).new(0)
+        io.define_singleton_method(:stat) { underreported }
+        error = assert_raises(Hive::TaskProjection::JournalTooLarge) do
+          reader.send(:read_journal_stream, io, byte_limit: byte_limit)
+        end
+        assert_includes error.message, "exceeds #{byte_limit} bytes"
+      end
+    end
+  end
+
+  def test_reader_enforces_hard_line_ceiling_against_blank_line_floods
+    with_tmp_dir do |dir|
+      max_lines = Hive::TaskProjection::Reader::MAX_JOURNAL_LINES
+      File.binwrite(File.join(dir, Hive::TaskJournal::JOURNAL_BASENAME), "\n" * (max_lines + 1))
+      reader = Hive::TaskProjection::Reader.new(task_folder: dir)
+
+      error = assert_raises(Hive::TaskProjection::JournalTooLarge) { reader.read }
+      assert_includes error.message, "exceeds #{max_lines} lines"
+
+      bounded = reader.read_bounded
+      assert_equal "invalid", bounded.state
+      assert bounded.truncated
+      assert_equal "Hive::TaskProjection::JournalTooLarge",
+                   bounded.diagnostics.first.dig("details", "error_class")
+    end
+  end
+
+  def test_bounded_read_rejects_non_positive_explicit_limits
+    with_tmp_dir do |dir|
+      reader = Hive::TaskProjection::Reader.new(task_folder: dir)
+
+      assert_raises(ArgumentError) { reader.read_bounded(journal_suffix_max_bytes: 0) }
+      assert_raises(ArgumentError) { reader.read_bounded(journal_event_limit: 0) }
+      assert_raises(ArgumentError) { reader.read_bounded(max_line_bytes: 0) }
     end
   end
 

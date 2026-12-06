@@ -2,7 +2,6 @@ require "digest"
 require "json"
 require "hive/task_journal"
 require "hive/task_projection"
-require "hive/task_workspace/limits"
 
 module Hive
   class TaskProjection
@@ -11,6 +10,10 @@ module Hive
     # protocol: the journal is the task-history authority and the projection is
     # disposable command output.
     class Reader
+      MAX_JOURNAL_BYTES = 64 * 1024 * 1024
+      MAX_LINE_BYTES = 256 * 1024
+      MAX_JOURNAL_LINES = 250_000
+      BLANK_LINE = /\A[ \t\r\n\f\v]*\z/
       ROUTINE_CACHE_MAX_ENTRIES = 512
       ROUTINE_CACHE_MAX_SOURCE_BYTES = 64 * 1024 * 1024
       ROUTINE_CACHE = {}
@@ -71,28 +74,53 @@ module Hive
 
       def read_routine(marker: nil) = bounded_replay(marker: marker, memoize: true)
 
-      def read_bounded(marker: nil, limits: Hive::TaskWorkspace::Limits.new,
-                       journal_suffix_max_bytes: nil, journal_event_limit: nil)
-        byte_limit = journal_suffix_max_bytes || limits.fetch(:journal_suffix_bytes)
-        event_limit = journal_event_limit || limits.fetch(:journal_events)
-        bounded_replay(marker: marker, byte_limit: byte_limit, event_limit: event_limit)
+      def read_bounded(marker: nil, limits: nil,
+                       journal_suffix_max_bytes: nil, journal_event_limit: nil,
+                       max_line_bytes: MAX_LINE_BYTES)
+        byte_limit = resolve_bounded_limit(
+          journal_suffix_max_bytes || limits&.fetch(:journal_suffix_bytes),
+          ceiling: MAX_JOURNAL_BYTES,
+          label: "journal byte limit"
+        )
+        requested_events = journal_event_limit || limits&.fetch(:journal_events)
+        event_limit = if requested_events.nil?
+          nil
+        else
+          resolve_bounded_limit(
+            requested_events,
+            ceiling: MAX_JOURNAL_LINES,
+            label: "journal event limit"
+          )
+        end
+        line_limit = resolve_bounded_limit(
+          max_line_bytes,
+          ceiling: MAX_LINE_BYTES,
+          label: "journal line limit"
+        )
+        bounded_replay(
+          marker: marker,
+          byte_limit: byte_limit,
+          event_limit: event_limit,
+          line_limit: line_limit
+        )
       end
 
       private
 
-      def bounded_replay(marker:, byte_limit: nil, event_limit: nil, memoize: false)
+      def bounded_replay(marker:, byte_limit: MAX_JOURNAL_BYTES, event_limit: nil,
+                         line_limit: MAX_LINE_BYTES, memoize: false)
         cached, cache_key, bytes = if memoize
           routine_snapshot(marker)
         else
-          [ nil, nil, journal_snapshot(limit: byte_limit, nonblock: true) ]
+          [ nil, nil, journal_snapshot(
+            byte_limit: byte_limit,
+            event_limit: event_limit,
+            line_limit: line_limit,
+            nonblock: true
+          ) ]
         end
         return cached if cached
 
-        records = non_empty_line_count(bytes)
-        if event_limit && records > event_limit
-          raise Hive::TaskProjection::JournalTooLarge,
-                "task journal has #{records} events (limit #{event_limit})"
-        end
         receipt = Hive::TaskProjection.replay_journal(bytes)
         result = read_result(
           routine: memoize,
@@ -156,10 +184,15 @@ module Hive
         )
       end
 
-      def non_empty_line_count(bytes) = bytes.each_line.count { |line| !line.strip.empty? }
-
-      def journal_snapshot(limit: nil, nonblock: false)
-        with_read_lock(nonblock: nonblock) { journal_bytes(limit: limit) }
+      def journal_snapshot(byte_limit: MAX_JOURNAL_BYTES, event_limit: nil,
+                           line_limit: MAX_LINE_BYTES, nonblock: false)
+        with_read_lock(nonblock: nonblock) do
+          journal_bytes(
+            byte_limit: byte_limit,
+            event_limit: event_limit,
+            line_limit: line_limit
+          )
+        end
       end
 
       def routine_snapshot(marker)
@@ -168,25 +201,93 @@ module Hive
           identity = journal ? file_identity(journal.stat) : [ :missing ].freeze
           cache_key = routine_cache_key(identity, marker)
           cached = routine_cache_fetch(cache_key)
-          [ cached, cache_key, cached ? nil : journal&.read.to_s ]
+          bytes = if cached
+            nil
+          elsif journal
+            read_journal_stream(journal)
+          else
+            "".b
+          end
+          [ cached, cache_key, bytes ]
         ensure
           journal&.close
         end
       end
 
-      def journal_bytes(limit: nil)
+      def journal_bytes(byte_limit: MAX_JOURNAL_BYTES, event_limit: nil,
+                        line_limit: MAX_LINE_BYTES)
         journal = open_regular(journal_path, "task journal", missing: true)
-        return "" unless journal
+        return "".b unless journal
 
-        stat = journal.stat
-        if limit && stat.size > limit
-          raise Hive::TaskProjection::JournalTooLarge,
-                "task journal is #{stat.size} bytes (limit #{limit})"
-        end
-
-        journal.read
+        read_journal_stream(
+          journal,
+          byte_limit: byte_limit,
+          event_limit: event_limit,
+          line_limit: line_limit
+        )
       ensure
         journal&.close
+      end
+
+      def read_journal_stream(journal, byte_limit: MAX_JOURNAL_BYTES, event_limit: nil,
+                              line_limit: MAX_LINE_BYTES, max_lines: MAX_JOURNAL_LINES)
+        stat = journal.stat
+        if stat.size > byte_limit
+          raise Hive::TaskProjection::JournalTooLarge,
+                "task journal is #{stat.size} bytes (limit #{byte_limit})"
+        end
+
+        journal.binmode
+        buffer = String.new(encoding: Encoding::BINARY)
+        total_bytes = 0
+        line_count = 0
+        record_count = 0
+
+        loop do
+          remaining = byte_limit - total_bytes
+          read_limit = [ line_limit, remaining ].min + 1
+          line = journal.gets("\n".b, read_limit)
+          break unless line
+
+          total_bytes += line.bytesize
+          if total_bytes > byte_limit
+            raise Hive::TaskProjection::JournalTooLarge,
+                  "task journal exceeds #{byte_limit} bytes"
+          end
+
+          line_count += 1
+          if line_count > max_lines
+            raise Hive::TaskProjection::JournalTooLarge,
+                  "task journal exceeds #{max_lines} lines"
+          end
+
+          line_bytes = line.end_with?("\n".b) ? line.bytesize - 1 : line.bytesize
+          if line_bytes > line_limit
+            raise Hive::TaskProjection::JournalTooLarge,
+                  "task journal line #{line_count} exceeds #{line_limit} bytes"
+          end
+
+          unless BLANK_LINE.match?(line)
+            record_count += 1
+            if event_limit && record_count > event_limit
+              raise Hive::TaskProjection::JournalTooLarge,
+                    "task journal has more than #{event_limit} events (limit #{event_limit})"
+            end
+          end
+
+          buffer << line
+        end
+
+        buffer
+      end
+
+      def resolve_bounded_limit(requested, ceiling:, label:)
+        return ceiling if requested.nil?
+
+        value = Integer(requested)
+        raise ArgumentError, "#{label} must be positive" unless value.positive?
+
+        [ value, ceiling ].min
       end
 
       def with_read_lock(nonblock: false)
@@ -324,7 +425,7 @@ module Hive
 
       def lock_path = File.join(task_folder, Hive::TaskJournal::LOCK_BASENAME)
 
-      private_constant :ROUTINE_CACHE, :ROUTINE_CACHE_MUTEX
+      private_constant :BLANK_LINE, :ROUTINE_CACHE, :ROUTINE_CACHE_MUTEX
     end
   end
 end

@@ -431,4 +431,28 @@ class ArtifactsProjectCommandSandboxTest < Minitest::Test
       assert_respond_to original_rename, :call
     end
   end
+
+  def test_endpoint_bridge_wrap_and_preflight_success_without_live_bwrap
+    Dir.mktmpdir("hive-project-command-sandbox-bridge") do |root|
+      source = File.join(root, "source")
+      FileUtils.mkdir_p(source)
+      sandbox_binary = File.join(root, "bwrap")
+      File.write(sandbox_binary, "#!/bin/sh\n")
+      File.chmod(0o755, sandbox_binary)
+
+      sandbox = Hive::Artifacts::ProjectCommandSandbox.new(
+        source_root: source, sandbox_binary: sandbox_binary,
+        loopback_endpoint_port: 8123
+      )
+      argv = sandbox.command_argv([ "/bin/true" ])
+      assert_includes argv, "8123"
+      assert_includes argv, Hive::Artifacts::EndpointBridge::FORWARDER_PATH
+
+      ok = { "status" => { "success" => true }, "stdout" => "terminal-ready\n", "stderr" => "" }
+      with_replaced_singleton_method(Hive::Web::ProjectCaptureProvider, :capture_command_with_custody, ->(**) { ok }) do
+        assert sandbox.preflight!
+      end
+      assert sandbox.close
+    end
+  end
 end

@@ -175,6 +175,57 @@ class VerifySetupProofTest < Minitest::Test
     end
   end
 
+  def test_portable_self_proof_runs_doctor_negative_probe_and_retains_proof_without_bwrap
+    with_proof_fixture do |options, _tmp|
+      # Cover both web (screenshot/video) and cli (terminal) surface handling without requiring host bwrap.
+      run_script = File.read(options[:checkout].path("run")).gsub('["cli"]', '["cli", "web"]')
+      options[:checkout].write("run", { "mode" => 0o755, "bytes" => Base64.strict_encode64(run_script) })
+      options[:descriptor]["files"]["run"]["sha256"] = Digest::SHA256.hexdigest(run_script)
+      options[:descriptor]["new_journeys"] = []
+      File.write(options[:manifest_path], JSON.generate(options[:descriptor]))
+
+      fake_toolkit = Object.new
+      closed_snapshots = nil
+      fake_toolkit.define_singleton_method(:prepare!) do |writable_root:, **_|
+        FileUtils.mkdir_p(writable_root)
+        { "terminal" => true }
+      end
+      fake_toolkit.define_singleton_method(:producer_runtime_policy) { nil }
+      fake_toolkit.define_singleton_method(:producer_permission_arguments) { [] }
+      fake_toolkit.define_singleton_method(:producer_add_dirs) { [] }
+      fake_toolkit.define_singleton_method(:launch_environment) { {} }
+      fake_toolkit.define_singleton_method(:drain_mailbox!) { true }
+      fake_toolkit.define_singleton_method(:verify_session_health!) { |_evidence| true }
+      fake_toolkit.define_singleton_method(:verify_captures!) { |_evidence| true }
+      fake_toolkit.define_singleton_method(:close) do |proof_snapshots: {}|
+        closed_snapshots = proof_snapshots
+        Hive::Verify::Runner.verify_proofs!(proof_snapshots)
+      end
+
+      stub_agent = lambda do |_request, cwd:, **_|
+        original = File.join(cwd, "proof.cast")
+        review = File.join(cwd, "proof.txt")
+        File.write(original, "{\"version\":2,\"width\":80,\"height\":24}\n[0.1,\"o\",\"saved answer\\n\"]\n")
+        File.write(review, "saved answer\n")
+        entry = {
+          "kind" => "terminal", "claims" => [ "journey" ], "summary" => "Read saved answer.",
+          "representations" => [
+            { "role" => "original", "media_type" => "application/x-asciinema+json", "path" => "capture/proof.cast" },
+            { "role" => "review", "media_type" => "text/plain", "path" => "capture/proof.txt" }
+          ]
+        }
+        JSON.generate(type: "item.completed", item: { type: "agent_message", text: JSON.generate(evidence: [ entry ]) }) + "\n"
+      end
+
+      with_replaced_singleton_method(Hive::Artifacts::CaptureToolkit, :new, ->(*_, **_) { fake_toolkit }) do
+        with_replaced_singleton_method(Hive::Verify::SetupAgent, :run, stub_agent) do
+          assert Hive::Verify::SetupProof.call(**options)
+        end
+      end
+      assert_equal 2, closed_snapshots.size
+    end
+  end
+
   private
 
   def live_capture_available?

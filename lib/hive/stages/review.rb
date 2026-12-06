@@ -3293,7 +3293,7 @@ module Hive
 
       def prepare_worktree_for_fix(task, cfg, worktree_path)
         status = worktree_status(worktree_path)
-        return status unless status == :dirty
+        return status if status.is_a?(Array)
 
         cleanup = Hive::Stages::CleanExit.run!(
           worktree_path: worktree_path,
@@ -3308,7 +3308,7 @@ module Hive
           :clean
         when :auto_committed
           emit_pre_fix_clean_exit_event(task, cleanup)
-          worktree_status(worktree_path)
+          strict_worktree_status(worktree_path)
         when :scope_violation, :safety_violation, :git_failed
           cleanup
         else
@@ -3316,6 +3316,13 @@ module Hive
         end
       rescue Hive::ConfigError => e
         { status: :git_failed, message: "invalid auto-commit config: #{e.message}" }
+      end
+
+      def strict_worktree_status(worktree_path)
+        status = Hive::Stages::CleanExit.porcelain_status(worktree_path)
+        return [ :status_failed, status[:message].to_s ] unless status[:status] == :ok
+
+        status[:entries].empty? ? :clean : :dirty
       end
 
       def mark_pre_fix_clean_exit_failure(task, result, pass)

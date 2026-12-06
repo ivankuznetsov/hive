@@ -42,15 +42,56 @@ module Hive
         auto_commit_scope_config(cfg)["enabled"] != false
       end
 
-      def staged_auto_commit_paths(worktree_path)
+      def staged_auto_commit_paths(worktree_path, strict_submodules: false)
+        argv = [ "git", "-C", worktree_path, "diff", "--cached", "--name-only", "--no-renames", "-z" ]
+        argv << "--ignore-submodules=none" if strict_submodules
         result = capture_git_with_timeout(
-          [ "git", "-C", worktree_path, "diff", "--cached", "--name-only", "--no-renames", "-z" ],
+          argv,
           label: "git diff --cached --name-only"
         )
         return { success: false, message: result[:message], timed_out: result[:timed_out] } unless result[:success]
 
-        { success: true, paths: result[:stdout].split("\0").reject(&:empty?) }
+        parse_nul_utf8_paths(result[:stdout], label: "git diff --cached --name-only")
       end
+
+      def parse_nul_utf8_paths(stdout, label:)
+        raw = stdout.to_s.b
+        return { success: true, paths: [] } if raw.empty?
+
+        unless raw.bytesize >= 2 && raw.end_with?("\0".b)
+          return {
+            success: false,
+            malformed: true,
+            message: "#{label} returned malformed NUL-delimited path data"
+          }
+        end
+
+        segments = raw.byteslice(0, raw.bytesize - 1).split("\0".b, -1)
+        paths = []
+        segments.each do |segment|
+          if segment.empty?
+            return {
+              success: false,
+              malformed: true,
+              message: "#{label} returned malformed NUL-delimited path data"
+            }
+          end
+
+          path = segment.dup.force_encoding(Encoding::UTF_8)
+          unless path.valid_encoding?
+            return {
+              success: false,
+              invalid_encoding: true,
+              message: "#{label} returned non-UTF-8 path data"
+            }
+          end
+
+          paths << path
+        end
+
+        { success: true, paths: paths }
+      end
+      private_class_method :parse_nul_utf8_paths
 
       # Bounded `Open3.capture3` for the auto-commit / clean-exit paths.
       # `git status`, `git add -A`, `git reset HEAD --`, `git diff

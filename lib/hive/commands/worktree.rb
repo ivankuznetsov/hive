@@ -203,6 +203,7 @@ module Hive
                 "refusing to discard paths not currently reported as residue: #{display_paths(unknown).join(', ')}"
         end
 
+        ensure_no_dirty_submodules!(worktree_path, requested)
         restore_paths!(worktree_path, requested)
         status_payload(task, worktree_path, action: "discard-residue").merge(
           "discarded_paths" => display_paths(requested)
@@ -236,6 +237,72 @@ module Hive
         marker.attrs["residue_paths"].to_s.split(",").map(&:strip)
       end
 
+      def ensure_no_dirty_submodules!(worktree_path, requested)
+        selected = requested.to_h { |path| [ path, true ] }
+        dirty_submodules = []
+
+        requested.each_slice(500) do |slice|
+          raw = git_capture(
+            worktree_path, "--no-optional-locks", "status", "--porcelain=v2", "-z",
+            "--no-show-stash", "--ignore-submodules=none", "--no-renames", "--untracked-files=all",
+            "--", *slice,
+            label: "git status --porcelain=v2"
+          )
+          dirty_submodules.concat(parse_dirty_submodules_v2_z(raw, selected))
+        end
+
+        dirty_submodules.uniq!
+        return if dirty_submodules.empty?
+
+        raise Hive::WorktreeError,
+              "refusing to discard residue because selected submodule(s) have nested edits " \
+              "(#{display_paths(dirty_submodules).join(', ')}); save or clean edits inside " \
+              "the submodule manually, then refresh status and retry"
+      end
+
+      def parse_dirty_submodules_v2_z(raw, selected)
+        binary = raw.to_s.b
+        return [] if binary.empty?
+
+        unless binary.bytesize >= 3 && binary.end_with?("\0".b)
+          raise Hive::WorktreeError, "git status returned malformed porcelain v2 data"
+        end
+
+        dirty = []
+        binary.byteslice(0, binary.bytesize - 1).split("\0".b, -1).each do |record|
+          kind = record.getbyte(0)
+          case kind
+          when 49, 117 # '1' (ordinary changed) or 'u' (unmerged)
+            field_count = kind == 49 ? 9 : 11
+            fields = record.split(/ /n, field_count)
+            unless record.getbyte(1) == 32 && fields.length == field_count
+              raise Hive::WorktreeError, "git status returned malformed porcelain v2 data"
+            end
+
+            sub = fields[2].dup.force_encoding(Encoding::UTF_8)
+            path = fields[field_count - 1].dup.force_encoding(Encoding::UTF_8)
+            unless sub.valid_encoding? && path.valid_encoding? && !path.empty? &&
+                   (sub == "N..." || sub.match?(/\AS[C.][M.][U.]\z/))
+              raise Hive::WorktreeError, "git status returned malformed porcelain v2 data"
+            end
+
+            if selected.key?(path) && sub.start_with?("S") && (sub[2] == "M" || sub[3] == "U")
+              dirty << path
+            end
+          when 63 # '?' (untracked)
+            unless record.bytesize >= 3 && record.getbyte(1) == 32
+              raise Hive::WorktreeError, "git status returned malformed porcelain v2 data"
+            end
+
+            path = record.byteslice(2..).dup.force_encoding(Encoding::UTF_8)
+            raise Hive::WorktreeError, "git status returned malformed porcelain v2 data" unless path.valid_encoding?
+          else
+            raise Hive::WorktreeError, "git status returned malformed porcelain v2 data"
+          end
+        end
+        dirty
+      end
+
       def restore_paths!(worktree_path, paths)
         head_paths = git_capture(
           worktree_path, "ls-tree", "-r", "--name-only", "-z", "HEAD",
@@ -245,7 +312,8 @@ module Hive
 
         unless tracked.empty?
           git_capture(
-            worktree_path, "restore", "--source=HEAD", "--staged", "--worktree", "--", *tracked,
+            worktree_path, "restore", "--no-recurse-submodules", "--source=HEAD",
+            "--staged", "--worktree", "--", *tracked,
             label: "git restore residue paths"
           )
         end
@@ -290,20 +358,29 @@ module Hive
       # silently on a read-only mount audited via operational inspection).
       def worktree_status(worktree_path)
         raw = git_capture(
-          worktree_path, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all",
-          "--no-renames",
+          worktree_path, "--no-optional-locks", "status", "--porcelain=v1", "-z",
+          "--untracked-files=all", "--no-renames", "--ignore-submodules=none",
           label: "git status --porcelain"
         )
-        entries = raw.split("\0").filter_map do |record|
-          next if record.empty?
+        binary = raw.to_s.b
+        return { "entries" => [] } if binary.empty?
+
+        unless binary.bytesize >= 5 && binary.end_with?("\0".b)
+          raise Hive::WorktreeError, "git status returned malformed porcelain data"
+        end
+
+        entries = binary.byteslice(0, binary.bytesize - 1).split("\0".b, -1).map do |record|
           unless record.bytesize >= 4 && record.getbyte(2) == 32
             raise Hive::WorktreeError, "git status returned malformed porcelain data"
           end
 
-          path = record.byteslice(3..).to_s.force_encoding(Encoding::UTF_8)
+          xy = record.byteslice(0, 2).dup.force_encoding(Encoding::UTF_8)
+          raise Hive::WorktreeError, "git status returned malformed porcelain data" unless xy.valid_encoding?
+
+          path = record.byteslice(3..).dup.force_encoding(Encoding::UTF_8)
           raise Hive::WorktreeError, "git status returned a non-UTF-8 path" unless path.valid_encoding?
 
-          { "status" => record.byteslice(0, 2), "path" => path }
+          { "status" => xy, "path" => path }
         end
         { "entries" => entries }
       end
@@ -323,10 +400,11 @@ module Hive
 
       def display_path(path)
         Hive::Events.clean_exit_paths([ path ]).fetch(0)
+          .gsub(Hive::Stages::CleanExit::C1_CONTROLS_PATTERN, "?")
       end
 
       def display_message(message)
-        Hive::SecretPatterns.redact(message.to_s)
+        Hive::Stages::CleanExit.sanitize_diagnostic_text(message)
       end
 
       def render_text(payload)

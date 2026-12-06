@@ -3,7 +3,7 @@ title: Hive::Worktree
 type: module
 source: lib/hive/worktree.rb, lib/hive/commands/worktree.rb, lib/hive/draft_pr_receipt.rb, lib/hive/agent_git_gate.rb, lib/hive/stages/agent_worktree.rb
 created: 2026-04-25
-updated: 2026-11-07
+updated: 2026-11-29
 tags: [worktree, git, pointer, dependencies, draft-pr, handoff]
 ---
 
@@ -243,10 +243,17 @@ surface bounds and redacts secret-shaped path text.
 
 `status` is a pure observation: task resolution, raw project config, the
 `worktree.yml` pointer, and read-only Git (`worktree list`, `branch
---show-current`, `rev-parse`, and `--no-optional-locks status`). It takes no
+--show-current`, `rev-parse`, and `--no-optional-locks status --porcelain=v1 -z
+--untracked-files=all --no-renames --ignore-submodules=none`). It takes no
 task lock, writes no marker, opens no runtime transaction, and never prunes.
 Plain `git status` opportunistically rewrites the index stat cache, which is
-why the porcelain read passes `--no-optional-locks` (for every subcommand).
+why the porcelain read passes `--no-optional-locks` (for every subcommand), and
+`--ignore-submodules=none` ensures projects using `.gitmodules` or local
+`submodule.<name>.ignore` settings to hide nested edits still show the dirty
+gitlink in operator status and block at stage exit. Raw NUL-delimited stdout is
+parsed as bytes before UTF-8 path validation; malformed records or non-UTF-8
+filenames fail closed through the existing pathless `Hive::WorktreeError`
+without embedding raw bytes.
 Because of that, `worktree status` is the second route eligible for the
 read-only [[commands/status]] operational-inspection fallback: on a
 procfs-confirmed read-only state root, startup's typed
@@ -282,15 +289,37 @@ same count and digest. Legacy comma-delimited markers remain supported.
 CleanExit keeps diagnostic paths separate from this recovery identity:
 secret-shaped filenames are redacted in the marker and forced into the
 owner-private sidecar, while signing, configuration, and Git failures retain
-the exact known-dirty path set for recovery. Git failure detail is redacted
-before it enters the durable marker, and full diagnostic paths are redacted
-before their display byte bound is applied so a detector match cannot be cut
-into a near-complete credential. The recovery-specific path validator accepts
-literal POSIX backslashes and whitespace bytes because every Git mutation uses
-`--literal-pathspecs`; it still rejects NUL, absolute paths, dot traversal, and
-platform path separators. Discard restores tracked paths from `HEAD` and cleans
-only the named untracked paths. Ordinary commit/discard mutation does not clear
-the marker: the returned `next_action` requires a fresh
+the exact known-dirty path set for recovery. For a mixed post-staging residue
+failure (for example an ordinary in-scope edit alongside a dirty tracked
+submodule), the CleanExit marker records only the blocking residue paths so
+committable ordinary edits stay out of marker-selected discard. Git failure
+detail, including any reset failure appended during unstage cleanup, is
+terminal-sanitized, secret-redacted, and bounded before it enters either the
+command error message or the durable marker, and full diagnostic paths are
+redacted before their display byte bound is applied so a detector match cannot
+be cut into a near-complete credential. The recovery-specific path validator
+accepts literal POSIX backslashes and whitespace bytes because every Git
+mutation uses `--literal-pathspecs`; it still rejects NUL, absolute paths, dot
+traversal, and platform path separators.
+
+Before any restore, reset, or clean runs, both `discard-residue` and `repair
+--strategy discard` inspect the entire literal selection with a bounded
+internal `git --no-optional-locks status --porcelain=v2 -z --no-show-stash
+--ignore-submodules=none --no-renames --untracked-files=all` read and check
+every selected gitlink's tracked (`M`) and untracked (`U`) submodule bits. If
+any selected submodule has nested edits (or if the inspection fails or returns
+malformed data), discard raises `Hive::WorktreeError` before mutating any path,
+leaves all ordinary edits and nested bytes intact, and emits no
+`discarded_paths` list. Tracked-path restores always pass
+`--no-recurse-submodules`, and untracked paths are cleaned only by exact name.
+To recover from dirty submodule residue (including repositories whose
+`.gitmodules` or local `submodule.<name>.ignore` config previously hid nested
+dirt): save desired work and clean the nested edits **inside the submodule**,
+confirm the intended gitlink pointer and any remaining ordinary edits with
+`hive worktree status`, refresh `hive status --operational --json`, and then
+invoke its generation-guarded `workflow.retry` (which re-evaluates ordinary
+edits through the usual commit checks). Ordinary commit/discard mutation does
+not clear the marker: the returned `next_action` always requires a fresh
 `hive status --operational --json`, followed by that snapshot's
 generation-guarded `workflow.retry` action.
 
@@ -363,7 +392,7 @@ All machine-readable status and repair results use `hive-worktree.v1`, with
 ## Tests
 
 - `test/unit/worktree_test.rb` — create attach-vs-new, dependency override stacking (incl. narrow-refspec and origin-ahead-of-local **and** local-ahead-of-origin placeholders), explicit remote-head fetching despite a same-named tag, stalled-transport process-group timeout, empty placeholder re-pointing, fail-closed preservation when the emptiness check errors, local-only prerequisite fallback, real-commit preservation, PR-head materialization/retry/failure handling, delete-failure errors, `local_branch_ref_exists?` blank-name guard, remove, exists?, pointer round-trip, prefix-validation rejection.
-- `test/unit/commands/worktree_test.rb` — exact status output, guarded commit/discard, secret refusal, marker preservation, and explicit repair strategy.
+- `test/unit/commands/worktree_test.rb` — exact status output (including `--ignore-submodules=none` and pathless `worktree_error` on real non-UTF-8 filenames), guarded commit/discard, pre-mutation refusal of dirty submodules across both discard entry points and both `submodule.recurse` modes, `--no-recurse-submodules` on tracked restores, secret/control-character diagnostic sanitization, marker preservation, and explicit repair strategy.
 - `test/unit/draft_pr_receipt_test.rb` — versioned initialization, exact and
   identity-only advanced-phase resume, duplicate/malformed/symlink rejection,
   root containment, and per-field contradictory-state rejection.

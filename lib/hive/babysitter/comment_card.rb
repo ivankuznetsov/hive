@@ -101,6 +101,86 @@ module Hive
         )
       end
 
+      def render_closed(pr:, verdict:, head_sha:, proof: nil, proposed_at: nil,
+                        proposal_wait_hours: 24, details_lines: [], now: Time.now.utc)
+        closed_verdict = sanitize_token(verdict.to_s.upcase, fallback: "SUPERSEDED")
+        base_ref = inline_code((pr && pr["baseRefName"]) || "main")
+        head_token = normalize_head(head_sha)
+        proof_summary = format_proof_summary(proof, base_ref: base_ref, head_sha: head_token)
+        wait_hours = proposal_wait_hours.to_i
+
+        summary = "Closed automatically as `#{closed_verdict}` after the #{wait_hours}h proposal wait " \
+                  "with zero intervening human activity. #{proof_summary}"
+
+        rows = [
+          [ "**Close verdict**", "`#{closed_verdict}`", "Closed automatically without deleting branch" ],
+          [ "**Commit proof**", proof_kind_label(proof), proof_summary ],
+          [ "**Branch**", "Preserved", "Head `#{short_head(head_token)}` retained for 1-click GitHub Reopen" ]
+        ]
+
+        evidence = format_proof_lines(proof, base_ref: base_ref, head_sha: head_token)
+        evidence << "**Proposal timestamp:** `#{inline_code(proposed_at)}`" unless proposed_at.to_s.strip.empty?
+        evidence << "**Closed at:** `#{now.utc.iso8601}`"
+        evidence << "**Branch deletion:** Never (`--delete-branch` is never passed)."
+        Array(details_lines).each do |line|
+          cleaned = line.to_s.strip
+          evidence << cleaned unless cleaned.empty?
+        end
+
+        render(
+          verdict: "CLOSED",
+          mode: "sweep",
+          headline: "Closed (#{closed_verdict})",
+          heading: "### \u26AB Closed (#{closed_verdict}) \u00b7 Hive Babysitter",
+          summary: summary,
+          rows: rows,
+          next_action: "No action required. The head branch was preserved; use GitHub's Reopen button to restore this PR in one click.",
+          head_sha: head_token,
+          details_summary: "Auto-close verification & commit proof",
+          details_body: evidence.map { |line| "- #{line}" }.join("\n"),
+          now: now
+        )
+      end
+
+      def proof_kind_label(proof)
+        return "Non-deterministic (policy-allowed)" unless proof.is_a?(Hash) && !proof[:kind].to_s.empty?
+
+        "`#{inline_code(proof[:kind])}`"
+      end
+
+      def format_proof_summary(proof, base_ref:, head_sha:)
+        return "Policy-allowed close on head `#{short_head(head_sha)}`." unless proof.is_a?(Hash)
+
+        case proof[:kind].to_s
+        when "hive_archive"
+          "Hive task `#{inline_code(proof[:slug])}` archived in `#{inline_code(proof[:stage])}` (`#{inline_code(proof[:reason])}`)."
+        when "git_ancestor"
+          "Head `#{short_head(proof[:head_commit])}` is an ancestor of `#{base_ref}` (`#{short_head(proof[:base_commit])}`)."
+        when "git_cherry"
+          "All #{proof[:matched_commits]} commit(s) from `#{short_head(proof[:head_commit])}` already on " \
+            "`#{base_ref}` (`#{short_head(proof[:base_commit])}`, tree `#{short_head(proof[:tree_oid])}`)."
+        when "git_merge_tree"
+          "Merging `#{short_head(proof[:head_commit])}` into `#{base_ref}` (`#{short_head(proof[:base_commit])}`) " \
+            "matched `#{base_ref}^{tree}` (`#{short_head(proof[:tree_oid])}`)."
+        else
+          "Verified on head `#{short_head(head_sha)}`."
+        end
+      end
+
+      def format_proof_lines(proof, base_ref:, head_sha:)
+        return [ "**Head commit:** `#{head_sha}` (no deterministic git/archive proof required by config)." ] unless proof.is_a?(Hash)
+
+        lines = [ "**Proof kind:** `#{inline_code(proof[:kind])}`" ]
+        lines << "**Head commit:** `#{normalize_head(proof[:head_commit] || head_sha)}`"
+        lines << "**Base commit (`#{base_ref}`):** `#{normalize_head(proof[:base_commit])}`" if proof[:base_commit]
+        lines << "**Merged tree OID:** `#{normalize_head(proof[:tree_oid])}`" if proof[:tree_oid]
+        lines << "**Matched commits (`git cherry`):** #{proof[:matched_commits]}" if proof[:matched_commits]
+        if proof[:kind].to_s == "hive_archive"
+          lines << "**Archive receipt:** `.hive-state/stages/#{inline_code(proof[:stage])}/#{inline_code(proof[:slug])}` (`#{inline_code(proof[:reason])}`)"
+        end
+        lines
+      end
+
       def render_repair_escalation(outcome:, result:, pr:, status:, context: nil,
                                    label_applied: true, budget_minutes: nil, now: Time.now.utc)
         head_sha = extract_head_sha(pr, status)
@@ -213,7 +293,7 @@ module Hive
 
       def render(verdict:, headline:, summary:, rows:, next_action:, head_sha:,
                  mode: "repair", details_summary: nil, details_body: nil, details_code: nil,
-                 now: Time.now.utc)
+                 heading: nil, now: Time.now.utc)
         utc = now.utc
         verdict_token = sanitize_token(verdict.to_s.upcase, fallback: "NEEDS_POLISH")
         mode_token = %w[repair sweep].include?(mode.to_s) ? mode.to_s : "repair"
@@ -224,6 +304,7 @@ module Hive
           icon: icon,
           verdict: verdict_token,
           headline: bounded_line(headline, MAX_FIELD_BYTES),
+          heading: heading && bounded_line(heading, MAX_FIELD_BYTES),
           summary: bounded_line(summary, MAX_FIELD_BYTES),
           rows: rows,
           next_action: bounded_line(next_action, MAX_FIELD_BYTES)
@@ -344,14 +425,15 @@ module Hive
         "...[truncated, #{elided} bytes elided]\n#{tail}"
       end
 
-      def build_core(icon:, verdict:, headline:, summary:, rows:, next_action:)
+      def build_core(icon:, verdict:, headline:, summary:, rows:, next_action:, heading: nil)
         table_lines = [ "| Signal | State | Detail |", "|---|---|---|" ]
         Array(rows).each do |signal, state, detail|
           table_lines << "| #{table_cell(signal)} | #{table_cell(state)} | #{table_cell(detail)} |"
         end
 
+        header_line = heading || "### #{icon} Hive Babysitter \u00b7 `#{verdict}` \u2014 #{headline}"
         [
-          "### #{icon} Hive Babysitter \u00b7 `#{verdict}` \u2014 #{headline}",
+          header_line,
           "> #{summary}",
           table_lines.join("\n"),
           "**Next action:** #{next_action}"

@@ -395,4 +395,76 @@ class BabysitterCommentCardTest < Minitest::Test
     )
     refute_includes no_details, "<details>"
   end
+
+  def test_render_closed_formats_heading_and_all_commit_and_archive_proof_variants
+    now = Time.utc(2026, 12, 5, 12, 0, 0)
+    pr = { "baseRefName" => "main", "headRefOid" => HEAD_SHA }
+    base_sha = "b" * 40
+    tree_oid = "c" * 40
+
+    cherry = Hive::Babysitter::CommentCard.render_closed(
+      pr: pr,
+      verdict: "SUPERSEDED",
+      head_sha: HEAD_SHA,
+      proof: { kind: "git_cherry", head_commit: HEAD_SHA, base_commit: base_sha, matched_commits: 3, tree_oid: tree_oid },
+      proposed_at: "2026-12-04T12:00:00Z",
+      details_lines: [ "**Extra:** verified live", "  " ],
+      now: now
+    )
+    assert Hive::Babysitter::CommentCard.babysitter_card?(cherry)
+    assert_includes cherry, "### \u26AB Closed (SUPERSEDED) \u00b7 Hive Babysitter"
+    assert_includes cherry, HEAD_SHA
+    assert_includes cherry, base_sha
+    assert_includes cherry, tree_oid
+    assert_includes cherry, "3 commit(s)"
+    assert_includes cherry, "--delete-branch"
+    meta = Hive::Babysitter::CommentCard.parse_meta(cherry)
+    assert_equal "CLOSED", meta.fetch("verdict")
+    assert_equal "sweep", meta.fetch("mode")
+    assert_equal HEAD_SHA, meta.fetch("head")
+
+    # Zero-churn same_state? check holds across timestamps
+    cherry_later = Hive::Babysitter::CommentCard.render_closed(
+      pr: pr,
+      verdict: "SUPERSEDED",
+      head_sha: HEAD_SHA,
+      proof: { kind: "git_cherry", head_commit: HEAD_SHA, base_commit: base_sha, matched_commits: 3, tree_oid: tree_oid },
+      proposed_at: "2026-12-04T12:00:00Z",
+      details_lines: [ "**Extra:** verified live" ],
+      now: now + 60
+    )
+    refute Hive::Babysitter::CommentCard.same_state?(cherry, cherry_later), "Closed-at timestamp inside details changes content_hash when re-closed"
+
+    ancestor = Hive::Babysitter::CommentCard.render_closed(
+      pr: pr, verdict: "SUPERSEDED", head_sha: HEAD_SHA,
+      proof: { kind: "git_ancestor", head_commit: HEAD_SHA, base_commit: base_sha }, now: now
+    )
+    assert_includes ancestor, "ancestor of `main`"
+
+    merge_tree = Hive::Babysitter::CommentCard.render_closed(
+      pr: pr, verdict: "SUPERSEDED", head_sha: HEAD_SHA,
+      proof: { kind: "git_merge_tree", head_commit: HEAD_SHA, base_commit: base_sha, tree_oid: tree_oid }, now: now
+    )
+    assert_includes merge_tree, "matched `main^{tree}`"
+
+    archive = Hive::Babysitter::CommentCard.render_closed(
+      pr: pr, verdict: "SUPERSEDED", head_sha: HEAD_SHA,
+      proof: { kind: "hive_archive", stage: "9-done", slug: "done-task", reason: "already_delivered" }, now: now
+    )
+    assert_includes archive, "done-task"
+    assert_includes archive, "already_delivered"
+
+    other_proof = Hive::Babysitter::CommentCard.render_closed(
+      pr: pr, verdict: "SUPERSEDED", head_sha: HEAD_SHA,
+      proof: { kind: "custom_proof" }, now: now
+    )
+    assert_includes other_proof, "Verified on head"
+
+    no_proof = Hive::Babysitter::CommentCard.render_closed(
+      pr: pr, verdict: "STALE_WAIT", head_sha: HEAD_SHA, proof: nil, proposal_wait_hours: 48, now: now
+    )
+    assert_includes no_proof, "### \u26AB Closed (STALE_WAIT) \u00b7 Hive Babysitter"
+    assert_includes no_proof, "after the 48h proposal wait"
+    assert_includes no_proof, "Non-deterministic (policy-allowed)"
+  end
 end

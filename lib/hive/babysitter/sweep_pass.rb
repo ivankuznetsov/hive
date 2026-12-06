@@ -7,7 +7,9 @@ require "hive/babysitter/events"
 require "hive/babysitter/gh_ops"
 require "hive/babysitter/interval"
 require "hive/babysitter/state_correlator"
+require "hive/babysitter/sweep_close_guard"
 require "hive/babysitter/sweep_evaluator"
+require "hive/babysitter/sweep_llm_evaluator"
 require "hive/config"
 require "hive/gh"
 require "hive/secret_patterns"
@@ -15,11 +17,11 @@ require "hive/secret_patterns"
 module Hive
   module Babysitter
     # Low-frequency, conservative PR sweep pass. Evaluates open PRs using
-    # deterministic `SweepEvaluator` + `StateCorrelator`, writes atomic durable
-    # local reports and state, and (only when live + `post_comments: true`)
-    # upserts a single visual status card via `CommentCard` + `GhOps`.
-    #
-    # PR 2 intentionally performs ZERO PR closes and ZERO LLM invocations.
+    # deterministic `SweepEvaluator` + `StateCorrelator`, optional hermetic
+    # read-only `SweepLlmEvaluator` (only when `babysitter.sweep.llm_eval: true`),
+    # atomic durable local reports and state, single visual status cards via
+    # `CommentCard` + `GhOps`, and 9-gate guarded two-phase auto-close via
+    # `SweepCloseGuard` (only under double opt-in).
     class SweepPass
       STATE_FILE = "sweep-state.json".freeze
       REPORTS_DIR = "sweep-reports".freeze
@@ -41,7 +43,8 @@ module Hive
           Hive::Config.deep_dup(default_sweep_cfg),
           @cfg.dig("babysitter", "sweep") || {}
         )
-        @effective_dry_run = dry_run || (@cfg.dig("babysitter", "dry_run") == true) || (@sweep_cfg["dry_run"] != false)
+        @cli_dry_run = dry_run == true
+        @effective_dry_run = @cli_dry_run || (@cfg.dig("babysitter", "dry_run") == true) || (@sweep_cfg["dry_run"] != false)
         @logger = logger
         @open_prs = open_prs
         @viewer_cache = viewer_cache || {}
@@ -75,8 +78,27 @@ module Hive
           now: @now,
           identity: repository_identity
         )
+        llm_evaluator = if @sweep_cfg["llm_eval"] == true
+          SweepLlmEvaluator.new(
+            project_entry: @project_entry,
+            cfg: @cfg,
+            now: @now,
+            logger: @logger
+          )
+        end
+        close_guard = SweepCloseGuard.new(
+          project_entry: @project_entry,
+          cfg: @cfg,
+          cli_dry_run: @cli_dry_run,
+          observe_only: @observe_only,
+          identity: repository_identity,
+          viewer_cache: @viewer_cache,
+          now: @now,
+          logger: @logger
+        )
 
         required_checks_cache = {}
+        llm_tracker = { used: 0, limit: @sweep_cfg["max_llm_evals_per_sweep"].to_i, halted: false }
         entries = []
         counts = Hash.new(0)
         interrupted = false
@@ -91,6 +113,9 @@ module Hive
             pr,
             correlator: correlator,
             evaluator: evaluator,
+            llm_evaluator: llm_evaluator,
+            llm_tracker: llm_tracker,
+            close_guard: close_guard,
             required_checks_cache: required_checks_cache,
             state: state
           )
@@ -186,7 +211,8 @@ module Hive
         ordered.first(limit)
       end
 
-      def process_pr(pr, correlator:, evaluator:, required_checks_cache:, state:)
+      def process_pr(pr, correlator:, evaluator:, llm_evaluator:, llm_tracker:,
+                     close_guard:, required_checks_cache:, state:)
         started = Time.now
         num = pr.fetch("number").to_i
         status = @status_by_pr[num] || Hive::Gh.pr_status_rollup(@repo_root, num, cfg: @cfg)
@@ -203,7 +229,38 @@ module Hive
           required_checks: required_checks
         )
 
-        card_body = render_sweep_card(pr: pr, result: result)
+        llm_outcome = run_optional_llm_eval(
+          pr: pr,
+          status: status,
+          changed_files: changed_files,
+          deterministic_result: result,
+          correlation: correlation,
+          llm_evaluator: llm_evaluator,
+          llm_tracker: llm_tracker
+        )
+        result = SweepLlmEvaluator.merge_result(
+          deterministic_result: result,
+          llm_outcome: llm_outcome,
+          sweep_cfg: @sweep_cfg
+        )
+
+        existing_proposal = state.dig("prs", num.to_s, "close_proposal")
+        close_decision = close_guard.evaluate(
+          pr: pr,
+          result: result,
+          existing_proposal: existing_proposal,
+          card_renderer: lambda { |proposal|
+            preview = SweepCloseGuard::Decision.new(status: :proposed, proposal: proposal)
+            render_sweep_card(pr: pr, result: result, close_decision: preview)
+          }
+        )
+
+        card_body = if close_decision.closed?
+          close_decision.closed_card_body
+        else
+          render_sweep_card(pr: pr, result: result, close_decision: close_decision)
+        end
+
         saved_report = nil
         comment_action = @effective_dry_run ? :dry_run : :skipped_comments_disabled
 
@@ -220,17 +277,30 @@ module Hive
             duration_ms: duration_ms(started)
           )
 
-          if !@effective_dry_run && @sweep_cfg["post_comments"] == true
-            comment_action = publish_sweep_card(pr_number: num, result: result, card_body: card_body)
+          if close_decision.closed? || close_decision.proposed?
+            comment_action = close_decision.card_action || :unchanged
+          elsif close_decision.reason == "proposal_card_failed"
+            comment_action = :failed
+          elsif !@effective_dry_run && @sweep_cfg["post_comments"] == true
+            existing_card = close_decision.snapshot ? close_decision.snapshot[:existing_status_comment] : :lookup
+            comment_action = publish_sweep_card(
+              pr_number: num,
+              result: result,
+              card_body: card_body,
+              existing_card: existing_card,
+              close_decision: close_decision
+            )
           end
         end
 
-        state["prs"][num.to_s] = {
+        pr_state_record = {
           "head_sha" => result.signals[:head_sha],
           "verdict" => result.verdict,
           "evaluated_at" => @now.iso8601,
           "close_eligible_verdict" => result.close_eligible_verdict
         }
+        pr_state_record["close_proposal"] = close_decision.proposal if close_decision.proposal
+        state["prs"][num.to_s] = pr_state_record
 
         {
           number: num,
@@ -245,6 +315,9 @@ module Hive
           deterministic_proof: result.deterministic_proof,
           sensitive_paths: result.sensitive_paths,
           close_eligible_verdict: result.close_eligible_verdict,
+          llm_status: llm_outcome&.status,
+          close_status: close_decision.status,
+          close_reason: close_decision.reason,
           report_path: saved_report,
           comment_action: comment_action,
           error: nil
@@ -275,10 +348,69 @@ module Hive
           deterministic_proof: nil,
           sensitive_paths: [],
           close_eligible_verdict: false,
+          llm_status: nil,
+          close_status: nil,
+          close_reason: nil,
           report_path: nil,
           comment_action: :failed,
           error: e.message
         }
+      end
+
+      def run_optional_llm_eval(pr:, status:, changed_files:, deterministic_result:,
+                                correlation:, llm_evaluator:, llm_tracker:)
+        return nil unless llm_evaluator
+        return nil if @observe_only || llm_tracker[:halted] || llm_tracker[:used] >= llm_tracker[:limit]
+        return nil unless admission_open?
+
+        started = Time.now
+        llm_tracker[:used] += 1
+        outcome = llm_evaluator.evaluate(
+          pr: pr,
+          status: status,
+          changed_files: changed_files,
+          deterministic_result: deterministic_result,
+          correlation: correlation,
+          admission_open: @admission_open,
+          observe_only: @observe_only
+        )
+        llm_tracker[:halted] = true if outcome.provider_halted?
+        emit_sweep_llm_event(pr.fetch("number").to_i, outcome, started)
+        outcome
+      end
+
+      def emit_sweep_llm_event(pr_number, outcome, started)
+        event_outcome = case outcome.status
+        when :ok then "success"
+        when :limits_reached then "limits_reached"
+        when :provider_error then "provider_error"
+        when :held then "limits_reached"
+        when :model_unsupported then "model_unsupported"
+        when :timeout then "timeout"
+        when :budget_exhausted then "budget_exhausted"
+        when :shutdown then "shutdown"
+        else "failure"
+        end
+        Events.emit(
+          project: @event_project,
+          pr: pr_number,
+          action: "sweep-llm",
+          outcome: event_outcome,
+          provider: outcome.provider,
+          verdict: outcome.verdict,
+          reason: outcome.reason,
+          message: outcome.ok? ? nil : bounded_message(outcome.message),
+          skipped_commands: Array(outcome.skipped_commands).empty? ? nil : outcome.skipped_commands.size,
+          duration_ms: duration_ms(started)
+        )
+        unless outcome.ok?
+          @logger&.event(
+            :fatal,
+            project: @project_entry["name"],
+            pr: pr_number,
+            message: "sweep LLM review stayed local (#{outcome.status}/#{outcome.reason}): #{outcome.message}"
+          )
+        end
       end
 
       def required_checks_for(base_ref, cache)
@@ -308,14 +440,20 @@ module Hive
         @repo_identity = nil
       end
 
-      def publish_sweep_card(pr_number:, result:, card_body:)
-        existing = lookup_existing_card(pr_number, verdict: result.verdict)
+      def publish_sweep_card(pr_number:, result:, card_body:, existing_card: :lookup, close_decision: nil)
+        existing = if existing_card == :lookup
+          lookup_existing_card(pr_number, verdict: result.verdict)
+        else
+          existing_card
+        end
         return :failed if existing == :error
 
         if result.verdict == "READY_TO_MERGE" && @sweep_cfg["post_ready_cards"] != true && existing.nil?
           return :skipped_ready
         end
-        return :preserved_repair if existing && preserve_repair_card?(existing, result)
+        if existing && !close_decision&.proposal && preserve_repair_card?(existing, result)
+          return :preserved_repair
+        end
 
         comment_result = Hive::Babysitter::GhOps.upsert_pr_comment(
           repo_root: @repo_root,
@@ -378,7 +516,7 @@ module Hive
         )
       end
 
-      def render_sweep_card(pr:, result:)
+      def render_sweep_card(pr:, result:, close_decision: nil)
         signals = result.signals
         base_ref = CommentCard.inline_code(signals[:base_ref])
         merge_detail = if !signals[:behind].nil? && !signals[:ahead].nil?
@@ -401,12 +539,7 @@ module Hive
 
         evidence_lines = Array(result.evidence).map { |line| "- #{line}" }
         unless result.evidence.any? { |line| line.include?("Close eligibility") }
-          note = if result.close_eligible_verdict
-            "Eligible verdict (auto-close disabled in deterministic sweep)."
-          else
-            "Blocked (`#{result.verdict}` not auto-closeable)."
-          end
-          evidence_lines << "- **Close eligibility:** #{note}"
+          evidence_lines << "- **Close eligibility:** #{close_eligibility_note(result, close_decision)}"
         end
 
         plural = result.evidence.size == 1 ? "" : "s"
@@ -421,6 +554,22 @@ module Hive
           details_body: evidence_lines.join("\n"),
           now: @now
         )
+      end
+
+      def close_eligibility_note(result, close_decision)
+        return "Blocked (`UNSAFE_DEP` is never auto-closed)." if result.verdict == "UNSAFE_DEP"
+
+        if close_decision&.proposal
+          eligible_at = close_decision.proposal["eligible_at"]
+          "Auto-close proposed (`#{result.verdict}`); eligible after `#{eligible_at}` " \
+            "(comment, push, or add `keep-open` / `babysitter/keep-open` to cancel)."
+        elsif close_decision&.status == :blocked
+          "Blocked (`#{close_decision.reason}`)."
+        elsif result.close_eligible_verdict
+          "Eligible verdict (auto-close disabled)."
+        else
+          "Blocked (`#{result.verdict}` not auto-closeable)."
+        end
       end
 
       def sweep_ci_detail(signals)

@@ -14,7 +14,17 @@ module Hive
       GIVE_UP_LABEL_DESCRIPTION = "Hive babysitter requires human intervention".freeze
       VIEWER_LOGIN_MAX_BYTES = 4 * 1024
       COMMENTS_MAX_BYTES = 2 * 1024 * 1024
+      PR_SNAPSHOT_MAX_BYTES = 512 * 1024
       LABEL_NOT_PRESENT_RE = /\(HTTP 404\)|\bHTTP\s+404\b|label does not exist/i
+      KNOWN_BOT_LOGINS = %w[
+        dependabot[bot]
+        app/dependabot
+        renovate[bot]
+        app/renovate
+        github-actions[bot]
+        app/github-actions
+      ].freeze
+      WEB_FLOW_LOGIN = "web-flow".freeze
 
       # Outcome of an auto-rebase attempt. `status` is one of :success
       # (fetch + rebase clean), :conflict (rebase failed and was aborted —
@@ -248,31 +258,128 @@ module Hive
         login = validated_viewer_login(raw_login, error_message: "authenticated GitHub login is empty")
 
         endpoint = "repos/#{repository}/issues/#{number}/comments?per_page=100"
-        out, err, status = Hive::Gh.capture3(
-          "gh", "api", "--hostname", host, "--paginate", endpoint,
-          "--jq", "[.[] | {id: .id, login: .user.login, body: .body}]",
-          chdir: repo_root,
-          cfg: cfg,
-          max_stdout_bytes: COMMENTS_MAX_BYTES
+        comments = fetch_paginated_entries(
+          repo_root: repo_root, host: host, endpoint: endpoint,
+          jq: "[.[] | {id: .id, login: .user.login, body: .body}]",
+          cfg: cfg
         )
-        unless status.success?
-          detail = err.to_s.strip.empty? ? out.to_s.strip : err.strip
-          raise Hive::GhError, "`gh api #{endpoint}` failed: #{detail}"
+        select_status_comment(comments, login: login)
+      end
+
+      # Non-destructive PR close. NEVER passes `--delete-branch` (or `-d`) so a
+      # closed PR can always be restored via GitHub's 1-click Reopen button.
+      def close_pr(repo_root:, pr_number:, cfg: nil, dry_run: false)
+        number = validated_positive_id(pr_number, label: "pull request number")
+        return result(true, "[dry-run] gh pr close skipped", "") if dry_run
+
+        out, err, status = Hive::Gh.capture3(
+          "gh", "pr", "close", number.to_s,
+          chdir: repo_root,
+          cfg: cfg
+        )
+        result(status.success?, out, err)
+      rescue Hive::GhError => e
+        result(false, "", e.message)
+      end
+
+      # Re-fetches live PR metadata plus paginated issue comments, PR reviews,
+      # inline review comments, and commits immediately before auto-close
+      # proposal or execution. Raises Hive::GhError on transport or parse
+      # failures so callers fail closed.
+      def pr_live_close_snapshot(repo_root:, pr_number:, cfg: nil, viewer_login: nil,
+                                 identity: nil, viewer_cache: nil, now: Time.now.utc)
+        number = validated_positive_id(pr_number, label: "pull request number")
+        repo_identity = identity || Hive::Gh.repository_identity(repo_root, cfg: cfg)
+        host = Hive::Gh::RepositoryIdentity.validated_github_host(repo_identity.fetch("host"))
+        repository = Hive::Gh::RepositoryIdentity.validated_repository_slug(repo_identity.fetch("repository"))
+        raw_login = viewer_login || GhOps.viewer_login(
+          repo_root: repo_root, host: host, cfg: cfg, cache: viewer_cache
+        )
+        login = validated_viewer_login(raw_login, error_message: "authenticated GitHub login is empty")
+
+        pr_doc = fetch_live_pr_document(
+          repo_root: repo_root, host: host, repository: repository, number: number, cfg: cfg
+        )
+        state = normalized_pr_state(pr_doc)
+        head_sha = pr_doc.dig("head", "sha").to_s.strip
+        raise Hive::GhError, "invalid GitHub pull request response: missing head sha" if head_sha.empty?
+
+        issue_comments = fetch_paginated_entries(
+          repo_root: repo_root, host: host,
+          endpoint: "repos/#{repository}/issues/#{number}/comments?per_page=100",
+          jq: "[.[] | {id: .id, login: .user.login, user_type: .user.type, body: .body, " \
+              "created_at: .created_at, updated_at: .updated_at}]",
+          cfg: cfg
+        )
+        reviews = fetch_paginated_entries(
+          repo_root: repo_root, host: host,
+          endpoint: "repos/#{repository}/pulls/#{number}/reviews?per_page=100",
+          jq: "[.[] | {login: .user.login, user_type: .user.type, state: .state, submitted_at: .submitted_at}]",
+          cfg: cfg
+        )
+        review_comments = fetch_paginated_entries(
+          repo_root: repo_root, host: host,
+          endpoint: "repos/#{repository}/pulls/#{number}/comments?per_page=100",
+          jq: "[.[] | {login: .user.login, user_type: .user.type, created_at: .created_at, updated_at: .updated_at}]",
+          cfg: cfg
+        )
+        commits = fetch_paginated_entries(
+          repo_root: repo_root, host: host,
+          endpoint: "repos/#{repository}/pulls/#{number}/commits?per_page=100",
+          jq: "[.[] | {sha: .sha, author_login: .author.login, author_type: .author.type, " \
+              "committer_login: .committer.login, committer_type: .committer.type, " \
+              "authored_at: .commit.author.date, committed_at: .commit.committer.date}]",
+          cfg: cfg
+        )
+
+        author = pr_doc.dig("user", "login").to_s.strip
+        author_type = pr_doc.dig("user", "type").to_s.strip
+        reported_commits = pr_doc["commits"]
+        unless reported_commits.is_a?(Integer) && reported_commits >= 0
+          raise Hive::GhError, "invalid GitHub pull request response: missing commits count"
         end
+        activities = collect_human_activities(
+          pr_doc: pr_doc,
+          author: author,
+          author_type: author_type,
+          issue_comments: issue_comments,
+          reviews: reviews,
+          review_comments: review_comments,
+          commits: commits,
+          viewer_login: login,
+          now: now.utc
+        )
 
-        comments = parse_comment_pages(out)
-        owned = comments.select do |entry|
-          id = Integer(entry["id"], exception: false)
-          id&.positive? && entry["login"].to_s.casecmp?(login)
-        end
+        {
+          number: number,
+          state: state,
+          head_sha: head_sha,
+          head_ref: pr_doc.dig("head", "ref").to_s.strip,
+          base_ref: pr_doc.dig("base", "ref").to_s.strip,
+          url: pr_doc["html_url"].to_s.strip,
+          labels: extract_pr_labels(pr_doc["labels"]),
+          author: author,
+          author_type: author_type,
+          is_cross_repository: cross_repository_pull?(pr_doc),
+          created_at: pr_doc["created_at"],
+          updated_at: pr_doc["updated_at"],
+          viewer_login: login,
+          existing_status_comment: select_status_comment(issue_comments, login: login),
+          human_activities: activities,
+          last_human_activity_at: activities.map { |entry| entry[:at] }.max,
+          commits_truncated: reported_commits > commits.size
+        }
+      end
 
-        card = owned.reverse.find { |entry| CommentCard.babysitter_card?(entry["body"]) }
-        return comment_record(card, legacy: false) if card
+      def bot_account?(login, user_type: nil)
+        return true if user_type.to_s.casecmp?("Bot")
 
-        legacy = owned.reverse.find { |entry| CommentCard.legacy_give_up_comment?(entry["body"]) }
-        return comment_record(legacy, legacy: true) if legacy
+        normalized = login.to_s.strip.downcase
+        return false if normalized.empty?
 
-        nil
+        normalized.end_with?("[bot]") ||
+          normalized.start_with?("app/") ||
+          KNOWN_BOT_LOGINS.include?(normalized)
       end
 
       def upsert_pr_comment(repo_root:, pr_number:, body:, cfg: nil, dry_run: false,
@@ -392,6 +499,180 @@ module Hive
         entries
       rescue JSON::ParserError => e
         raise Hive::GhError, "invalid GitHub comment list response: #{e.message}"
+      end
+
+      def fetch_paginated_entries(repo_root:, host:, endpoint:, jq:, cfg:)
+        out, err, status = Hive::Gh.capture3(
+          "gh", "api", "--hostname", host, "--paginate", endpoint,
+          "--jq", jq,
+          chdir: repo_root,
+          cfg: cfg,
+          max_stdout_bytes: COMMENTS_MAX_BYTES
+        )
+        unless status.success?
+          detail = err.to_s.strip.empty? ? out.to_s.strip : err.strip
+          raise Hive::GhError, "`gh api #{endpoint}` failed: #{detail}"
+        end
+
+        parse_comment_pages(out)
+      end
+
+      def select_status_comment(comments, login:)
+        owned = comments.select do |entry|
+          id = Integer(entry["id"], exception: false)
+          id&.positive? && entry["login"].to_s.casecmp?(login)
+        end
+
+        card = owned.reverse.find { |entry| CommentCard.babysitter_card?(entry["body"]) }
+        return comment_record(card, legacy: false) if card
+
+        legacy = owned.reverse.find { |entry| CommentCard.legacy_give_up_comment?(entry["body"]) }
+        return comment_record(legacy, legacy: true) if legacy
+
+        nil
+      end
+
+      def fetch_live_pr_document(repo_root:, host:, repository:, number:, cfg:)
+        endpoint = "repos/#{repository}/pulls/#{number}"
+        out, err, status = Hive::Gh.capture3(
+          "gh", "api", "--hostname", host, endpoint,
+          chdir: repo_root,
+          cfg: cfg,
+          max_stdout_bytes: PR_SNAPSHOT_MAX_BYTES
+        )
+        unless status.success?
+          detail = err.to_s.strip.empty? ? out.to_s.strip : err.strip
+          raise Hive::GhError, "`gh api #{endpoint}` failed: #{detail}"
+        end
+
+        doc = JSON.parse(out.to_s)
+        raise Hive::GhError, "unexpected GitHub pull request response" unless doc.is_a?(Hash)
+
+        doc
+      rescue JSON::ParserError => e
+        raise Hive::GhError, "invalid GitHub pull request response: #{e.message}"
+      end
+
+      def normalized_pr_state(pr_doc)
+        return "MERGED" if pr_doc["merged"] == true || !pr_doc["merged_at"].to_s.strip.empty?
+
+        state = pr_doc["state"].to_s.strip.upcase
+        raise Hive::GhError, "invalid GitHub pull request response: missing state" if state.empty?
+
+        state
+      end
+
+      def extract_pr_labels(raw_labels)
+        Array(raw_labels).filter_map do |entry|
+          name = entry.is_a?(Hash) ? entry["name"] : entry
+          str = name.to_s.strip
+          str.empty? ? nil : str
+        end
+      end
+
+      def cross_repository_pull?(pr_doc)
+        head_repo = pr_doc.dig("head", "repo", "full_name").to_s.strip
+        base_repo = pr_doc.dig("base", "repo", "full_name").to_s.strip
+        head_repo.empty? || !head_repo.casecmp?(base_repo)
+      end
+
+      def collect_human_activities(pr_doc:, author:, author_type:, issue_comments:,
+                                   reviews:, review_comments:, commits:, viewer_login:, now:)
+        activities = []
+
+        unless bot_account?(author, user_type: author_type)
+          created = parse_required_timestamp(pr_doc["created_at"], context: "PR created_at")
+          activities << { kind: :pr_created, actor: author, at: created }
+        end
+
+        issue_comments.each do |entry|
+          actor = entry["login"].to_s.strip
+          next if bot_account?(actor, user_type: entry["user_type"])
+          next if own_babysitter_card?(entry, actor: actor, viewer_login: viewer_login)
+
+          at = latest_activity_timestamp(entry["created_at"], entry["updated_at"], context: "issue comment")
+          activities << { kind: :comment, actor: actor, at: at }
+        end
+
+        reviews.each do |entry|
+          actor = entry["login"].to_s.strip
+          next if bot_account?(actor, user_type: entry["user_type"])
+
+          at = if entry["state"].to_s.upcase == "PENDING" && entry["submitted_at"].to_s.strip.empty?
+            now
+          else
+            parse_required_timestamp(entry["submitted_at"], context: "PR review")
+          end
+          activities << { kind: :review, actor: actor, at: at }
+        end
+
+        review_comments.each do |entry|
+          actor = entry["login"].to_s.strip
+          next if bot_account?(actor, user_type: entry["user_type"])
+
+          at = latest_activity_timestamp(entry["created_at"], entry["updated_at"], context: "review comment")
+          activities << { kind: :review_comment, actor: actor, at: at }
+        end
+
+        commits.each do |entry|
+          next if bot_only_commit?(entry)
+
+          actor = commit_human_actor(entry)
+          at = latest_activity_timestamp(entry["authored_at"], entry["committed_at"], context: "PR commit")
+          activities << { kind: :commit, actor: actor, at: at }
+        end
+
+        activities
+      end
+
+      def own_babysitter_card?(entry, actor:, viewer_login:)
+        actor.casecmp?(viewer_login) &&
+          (CommentCard.babysitter_card?(entry["body"]) || CommentCard.legacy_give_up_comment?(entry["body"]))
+      end
+
+      def bot_only_commit?(entry)
+        author_login = entry["author_login"].to_s.strip
+        author_is_bot = !author_login.empty? && bot_account?(author_login, user_type: entry["author_type"])
+        return false unless author_is_bot
+
+        committer_login = entry["committer_login"].to_s.strip
+        return false if committer_login.empty?
+
+        committer_login.casecmp?(WEB_FLOW_LOGIN) ||
+          bot_account?(committer_login, user_type: entry["committer_type"])
+      end
+
+      def commit_human_actor(entry)
+        author_login = entry["author_login"].to_s.strip
+        if !author_login.empty? && !bot_account?(author_login, user_type: entry["author_type"])
+          return author_login
+        end
+
+        committer_login = entry["committer_login"].to_s.strip
+        committer_login.empty? ? "unattributed" : committer_login
+      end
+
+      def parse_required_timestamp(raw, context:)
+        text = raw.to_s.strip
+        raise Hive::GhError, "invalid GitHub #{context} timestamp: missing" if text.empty?
+
+        Time.parse(text).utc
+      rescue ArgumentError => e
+        raise Hive::GhError, "invalid GitHub #{context} timestamp: #{e.message}"
+      end
+
+      def latest_activity_timestamp(first_raw, second_raw, context:)
+        times = [ first_raw, second_raw ].filter_map do |raw|
+          text = raw.to_s.strip
+          next if text.empty?
+
+          Time.parse(text).utc
+        end
+        raise Hive::GhError, "invalid GitHub #{context} timestamp: missing" if times.empty?
+
+        times.max
+      rescue ArgumentError => e
+        raise Hive::GhError, "invalid GitHub #{context} timestamp: #{e.message}"
       end
 
       def validate_comment_entries(value)

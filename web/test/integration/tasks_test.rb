@@ -1843,13 +1843,16 @@ class TasksTest < ActionDispatch::IntegrationTest
   end
 
   test "publication refresh renders shared guidance for cached network failure and preserves humanized non-network reasons" do
+    project = create_hive_project!("publication-network-guidance-app")
+    slug = create_task!(project, "publication guidance probe")
+    refresh_status_feed!
     sign_in!(token: "github-session-token")
-    project_root = File.join(ENV.fetch("HIVE_TEST_HOME_ROOT"), "repos", @project)
+    project_root = File.join(ENV.fetch("HIVE_TEST_HOME_ROOT"), "repos", project)
     Hive::Config.register_project(
-      name: @project, path: project_root,
+      name: project, path: project_root,
       repository_identity: "github.com/acme/demo", replace_existing: true
     )
-    task_folder = stage_dir(@project, "1-inbox").join(@slug)
+    task_folder = stage_dir(project, "1-inbox").join(slug)
     default_branch, branch_status = Open3.capture2("git", "-C", project_root, "branch", "--show-current")
     assert branch_status.success?
     default_branch = default_branch.strip
@@ -1857,10 +1860,10 @@ class TasksTest < ActionDispatch::IntegrationTest
     assert base_status.success?
     base_oid = base_oid.strip
 
-    owned = Hive::Worktree.new(project_root, @slug)
-    owned.create!(@slug, default_branch: default_branch)
+    owned = Hive::Worktree.new(project_root, slug)
+    owned.create!(slug, default_branch: default_branch)
     owned.write_pointer!(
-      task_folder, @slug,
+      task_folder, slug,
       base_branch: default_branch, base_oid: base_oid,
       repository: "github.com/acme/demo"
     )
@@ -1882,7 +1885,7 @@ class TasksTest < ActionDispatch::IntegrationTest
     with_replaced_singleton_method(GithubApi, :new, ->(token, **kwargs) {
       original_new.call(token, transport: timeout_transport, **kwargs)
     }) do
-      post task_publication_path(@project, @slug)
+      post task_publication_path(project, slug)
     end
 
     assert_response :success
@@ -1894,13 +1897,13 @@ class TasksTest < ActionDispatch::IntegrationTest
     with_replaced_singleton_method(GithubApi, :new, ->(*) {
       flunk "cache-only publication GET must not call GitHub"
     }) do
-      get task_publication_path(@project, @slug)
+      get task_publication_path(project, slug)
       assert_response :success
       assert_select ".workspace-diagnostics li", text: Hive::Web::GithubAuth::TRANSPORT_ERROR_MESSAGE
       refute_includes response.body, sentinel_host
       refute_includes response.body, "Net::ReadTimeout"
 
-      get task_publication_path(@project, @slug, format: :json)
+      get task_publication_path(project, slug, format: :json)
       assert_response :success
       diagnostic = response.parsed_body.fetch("diagnostics").find do |entry|
         entry["source"] == "publication_cache" && entry["reason"] == "network_failed"
@@ -1928,7 +1931,7 @@ class TasksTest < ActionDispatch::IntegrationTest
     with_replaced_singleton_method(GithubApi, :new, ->(token, **kwargs) {
       original_new.call(token, transport: rate_limited_transport, **kwargs)
     }) do
-      post task_publication_path(@project, @slug)
+      post task_publication_path(project, slug)
     end
 
     assert_response :success

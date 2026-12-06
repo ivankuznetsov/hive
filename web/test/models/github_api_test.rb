@@ -137,7 +137,7 @@ class GithubApiTest < ActiveSupport::TestCase
   test "publication enforces one total request deadline" do
     logger = RecordingLogger.new
     transport = Transport.new do |**|
-      sleep 0.05
+      sleep 5
       GithubApi::Response.new(code: "200", headers: {}, body: JSON.generate(graphql_document))
     end
 
@@ -339,7 +339,7 @@ class GithubApiTest < ActiveSupport::TestCase
     deadline_error = assert_raises(GithubApi::ReadError) do
       GithubApi.new(
         "token",
-        transport: Transport.new { |**| sleep 0.05; GithubApi::Response.new(code: "200", headers: {}, body: "[]") },
+        transport: Transport.new { |**| sleep 5; GithubApi::Response.new(code: "200", headers: {}, body: "[]") },
         total_timeout: 0.01,
         logger: deadline_logger
       ).repositories
@@ -362,11 +362,13 @@ class GithubApiTest < ActiveSupport::TestCase
     sentinel_tag = "req-api-sentinel-44"
     log_output = StringIO.new
     tagged_logger = ActiveSupport::TaggedLogging.logger(log_output)
+    original_formatter = tagged_logger.formatter
+    broadcast_logger = ActiveSupport::BroadcastLogger.new(tagged_logger)
     previous_logger = Rails.logger
-    Rails.logger = tagged_logger
+    Rails.logger = broadcast_logger
 
     begin
-      tagged_logger.tagged(sentinel_tag) do
+      broadcast_logger.tagged(sentinel_tag) do
         Rails.logger.info("before api call")
         assert_raises(GithubApi::ReadError) do
           GithubApi.new("token", transport: Transport.new { |**| raise Net::ReadTimeout, SENTINEL_MESSAGE }).repositories
@@ -376,6 +378,9 @@ class GithubApiTest < ActiveSupport::TestCase
     ensure
       Rails.logger = previous_logger
     end
+
+    assert_same original_formatter, tagged_logger.formatter
+    assert_same original_formatter, broadcast_logger.broadcasts.first.formatter
 
     event_lines = log_output.string.lines.select do |line|
       line.include?(Hive::Web::GithubAuth::TRANSPORT_WARNING_EVENT)

@@ -423,11 +423,13 @@ class SessionsFlowTest < ActionDispatch::IntegrationTest
 
       log_output = StringIO.new
       tagged_logger = ActiveSupport::TaggedLogging.logger(log_output)
+      original_formatter = tagged_logger.formatter
+      broadcast_logger = ActiveSupport::BroadcastLogger.new(tagged_logger)
       previous_logger = Rails.logger
-      Rails.logger = tagged_logger
+      Rails.logger = broadcast_logger
 
       begin
-        tagged_logger.tagged(sentinel_tag) do
+        broadcast_logger.tagged(sentinel_tag) do
           Rails.logger.info("before device flow request")
           post "/auth/github"
           Rails.logger.info("after device flow request")
@@ -435,6 +437,9 @@ class SessionsFlowTest < ActionDispatch::IntegrationTest
       ensure
         Rails.logger = previous_logger
       end
+
+      assert_same original_formatter, tagged_logger.formatter
+      assert_same original_formatter, broadcast_logger.broadcasts.first.formatter
 
       assert_response :unprocessable_entity
       assert_select "p", text: guidance

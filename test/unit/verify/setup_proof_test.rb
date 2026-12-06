@@ -160,6 +160,18 @@ class VerifySetupProofTest < Minitest::Test
           assert_match(pattern, error.message)
         end
       end
+
+      # An already MCP-isolated producer runtime policy bypasses redundant Hive::Mcp.with_launch.
+      isolated_policy = Struct.new(:mcp_isolated, :permission_flags, :command_prefix, :executable, :cli_flags, :agent_add_dirs, :environment)
+                              .new(true, [], [], nil, [], [], {})
+      isolated_toolkit = Struct.new(:producer_runtime_policy, :producer_permission_arguments, :producer_add_dirs, :launch_environment)
+                               .new(isolated_policy, [], [], {})
+      seen_mcp = :unset
+      valid_out = JSON.generate(type: "item.completed", item: { type: "agent_message", text: JSON.generate(evidence: [ { "kind" => "terminal" } ]) }) + "\n"
+      with_replaced_singleton_method(Hive::Verify::SetupAgent, :run, ->(*_, mcp_launch: nil, **_) { seen_mcp = mcp_launch; valid_out }) do
+        assert_equal [ { "kind" => "terminal" } ], proof.send(:produce!, isolated_toolkit, profile, {}, tmp, "features/a.md", "doc")
+      end
+      assert_nil seen_mcp
     end
   end
 

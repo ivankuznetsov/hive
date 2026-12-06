@@ -141,8 +141,15 @@ module Hive
           max_budget_usd: @config.dig("budget_usd", "artifacts")
         )
         env = policy&.environment || ENV.to_h.slice(*Hive::Agent::ISOLATED_CHILD_ENV_KEYS)
-        output = SetupAgent.run(request, cwd: write_root, timeout: @config.dig("timeout_sec", "artifacts") || 3600,
-                                environment: env.merge(toolkit.launch_environment))
+        run_producer = lambda do |mcp_launch = nil|
+          SetupAgent.run(request, cwd: write_root, timeout: @config.dig("timeout_sec", "artifacts") || 3600,
+                         environment: env.merge(toolkit.launch_environment), mcp_launch:)
+        end
+        output = if policy&.mcp_isolated
+          run_producer.call
+        else
+          Hive::Mcp.with_launch(profile:, cfg: @config, scope: "artifacts", cwd: write_root, &run_producer)
+        end
         messages = Hive::Agent::MessageExtractor::Accumulator.new(
           max_bytes: 64 * 1024, structured_output_protocol: Hive::AgentSupport.for(profile)
         )

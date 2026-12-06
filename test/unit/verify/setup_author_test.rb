@@ -138,6 +138,17 @@ class VerifySetupAuthorTest < Minitest::Test
           Hive::Verify::SetupAuthor.call(checkout:, output:, manifest:, config: {}, agent: "codex")
         }.message)
       end
+
+      # SetupAgent forwards an explicit Hive::Mcp::Launch through Hive::Mcp.compile and environment_for.
+      mcp_tool = File.join(tmp, "mcp-echo")
+      File.write(mcp_tool, "#!/bin/sh\nprintf '%s|%s' \"$HIVE_MCP_TEST\" \"$*\"\n")
+      File.chmod(0o755, mcp_tool)
+      profile = Hive::AgentProfiles.lookup("codex", cfg: { "agents" => { "codex" => { "bin" => mcp_tool } } })
+      request = Hive::AgentRuntime::Request.new(profile:, executable: mcp_tool, prompt: "hi")
+      mcp_launch = Hive::Mcp.launch(isolation: :isolated, arguments: [ "--mcp-flag" ], environment: { "HIVE_MCP_TEST" => "applied" })
+      out = Hive::Verify::SetupAgent.run(request, cwd: tmp, environment: {}, timeout: 10, mcp_launch:)
+      assert_includes out, "applied|"
+      assert_includes out, "--mcp-flag"
     end
   end
 

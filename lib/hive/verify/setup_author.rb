@@ -1,6 +1,7 @@
 require "erb"
 require "hive/agent"
 require "hive/invocation_process_custody"
+require "hive/mcp"
 require "hive/stages/base"
 require "hive/verify/setup_repository"
 
@@ -11,14 +12,16 @@ module Hive
     module SetupAgent
       module_function
 
-      def run(request, cwd:, environment:, timeout:)
-        invocation = Hive::AgentRuntime.compile(request)
+      def run(request, cwd:, environment:, timeout:, mcp_launch: nil)
+        invocation = mcp_launch ? Hive::Mcp.compile(request, mcp_launch) : Hive::AgentRuntime.compile(request)
+        env = mcp_launch ? mcp_launch.environment_for(environment) : environment
         transport = Hive::Agent.new(profile: request.profile, task: nil, cwd:, prompt: request.prompt,
-                                    log_label: "verify-init", max_budget_usd: request.max_budget_usd, timeout_sec: timeout)
+                                    log_label: "verify-init", max_budget_usd: request.max_budget_usd,
+                                    timeout_sec: timeout, mcp_launch: mcp_launch)
         custody = Hive::InvocationProcessCustody.new
         run = transport.capture_process(
           argv: invocation.argv, stdin_data: invocation.stdin_data,
-          environment: environment.merge(custody.environment),
+          environment: env.merge(custody.environment),
           stdout_limit: 8 * 1024 * 1024, stderr_limit: 32 * 1024, forward_signals: true
         )
         unless run.termination.exit_code == 0 && !run.termination.timed_out && !run.termination.cancelled

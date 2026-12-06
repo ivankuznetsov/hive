@@ -136,6 +136,8 @@ class ArtifactsCaptureProxyCoverageGapsTest < Minitest::Test
         connection.readpartial(4096)
         connection.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n")
         assert_includes client.readpartial(4096), "101 Switching Protocols"
+        # Let relay settle inside IO.select so quiesce must wake it explicitly.
+        sleep 0.05
         proxy.quiesce_for_restart!
         assert_nil client.gets
       ensure

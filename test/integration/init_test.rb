@@ -103,6 +103,7 @@ class InitTest < Minitest::Test
         assert_includes out, dir
         assert_includes out, "next: hive new #{name}"
         assert_includes out, "→ next: hive new #{name} '<short task description>'"
+        refute_includes out, "hive verify init"
         # PR-562 writing-workflow dogfooding: a fresh coding-default project
         # should teach that project-local workflow authoring exists.
         assert_includes out,
@@ -1370,12 +1371,15 @@ class InitTest < Minitest::Test
   def test_init_json_emits_parseable_success_payload_without_prose
     with_tmp_global_config do
       with_tmp_git_repo do |dir|
+        FileUtils.mkdir_p(File.join(dir, "config"))
+        File.write(File.join(dir, "config/routes.rb"), "")
         out, _err = capture_io { Hive::Commands::Init.new(dir, json: true).call }
         payload = JSON.parse(out)
 
         assert_equal 1, out.lines.size
         refute_includes out, "hive: using defaults"
         refute_includes out, "hive: initialized"
+        refute_includes out, "hive verify init"
         assert_equal "hive-init", payload.fetch("schema")
         assert_equal 3, payload.fetch("schema_version")
         assert_equal true, payload.fetch("ok")
@@ -1402,6 +1406,31 @@ class InitTest < Minitest::Test
         schema = JSON.parse(File.read(Hive::Schemas.schema_path("hive-init")))
         errors = JSONSchemer.schema(schema).validate(payload).map { |e| e["error"] }
         assert_empty errors, "hive init --json payload must validate: #{errors.inspect}"
+      end
+    end
+  end
+
+  def test_human_summary_names_detected_surfaces_when_the_adapter_is_absent
+    with_tmp_global_config do
+      with_tmp_git_repo do |dir|
+        FileUtils.mkdir_p([ File.join(dir, "bin"), File.join(dir, "config") ])
+        File.write(File.join(dir, "bin/app"), "#!/bin/sh")
+        File.chmod(0o755, File.join(dir, "bin/app"))
+        File.write(File.join(dir, "config/routes.rb"), "")
+        out, = capture_io { Hive::Commands::Init.new(dir).call }
+        assert_match(/cli, web surfaces.*hive verify init/, out)
+        refute_path_exists File.join(dir, ".hive/verify/run")
+        # Detection is advisory after the state commit. Keep init successful
+        # if a detected entry becomes unreadable or an adapter already exists.
+        command = Hive::Commands::Init.new(dir)
+        with_replaced_singleton_method(Hive::Verify::SurfaceDetector, :detect, ->(*) { raise Errno::EACCES }) do
+          _, warning = capture_io { assert_nil command.send(:verification_hint) }
+          assert_includes warning, "could not detect verification surfaces"
+        end
+        adapter = File.join(dir, ".hive/verify/run")
+        FileUtils.mkdir_p(File.dirname(adapter))
+        File.write(adapter, "#!/bin/sh")
+        assert_nil command.send(:verification_hint)
       end
     end
   end

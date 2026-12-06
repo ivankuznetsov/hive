@@ -10,7 +10,7 @@ class ProtectedFilesTest < Minitest::Test
   include HiveTestHelper
 
   def test_orchestrator_owned_lists_canonical_state_and_identity_files
-    assert_equal %w[plan.md worktree.yml handoff.yml task.md task-journal.jsonl],
+    assert_equal %w[idea.md plan.md worktree.yml handoff.yml task.md task-journal.jsonl],
                  Hive::ProtectedFiles::ORCHESTRATOR_OWNED,
                  "ORCHESTRATOR_OWNED is the single source of truth for the protected set"
   end
@@ -19,6 +19,7 @@ class ProtectedFilesTest < Minitest::Test
     with_tmp_dir do |dir|
       File.write(File.join(dir, "plan.md"), "plan body\n")
       File.write(File.join(dir, "worktree.yml"), "path: /x\n")
+      File.write(File.join(dir, "idea.md"), "the idea\n")
       File.write(File.join(dir, "handoff.yml"), "phase: worktree_created\n")
       File.write(File.join(dir, "task.md"), "## task\n")
       File.write(File.join(dir, "task-journal.jsonl"), "{}\n")

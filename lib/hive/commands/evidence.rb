@@ -18,9 +18,9 @@ module Hive
     # Exact-CAS operator recovery for an exhausted or explicitly blocked
     # outcome-evidence package. The command never mutates the blocked ledger;
     # it advances a separate epoch and leaves ordinary workflow.retry admission
-    # to the existing status/action boundary.
+    # to the existing status/action boundary. Capture commands use the attempt mailbox.
     class Evidence
-      SUBCOMMANDS = %w[browser recover rework server terminal].freeze
+      SUBCOMMANDS = %w[browser recover restart rework server terminal].freeze
       GATEWAY_TIMEOUT_SECONDS = 65
       SERVER_GATEWAY_TIMEOUT_SECONDS = 95
       CAPTURE_NAME = /\A[a-z][a-z0-9_-]{0,63}\z/
@@ -51,6 +51,7 @@ module Hive
         return capture_terminal if @subcommand == "terminal"
         return run_browser if @subcommand == "browser"
         return start_server if @subcommand == "server"
+        return restart_runtime if @subcommand == "restart"
 
         task = resolve_task
         project = task.respond_to?(:project_name) ? task.project_name.to_s : @project_filter.to_s
@@ -80,7 +81,7 @@ module Hive
         unless SUBCOMMANDS.include?(@subcommand)
           raise Hive::UsageError,
                 "unknown evidence subcommand #{@subcommand.inspect} " \
-                "(expected: browser, recover, rework, server, or terminal)"
+                "(expected: browser, recover, restart, rework, server, or terminal)"
         end
         if @subcommand == "browser"
           raise Hive::UsageError, "hive evidence browser requires COMMAND" if @target.empty?
@@ -91,6 +92,12 @@ module Hive
             raise Hive::UsageError, "hive evidence terminal requires a safe capture NAME"
           end
           raise Hive::UsageError, "hive evidence terminal requires COMMAND after --" if @command.empty?
+          return
+        end
+        if @subcommand == "restart"
+          unless @target.empty? && @command.empty?
+            raise Hive::UsageError, "hive evidence restart takes no arguments"
+          end
           return
         end
         if @subcommand == "server"
@@ -136,6 +143,12 @@ module Hive
         raise Hive::UsageError, "browser gateway is unavailable: #{e.message}"
       end
 
+      def restart_runtime
+        payload = gateway_request("operation" => "restart").fetch("payload")
+        puts(@json ? JSON.generate(payload) : "hive: verification runtime restarted")
+        payload
+      end
+
       def start_server
         response = gateway_request(
           "operation" => "server", "argv" => [ @target, *@command ]
@@ -150,6 +163,7 @@ module Hive
       end
 
       def gateway_request(payload)
+        timeout = gateway_timeout
         root = @environment["HIVE_EVIDENCE_CAPTURE_MAILBOX"].to_s
         unless File.absolute_path?(root) && File.directory?(root)
           raise Hive::UsageError, "HIVE_EVIDENCE_CAPTURE_MAILBOX is unavailable"
@@ -178,7 +192,6 @@ module Hive
           end
           write_gateway_request(writer, source)
         end
-        timeout = @subcommand == "server" ? SERVER_GATEWAY_TIMEOUT_SECONDS : GATEWAY_TIMEOUT_SECONDS
         response = read_gateway_response(reader, timeout_seconds: timeout)
         unless response.fetch("ok")
           detail = response["error"] || response["stderr"] || "capture gateway command failed"
@@ -194,6 +207,16 @@ module Hive
         rescue Errno::ENOENT
           nil
         end
+      end
+
+      def gateway_timeout
+        return SERVER_GATEWAY_TIMEOUT_SECONDS if @subcommand == "server"
+        return GATEWAY_TIMEOUT_SECONDS unless @subcommand == "restart"
+
+        seconds = Integer(@environment.fetch("HIVE_EVIDENCE_RESTART_TIMEOUT_SEC", "165"), exception: false)
+        return seconds if seconds && (55..645).cover?(seconds)
+
+        raise Hive::UsageError, "invalid managed restart timeout"
       end
 
       def write_gateway_request(writer, source)

@@ -472,6 +472,21 @@ class WikiCommandIndexTest < Minitest::Test
     assert_empty result.owners
   end
 
+  def test_verify_command_wiki_satisfies_all_eight_contract_headings_and_current_table
+    assert_includes page("cli.md"), "| `hive verify SUBCOMMAND [PROJECT_PATH]"
+    assert_includes page("cli.md"), "| [[commands/verify]] |"
+
+    result = WikiCommandIndex::Guard.new(
+      wiki_root: WIKI_ROOT,
+      expected_owners: nil
+    ).evaluate(
+      help_text: help_for("verify"),
+      index_text: index_for([ "verify", "[[commands/verify]]" ])
+    )
+
+    assert result.success?, result.diagnostics.map(&:to_s).join("\n")
+  end
+
   def test_unpinned_commands_are_still_resolved_and_contract_checked
     result = WikiCommandIndex::Guard.new(
       owner_reader: ->(target) { "# New command\n" if target == "commands/new-command" }

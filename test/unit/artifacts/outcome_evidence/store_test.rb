@@ -118,6 +118,53 @@ class OutcomeEvidenceStoreTest < Minitest::Test
     end
   end
 
+  def test_controller_rework_source_validation_and_missing_rework_dir_boundaries
+    with_store do |store, task, _controller|
+      generation = store.open_generation!(**requirement_input).fetch("generation")
+      assert_nil store.pending_candidate(generation: generation)
+
+      assert_match(/invalid outcome-evidence rework source/, assert_raises(Hive::Artifacts::OutcomeEvidence::StoreError) {
+        store.publish_blocked!(
+          generation: generation, reason: "capability_blocked",
+          failed_targets: [ "claim-a" ], reviewer_reasons: [ "missing tool" ],
+          attempt_ids: [], source: :controller
+        )
+      }.message)
+
+      # Revise attempt followed by forged reviewer-sourced reworks_exhausted / rework pointers must fail build_package validation.
+      attempt = store.append_attempt!(
+        generation: generation, attempt_id: "attempt-1", status: "revise",
+        evidence: [ document_evidence(task) ], producer: actor("producer-1"),
+        review: revising_review(task, actor("reviewer-1")),
+        diagnostic: "needs revision"
+      )
+      base_pointer = store.publish_blocked!(
+        generation: generation, reason: "reworks_exhausted",
+        failed_targets: [ "claim-a" ], reviewer_reasons: [ "bad" ],
+        attempt_ids: [ attempt.fetch("attempt_id") ], source: :controller
+      )
+      current_path = File.join(task.folder, "outcome-evidence", "current.json")
+
+      [
+        [ "blocked", "reworks_exhausted", /reviewer exhaustion requires a latest rework attempt/ ],
+        [ "rework", "implementation_rework", /rework package binding is invalid/ ]
+      ].each do |status, reason, pattern|
+        digest = store.send(
+          :recovery_digest,
+          generation: generation, reason: reason, attempts: base_pointer.fetch("attempts"),
+          failed_targets: [ "claim-a" ], reviewer_reasons: [ "bad" ],
+          version: 2, rework_source: "reviewer"
+        )
+        pointer = base_pointer.merge(
+          "status" => status, "reason" => reason, "rework_source" => "reviewer",
+          "recovery_digest" => digest
+        )
+        File.write(current_path, JSON.generate(pointer))
+        assert_match(pattern, assert_raises(Hive::Artifacts::OutcomeEvidence::StoreError) { store.package }.message)
+      end
+    end
+  end
+
   def test_identity_shortcuts_require_the_current_controller_task_generation
     with_store do |store, task, controller|
       generation = accepted_generation(store, task, attempt_id: "attempt-current-generation")
@@ -500,6 +547,69 @@ class OutcomeEvidenceStoreTest < Minitest::Test
     end
   end
 
+  def test_controller_rework_can_precede_capture_or_preserve_a_prior_revision
+    with_store do |store, task, _controller|
+      generation = store.open_generation!(**requirement_input).fetch("generation")
+      feedback = { generation:, failed_targets: [ "claim-a" ], reviewer_reasons: [ "Adapter doctor failed" ], source: :controller }
+      pointer = store.publish_rework!(**feedback, attempt_ids: [])
+      assert_equal [ 2, "controller", 0 ], pointer.values_at("schema_version", "rework_source", "attempt_count")
+      assert_equal pointer, store.package.fetch("current")
+      store.append_attempt!(
+        generation:, attempt_id: "attempt-revise", status: "revise", diagnostic: "Read back the saved answer.",
+        evidence: [ document_evidence(task) ], producer: actor("producer-revise"),
+        review: revising_review(task, actor("reviewer-revise"))
+      )
+      assert_raises(Hive::Artifacts::OutcomeEvidence::StoreError) { store.publish_rework!(**feedback, attempt_ids: []) }
+      pointer = store.publish_blocked!(**feedback, reason: "reworks_exhausted", attempt_ids: [ "attempt-revise" ])
+      assert_equal pointer, store.package_metadata.fetch("current")
+      assert_equal 1, pointer.fetch("attempt_count")
+    end
+  end
+
+  def test_policy_changes_open_fresh_generation_and_preserve_previous_requirement
+    with_store do |store, task, controller|
+      previous = store.open_generation!(**requirement_input)
+      bound = Hive::Artifacts::OutcomeEvidence::Store.new(
+        task:, project: "demo", controller_binding: -> { controller }, policy_binding: "verify-v1:required:bin/run"
+      )
+      current = bound.open_generation!(**requirement_input)
+      refute_equal previous.fetch("generation"), current.fetch("generation")
+      assert_equal previous, store.requirement(generation: previous.fetch("generation"))
+    end
+  end
+
+  def test_purge_retains_review_eligible_candidates
+    with_store do |store, task, _controller|
+      generation = store.open_generation!(**requirement_input).fetch("generation")
+      [ "interrupted", "eligible" ].each do |id|
+        store.retain_candidate!(generation:, attempt_id: id, evidence: [ document_evidence(task) ],
+                                producer: id == "eligible" ? actor("producer") : nil)
+      end
+      store.purge_unfinalized_candidates!(generation:)
+      retained = File.join(task.folder, "outcome-evidence/generations", generation, "retained")
+      assert_equal [ "eligible" ], Dir.children(retained)
+      assert_equal "eligible", store.pending_candidate(generation:).fetch("attempt_id")
+    end
+  end
+
+  def test_historical_blocked_pointer_uses_original_digest_and_rejects_new_properties
+    with_store do |store, task, _controller|
+      generation = store.open_generation!(**requirement_input).fetch("generation")
+      pointer = store.publish_blocked!(generation:, reason: "capability_blocked", failed_targets: [],
+                                       reviewer_reasons: [ "missing capture tools" ], attempt_ids: [])
+      v1 = pointer.reject { |key| key == "rework_source" }.merge("schema_version" => 1)
+      v1["recovery_digest"] = Digest::SHA256.hexdigest(
+        [ "hive-outcome-evidence-recovery-v1", pointer.fetch("project"), task.slug, generation,
+          "capability_blocked", "missing capture tools" ].join("\0")
+      )
+      path = File.join(task.folder, "outcome-evidence/current.json")
+      File.write(path, JSON.generate(v1))
+      assert_equal v1, store.package.fetch("current")
+      File.write(path, JSON.generate(v1.merge("rework_source" => nil)))
+      assert_raises(Hive::Artifacts::OutcomeEvidence::StoreError) { store.package }
+    end
+  end
+
   def test_exclusion_only_rejection_is_retained_as_a_failed_review_target
     with_store do |store, task, _controller|
       input = requirement_input.merge(
@@ -633,7 +743,7 @@ class OutcomeEvidenceStoreTest < Minitest::Test
       hive-outcome-evidence-attempt
       hive-outcome-evidence-current
     ].to_h do |name|
-      assert_equal 1, Hive::Schemas::SCHEMA_VERSIONS.fetch(name)
+      assert_equal(name.end_with?("-current") ? 2 : 1, Hive::Schemas::SCHEMA_VERSIONS.fetch(name))
       schema = JSON.parse(File.read(Hive::Schemas.schema_path(name)))
       assert_equal false, schema.fetch("additionalProperties"), name
       [ name, schema ]

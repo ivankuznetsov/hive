@@ -1,18 +1,19 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://hive.local/schemas/hive-outcome-evidence-current.v1.json",
-  "title": "Hive Outcome Evidence Current Pointer v1",
+  "$id": "https://hive.local/schemas/hive-outcome-evidence-current.v2.json",
+  "title": "Hive Outcome Evidence Current Pointer v2",
   "type": "object",
   "additionalProperties": false,
   "required": [
     "schema", "schema_version", "task", "project", "status", "generation",
     "recovery_epoch", "attempt_id", "requirement_sha256", "attempt_sha256",
     "attempts", "attempt_count", "reason", "failed_targets", "reviewer_reasons",
-    "recovery_digest", "published_at"
+    "recovery_digest", "rework_source", "published_at"
   ],
   "properties": {
     "schema": { "const": "hive-outcome-evidence-current" },
-    "schema_version": { "const": 1 },
+    "schema_version": { "const": 2 },
+    "rework_source": { "enum": ["reviewer", "controller", null] },
     "task": { "type": "string", "minLength": 1, "maxLength": 255 },
     "project": { "type": "string", "minLength": 1, "maxLength": 255 },
     "status": { "enum": ["accepted", "rework", "blocked"] },

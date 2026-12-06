@@ -1,10 +1,10 @@
 ---
 title: Hive::ArtifactFirewall
 type: module
-source: lib/hive/artifact_firewall.rb, lib/hive/protected_files.rb
+source: lib/hive/artifact_firewall.rb, lib/hive/protected_files.rb, lib/hive/reviewers/custody.rb, lib/hive/commands/new.rb, lib/hive/verify/opt_out.rb
 created: 2026-04-26
-updated: 2026-11-06
-tags: [security, artifacts, custody, integrity, orchestrator]
+updated: 2026-12-05
+tags: [security, artifacts, custody, integrity, orchestrator, verify]
 ---
 
 **TLDR**: `Hive::ArtifactFirewall` is the supported application-level custody
@@ -131,12 +131,43 @@ behind the facade. `Hive::ProtectedFiles::ORCHESTRATOR_OWNED` remains the
 compatibility source for:
 
 ```text
+idea.md
 plan.md
 worktree.yml
 handoff.yml
 task.md
 task-journal.jsonl
 ```
+
+`idea.md` is protected alongside `plan.md` in both
+`Hive::ProtectedFiles::ORCHESTRATOR_OWNED` and
+`Hive::Stages::Execute::PROTECTED_FILES` so operator-authored
+`verify_opt_out` frontmatter cannot be injected, altered, or stripped by any
+agent. At task creation, `Hive::Commands::New#render_idea` (`templates/idea.md.erb`)
+serializes `original_text` as a single YAML scalar covering all supported YAML
+line-break forms (`\n`, `\r\n`, bare `\r`, `\u0085`, `\u2028`, `\u2029`) so
+caller descriptions round-trip strictly as data and can never inject a
+top-level `verify_opt_out:` frontmatter key.
+
+All-stage `verify_opt_out` custody spans every agent spawn with task-folder
+access:
+
+- `2-brainstorm` (`Stages::Brainstorm` headless and interactive paths) protects
+  `idea.md` and `plan.md` (including `plan.md`'s initial absence).
+- `3-plan` (`Stages::Plan`) protects `idea.md` and restores pre-spawn `plan.md`
+  bytes (or absence) if the planner alters `verify_opt_out`;
+  `PlanReview::PlannerRevision#call` and `PlanReview::Orchestrator#promote_candidate!`
+  verify verbatim `verify_opt_out` preservation across revision and promotion.
+- `4-execute` (`Stages::Execute`) protects `idea.md` and `plan.md` via
+  `PROTECTED_FILES`.
+- `6-review` wraps every reviewer adapter (`Reviewers::Agent`,
+  `AgentSupport::Codex::Reviewer`) and Phase 5 `BrowserTest` spawn in
+  coordinated `Hive::Reviewers::Custody` (`Hive::ArtifactFirewall` over
+  `ORCHESTRATOR_OWNED`, rejecting outputs and restoring anchors on violation),
+  in addition to `Triage`, `CiFix`, and Phase 4 `fix` custody.
+- `7-artifacts` (`Stages::Artifacts` + `Hive::Verify::OptOut`) honors
+  `verify_opt_out` strictly from `idea.md` or `plan.md` (ignoring `task.md`,
+  failing closed on blank/non-string/malformed frontmatter).
 
 The facade publishes the same set as
 `Hive::ArtifactFirewall::ORCHESTRATOR_OWNED`; production Hive consumers use the
@@ -243,5 +274,5 @@ retains ownership of exception and marker semantics.
 
 ## Backlinks
 
-- [[modules/agent]] · [[stages/execute]] · [[stages/review]]
+- [[modules/agent]] · [[commands/verify]] · [[stages/plan]] · [[stages/execute]] · [[stages/review]] · [[stages/artifacts]]
 - [[component-boundaries]] · [[decisions]] (ADR-013)

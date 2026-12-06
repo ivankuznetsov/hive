@@ -64,6 +64,7 @@ module Hive
     class_option :json, type: :boolean, default: false,
                         desc: "emit a single JSON document on stdout (commands that support it)"
     class_option :context, type: :string, desc: "use named installation context for this invocation"
+    check_unknown_options! only: :verify
 
     FINDING_SEVERITY_ENUM = %w[high medium low nit].freeze
 
@@ -345,7 +346,26 @@ module Hive
       ).call
     end
 
-    desc "doctor", "Inspect managed agent skill health without changing agent state"
+    desc "verify SUBCOMMAND [PROJECT_PATH]", "Set up or check a project's verification adapter"
+    long_desc <<~DESC
+      `hive verify doctor [PROJECT_PATH]` checks adapter permissions, the info
+      response, feature documentation and the configured evidence producer.
+      Use --json for the hive-verify-doctor report. A failed check exits 65.
+
+      `hive verify init [PROJECT_PATH]` uses the selected authoring agent to
+      prepare and prove the adapter before publishing the verification files.
+      Both commands default to the current directory.
+    DESC
+    option :agent, type: :string, desc: "authoring agent for verify init"
+    option :force, type: :boolean, default: false, desc: "allow verify init with unrelated local edits"
+    option :commit, type: :boolean, default: false, desc: "commit the proved verification files"
+    def verify(subcommand, project_path = nil)
+      require "hive/commands/verify"
+      exit Hive::Commands::Verify.new(subcommand, project_path, agent: options[:agent], force: options[:force],
+        commit: options[:commit], json: options[:json]).call
+    end
+
+    desc "doctor", "Inspect managed agent skill health and project verification"
     long_desc <<~DESC
       Resolves the effective enabled stages, named reviewers, browser hooks,
       and their configured agent profiles (claude / codex / pi / grok)
@@ -384,6 +404,10 @@ module Hive
       managed rows include an exact `hive setup-agents --agent ... --skill ...`
       remediation. Doctor never installs or writes agent state.
 
+      In a registered project, doctor also checks the canonical checkout's
+      verification adapter. An absent adapter warns in auto mode and fails
+      in required mode. Disabled mode skips the adapter.
+
       --json emits the versioned hive-doctor.v2 envelope. The v1 schema file
       remains packaged for consumers pinned to the former resolution-only
       contract.
@@ -398,9 +422,7 @@ module Hive
     DESC
     def doctor
       require "hive/commands/doctor"
-      cfg = Hive::Config.load(Dir.pwd)
       exit Hive::Commands::Doctor.new(
-        config: cfg,
         project_root: Dir.pwd,
         json: options[:json]
       ).call
@@ -1088,6 +1110,7 @@ module Hive
         rework TARGET --generation SHA256 --recovery-digest SHA256
         terminal NAME -- COMMAND...
         server COMMAND -- ARGS...
+        restart [--json]
         browser COMMAND [ARG...]
 
       Recovery is admitted only when both values match the current immutable
@@ -1106,6 +1129,8 @@ module Hive
       `browser` is the controller-scoped agent-browser gateway. It exposes the
       issued origin and a closed interaction vocabulary while Hive confines
       screenshot and recording output to the current attempt.
+
+      `restart` restarts an adapter-managed runtime and waits for its doctor check.
 
       `server` starts one repository executable on the issued application port
       inside an attempt-owned credential-free sandbox and tears it down with

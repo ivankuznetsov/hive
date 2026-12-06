@@ -1,0 +1,50 @@
+Inspect the committed project in /source. Identify its shipped interfaces, how it
+starts, its existing fixture and on-disk state, and a user action whose result can
+be read back. Prefer existing project launchers and fixtures.
+
+Write the complete proposed contract in /output, using paths relative to the
+repository root. Existing owned files have been copied there. Update or delete
+them as needed. The executable adapter is <%= adapter %>. Alongside it, write
+SKILL.md, features/README.md linking to individually named features/<slug>.md
+files, and at least one concrete journey. In each journey give the seed,
+observable steps on the real product, stable handles, expected result and
+durable read-back. Include how to capture the result using terminal or browser.
+<% unless dedicated %>
+This is a shared directory. Keep only the adapter and its individually owned
+contract documents in /output. Leave other project files untouched.
+<% end %>
+Hive invokes the executable directly in the checkout with a private HOME, XDG
+directories, and a stripped environment. Resolve tools from explicit runtime or
+project paths. Resolve assets relative to the script or source root. Avoid
+interactive shell setup, operator credentials and version-manager shims.
+
+Implement the following four verbs. Emit one exact JSON object on stdout when a
+receipt is required. Send bounded diagnostic messages to stderr.
+* info --json declares the actual surfaces and capabilities.
+* launch --data-dir DIR [--port PORT] seeds isolated product state. Start the
+  product against the checkout at git rev-parse HEAD. Bind only the allocated
+  loopback port for web/API surfaces. Return only after readiness. Give each
+  launch a fresh instance_id. A second launch for the same DIR replaces the
+  previous instance while preserving fixture mutations. Keep controller-owned
+  lifecycle metadata under DIR/control, outside every writable_paths entry.
+  Use separate subdirectories for mutable fixture data. For external containers,
+  bind the label hive.verify.run_id=$HIVE_VERIFY_RUN_ID at creation time and
+  return the actual runtime and resource IDs.
+* doctor --data-dir DIR [--port PORT] --json checks this specific instance
+  against its launch receipt, HEAD and health endpoint or equivalent state.
+  Return valid JSON and exit 0 on health (ok true, matching instance_id).
+  An empty directory or failed check returns valid JSON with ok false and exit 1.
+* cleanup --data-dir DIR [--port PORT] stops and removes owned processes and
+  resources and releases the port. Keep files outside DIR intact. Exit 0 on success.
+
+Use bounded waits. Do not mutate the repository, Git metadata or live user
+services from any verb. HIVE_VERIFY_SELF_PROOF_MANIFEST, when supplied, names
+the controller's description of the proposed uncommitted verification files
+on top of the exact source commit. Use it for any required asset validation.
+
+The exact receipt schemas follow.
+<% schemas.each do |schema| %>
+```json
+<%= schema %>
+```
+<% end %>

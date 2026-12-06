@@ -2,6 +2,7 @@ require "hive/stages/base"
 require "hive/config"
 require "hive/claude_launcher"
 require "hive/markers"
+require "hive/artifact_firewall"
 require "hive/brainstorm_parser"
 
 module Hive
@@ -36,28 +37,29 @@ module Hive
         # (Claude is routed through `run_claude!`; this method only covers
         # non-Claude providers, which run with their own profile
         # permissions, not Claude's `--dangerously-skip-permissions`.)
-        result = Hive::Stages::Base.spawn_agent(
-          task,
-          prompt: prompt,
-          add_dirs: scope.fetch(:add_dirs),
-          cwd: task.folder,
-          max_budget_usd: cfg.dig("budget_usd", "brainstorm"),
-          timeout_sec: cfg.dig("timeout_sec", "brainstorm"),
-          log_label: "brainstorm",
-          profile: profile,
-          **Hive::Stages::Base.model_launch_arguments(
-            cfg, "brainstorm", profile,
-            current: Hive::Stages::Base.model_routing_current(cfg["brainstorm"])
-          ),
-          **Hive::Stages::Base.tool_scope_kwargs(scope),
-          # Pin the status-detection mode regardless of which profile the
-          # user picked: brainstorm's lifecycle contract is "agent writes
-          # WAITING/COMPLETE marker to brainstorm.md", which only the
-          # :state_file_marker mode honors. Codex's profile default is
-          # :output_file_exists, which would never satisfy this stage.
-          status_mode: :state_file_marker
-        )
-        result_for_spawn(task, result, artifact_before)
+        guarded_spawn(task, artifact_before) do
+          Hive::Stages::Base.spawn_agent(
+            task,
+            prompt: prompt,
+            add_dirs: scope.fetch(:add_dirs),
+            cwd: task.folder,
+            max_budget_usd: cfg.dig("budget_usd", "brainstorm"),
+            timeout_sec: cfg.dig("timeout_sec", "brainstorm"),
+            log_label: "brainstorm",
+            profile: profile,
+            **Hive::Stages::Base.model_launch_arguments(
+              cfg, "brainstorm", profile,
+              current: Hive::Stages::Base.model_routing_current(cfg["brainstorm"])
+            ),
+            **Hive::Stages::Base.tool_scope_kwargs(scope),
+            # Pin the status-detection mode regardless of which profile the
+            # user picked: brainstorm's lifecycle contract is "agent writes
+            # WAITING/COMPLETE marker to brainstorm.md", which only the
+            # :state_file_marker mode honors. Codex's profile default is
+            # :output_file_exists, which would never satisfy this stage.
+            status_mode: :state_file_marker
+          )
+        end
       end
 
       def run_claude!(task, cfg, profile: nil)
@@ -68,23 +70,41 @@ module Hive
           cfg, "brainstorm", task, profile,
           default_allowed_tools: Hive::ClaudeLauncher::PLANNER_ALLOWED_TOOLS
         )
-        result = Hive::Stages::Base.spawn_claude_with_failure_marker!(
-          task,
-          cfg,
-          prompt: prompt,
-          add_dirs: scope.fetch(:add_dirs),
-          cwd: task.folder,
-          max_budget_usd: Hive::Config.configured_budget_usd(cfg, "brainstorm"),
-          timeout_sec: cfg.dig("timeout_sec", "brainstorm"),
-          log_label: "brainstorm",
-          profile: profile,
-          **Hive::Stages::Base.model_launch_arguments(
-            cfg, "brainstorm", profile,
-            current: Hive::Stages::Base.model_routing_current(cfg["brainstorm"])
-          ),
-          status_mode: :state_file_marker,
-          **Hive::Stages::Base.tool_scope_kwargs(scope)
+        guarded_spawn(task, artifact_before) do
+          Hive::Stages::Base.spawn_claude_with_failure_marker!(
+            task,
+            cfg,
+            prompt: prompt,
+            add_dirs: scope.fetch(:add_dirs),
+            cwd: task.folder,
+            max_budget_usd: Hive::Config.configured_budget_usd(cfg, "brainstorm"),
+            timeout_sec: cfg.dig("timeout_sec", "brainstorm"),
+            log_label: "brainstorm",
+            profile: profile,
+            **Hive::Stages::Base.model_launch_arguments(
+              cfg, "brainstorm", profile,
+              current: Hive::Stages::Base.model_routing_current(cfg["brainstorm"])
+            ),
+            status_mode: :state_file_marker,
+            **Hive::Stages::Base.tool_scope_kwargs(scope)
+          )
+        end
+      end
+
+      def guarded_spawn(task, artifact_before)
+        custody = Hive::ArtifactFirewall::AgentCustody.new(
+          Hive::ArtifactFirewall::Manifest.new(root: task.folder, protected_anchors: %w[idea.md plan.md])
         )
+        begin
+          result = custody.call { yield }
+        ensure
+          if custody.report&.tampered?
+            Hive::Markers.set(task.state_file, :error, reason: "brainstorm_tampered",
+                              files: custody.report.tampered_labels.join(","), restored: custody.report.restored?)
+          end
+        end
+        return { commit: "error", status: :error } if custody.report.tampered?
+
         result_for_spawn(task, result, artifact_before)
       end
 

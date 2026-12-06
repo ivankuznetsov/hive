@@ -24,7 +24,7 @@ module Hive
       MEDIA_NAME = /\A[a-z][a-z0-9_-]{0,63}\.(?:png|webm)\z/
       INTERACTION_COMMANDS = %w[
         snapshot click dblclick fill type press keydown keyup hover focus check
-        uncheck select scroll scrollintoview wait get is find
+        uncheck select scroll scrollintoview wait get is find errors
       ].freeze
       SAFE_OPTIONS = %w[
         -i --interactive -c --compact --json --full --annotate --exact --name
@@ -93,6 +93,17 @@ module Hive
         }
       end
 
+      def collect_page_errors!
+        result = call(%w[errors --json])
+        payload = JSON.parse(result.fetch("stdout")) if result.fetch("ok")
+        errors = payload.dig("data", "errors") if payload.is_a?(Hash) && payload["success"] == true
+        return errors if errors.is_a?(Array)
+
+        raise Hive::ConfigError, "browser page errors could not be inspected"
+      rescue JSON::ParserError, TypeError
+        raise Hive::ConfigError, "browser page errors could not be inspected"
+      end
+
       private
 
       def validate_argv!(value)
@@ -114,6 +125,9 @@ module Hive
         return validate_record!(argv) if command == "record"
         unless INTERACTION_COMMANDS.include?(command)
           raise GatewayError, "browser command #{command.inspect} is not admitted"
+        end
+        if command == "errors" && argv != %w[errors] && argv != %w[errors --json]
+          raise GatewayError, "only read-only browser errors are admitted"
         end
         if command == "get" && !GET_COMMANDS.include?(argv[1])
           raise GatewayError, "browser get command is not admitted"

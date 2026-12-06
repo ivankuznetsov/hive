@@ -155,7 +155,7 @@ module Hive
         raise RuntimeError, "capture port #{port} is already in use"
       end
 
-      def write_lifecycle!(pid:, process_start_time:, process_group:, port:, source_sha:)
+      def write_lifecycle!(pid:, process_start_time:, process_group:, port:, source_sha:, instance_id: nil)
         document = {
           "schema" => SCHEMA,
           "schema_version" => SCHEMA_VERSION,
@@ -167,17 +167,29 @@ module Hive
           "source_sha" => source_sha.to_s,
           "created_at" => iso_time(@clock.call)
         }
+        document["instance_id"] = instance_id if instance_id
         write_json_atomic(lifecycle_path, document)
         document
       end
 
-      def cleanup_stale_lifecycle!
-        return { "status" => "none" } unless File.exist?(lifecycle_path)
+      def verify_owner!
+        owner = read_owner(File.join(@runtime_root, OWNER_FILE))
+        raise OwnershipError, "capture runtime belongs to a different lifecycle token" unless secure_equal?(owner.fetch("token"), @lifecycle_token)
+      end
 
+      def owned_lifecycle
+        return unless File.exist?(lifecycle_path)
         document = read_lifecycle
         unless secure_equal?(document["token"].to_s, @lifecycle_token)
           raise OwnershipError, "refusing stale capture cleanup: lifecycle ownership token does not match"
         end
+        document
+      end
+
+      def cleanup_stale_lifecycle!
+        document = owned_lifecycle
+        return { "status" => "none" } unless document
+
         pid = Integer(document["pid"], exception: false)
         if pid && Hive::ProcessKill.pid_alive?(pid)
           result = Hive::ProcessKill.terminate_process_group(

@@ -3,6 +3,7 @@ require "fileutils"
 require "hive/agent_profiles"
 require "hive/claude_launcher"
 require "hive/reviewers/synthetic_task"
+require "hive/reviewers/custody"
 require "hive/stages/base"
 
 module Hive
@@ -141,12 +142,13 @@ module Hive
             status_mode: :output_file_exists,
             mcp_scope: "review.browser_test"
           }
-          spawn_result =
+          spawn_result = Hive::Reviewers::Custody.call(ctx, phase: :browser, outputs: [ result_path ]) do
             if Hive::AgentSupport.supports?(profile, :Launch)
               Hive::Stages::Base.spawn_claude!(task, cfg, **kwargs)
             else
               Hive::Stages::Base.spawn_agent(task, **kwargs)
             end
+          end
 
           if spawn_result[:status] != :ok
             return {

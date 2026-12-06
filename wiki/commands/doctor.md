@@ -1,10 +1,10 @@
 ---
 title: hive doctor
 type: command
-source: skills/hive/, lib/hive/commands/doctor.rb, lib/hive/agent_skills/{inspector,filesystem_inventory}.rb, lib/hive/agent_skills/adapters/openclaw.rb, lib/hive/skill_check.rb
+source: skills/hive/, lib/hive/commands/doctor.rb, lib/hive/verify/doctor.rb, lib/hive/agent_skills/{inspector,filesystem_inventory}.rb, lib/hive/agent_skills/adapters/openclaw.rb, lib/hive/skill_check.rb
 created: 2026-05-07
-updated: 2026-11-26
-tags: [command, preflight, skills, hive, openclaw, provisioning]
+updated: 2026-12-05
+tags: [command, preflight, skills, hive, openclaw, provisioning, verify]
 ---
 
 **TLDR**: `hive doctor` is the read-only renderer for Hive's managed-skill
@@ -170,6 +170,34 @@ resolve state through global `HIVE_HOME`, `XDG_STATE_HOME`, and `HOME`, with
 `HIVE_HOME` taking precedence. Injecting an environment does not isolate those
 host-driven checks.
 
+## Project verification and deprecation checks
+
+Before executing a project's `.hive/verify/run info --json` probe,
+`Hive::Commands::Doctor` resolves trusted project identity
+(`registered_verification_root`): it checks that the target (root checkout,
+nested subdirectory, or linked Git worktree confirmed via `git worktree list`)
+belongs to a canonical registered project in `Hive::Config.project_for_path`
+with a verified `.hive-state/config.yml`. Unregistered clones or paths outside
+registered projects omit the `verify/contract` probe and never execute an
+untrusted `.hive/verify/run`.
+
+For registered initialized projects, `check_verify_contract` delegates to
+`Hive::Verify::Doctor` using the same starting-checkout baseline mutation check
+(working-tree file digests, modes, Git index, and `HEAD`, so default
+uncommitted `hive verify init` output passes while any mutating `info` probe
+fails closed) and emits existing `hive-doctor.v2` `LegacyCheck` row shapes:
+
+- `verify.mode: disabled` → `kind: "dependency"`, `status: "not_applicable"` (exit `0`).
+- `verify.mode: auto` with absent adapter (`unconfigured?`) → non-failing `kind: "warning"`, `status: "warning"` pointing to `hive verify init` (exit `0`).
+- Valid adapter, docs, and capture-capable producer → `kind: "dependency"`, `status: "present"` (exit `0`).
+- Invalid adapter/docs/producer or `verify.mode: required` with absent adapter → failing `kind: "dependency"`, `status: "missing"` (exit `65`).
+
+`check_deprecated_browser_test` emits a non-failing `review/browser_test`
+warning row whenever `review.browser_test.enabled: true`, directing operators
+to migrate browser journeys to `.hive/verify/features/`. The healthy
+`runtime/sqlite` row emits `kind: "dependency"` and `status: "present"` to
+match `schemas/hive-doctor.v2.json`.
+
 ## Legacy rows and exit codes
 
 Doctor retains these legacy rows: a `claude/auth` warning when the shell
@@ -278,5 +306,5 @@ project.
 
 ## Backlinks
 
-- [[cli]] · [[commands/init]] · [[commands/setup-agents]]
+- [[cli]] · [[commands/init]] · [[commands/verify]] · [[commands/setup-agents]]
 - [[modules/agent_profile]] · [[testing]]

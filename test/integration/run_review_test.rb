@@ -4760,4 +4760,52 @@ class RunReviewTest < Minitest::Test
       end
     end
   end
+
+  def test_unrun_high_waits_fails_closed_without_registry_and_custody_tampering_yields_review_error
+    with_tmp_global_config do
+      with_tmp_git_repo do |dir|
+        folder = setup_review_task(dir)
+        task = Hive::Task.new(folder)
+        cfg = Hive::Config.load(dir)
+
+        # Reviewer emits an [unrun] High finding -> stage pauses with unrun_high_escalation.
+        reviewer_stub = lambda do |_cfg, ctx, _task, **_kwargs|
+          FileUtils.mkdir_p(File.join(ctx.task_folder, "reviews"))
+          File.write(File.join(ctx.task_folder, "reviews", "codex-01.md"),
+                     "## High\n- [ ] Lost update [unrun]: untested concurrent write\n")
+          :ok
+        end
+        triage_stub = lambda do |cfg:, ctx:|
+          path = File.join(ctx.task_folder, "reviews", "escalations-01.md")
+          File.write(path, "# Escalations\n")
+          Hive::Stages::Review::Triage::Result.new(status: :ok, escalations_path: path,
+            error_message: nil, tampered_files: [], limit_text: nil)
+        end
+        with_replaced_singleton_method(Hive::Stages::Review, :run_reviewers, reviewer_stub) do
+          with_replaced_singleton_method(Hive::Stages::Review::Triage, :run!, triage_stub) do
+            result = Hive::Lock.with_task_lock(folder, create: false) { Hive::Stages::Review.run!(task, cfg) }
+            assert_equal :review_waiting, result.fetch(:status)
+          end
+        end
+        marker = Hive::Markers.current(task.state_file)
+        assert_equal "unrun_high_escalation", marker.attrs["reason"]
+
+        # Deleting unrun-high-01.json before resuming fails closed with ConfigError.
+        File.unlink(File.join(folder, "reviews", "unrun-high-01.json"))
+        error = assert_raises(Hive::ConfigError) do
+          Hive::Lock.with_task_lock(folder, create: false) { Hive::Stages::Review.run!(task, cfg) }
+        end
+        assert_match(/missing unrun High finding identities/, error.message)
+
+        # Custody::Tampered raised during reviewers resolves to :review_error.
+        FileUtils.rm_rf(File.join(folder, "reviews"))
+        File.write(task.state_file, "# Task\n")
+        tamper_stub = ->(*_, **_) { raise Hive::Reviewers::Custody::Tampered, "tampered idea.md" }
+        with_replaced_singleton_method(Hive::Stages::Review, :run_reviewers, tamper_stub) do
+          result = Hive::Lock.with_task_lock(folder, create: false) { Hive::Stages::Review.run!(task, cfg) }
+          assert_equal({ commit: "review_error", status: :review_error }, result)
+        end
+      end
+    end
+  end
 end

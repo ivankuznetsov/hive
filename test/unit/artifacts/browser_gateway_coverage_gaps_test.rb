@@ -238,6 +238,9 @@ class ArtifactsBrowserGatewayCoverageGapsTest < Minitest::Test
           assert_nil fresh.send(:remove_owned_root, File.join(root, "raced"))
         end
       end
+
+      bad_json = build_gateway(root, runner: ->(*) { [ "{not-json", "", 0 ] })
+      assert_match(/could not be inspected/, assert_raises(Hive::ConfigError) { bad_json.collect_page_errors! }.message)
     end
   end
 

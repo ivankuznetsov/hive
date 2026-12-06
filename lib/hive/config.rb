@@ -199,6 +199,11 @@ module Hive
         "stages" => {}
       },
       "open_pr" => {},
+      "verify" => {
+        "mode" => "auto",
+        "path" => ".hive/verify/run",
+        "launch_timeout_sec" => 120
+      },
       "artifacts" => {
         "agent" => "claude",
         "evidence" => {
@@ -215,6 +220,7 @@ module Hive
             }
           }
         },
+        # Legacy providers can supply media for a verified runtime.
         "capture" => { "provider" => nil }
       },
       "finalize" => { "agent" => "claude" },
@@ -393,6 +399,8 @@ module Hive
                 "mix.exs"
               ],
               "denied_paths" => [
+                ".hive/verify/**",
+                ".hive/verify/**/*",
                 ".git/**",
                 ".git/**/*",
                 "bin/**",
@@ -452,6 +460,8 @@ module Hive
             }
           }
         },
+        # Deprecated. New projects drive browser journeys with the verify adapter.
+        # Deprecated. Project verification journeys now run in 7-artifacts.
         "browser_test" => {
           "enabled" => false,
           "agent" => "claude",
@@ -2318,6 +2328,7 @@ module Hive
       validate_proposals!(cfg, source_path)
       validate_conditions!(cfg, source_path)
       validate_artifact_capture!(cfg, source_path)
+      validate_verify!(cfg, source_path)
       validate_daemon!(cfg, source_path)
       validate_web_config!(cfg, source_path)
       validate_screenote!(cfg, source_path)
@@ -2350,6 +2361,7 @@ module Hive
       execute
       conditions
       open_pr
+      verify
       artifacts
       finalize
       implementation
@@ -2959,6 +2971,26 @@ module Hive
         rescue Hive::Conditions::InvalidMigrationMode => e
           raise ConfigError, "conditions.stages.#{stage} in #{describe_source(source_path)}: #{e.message}"
         end
+      end
+    end
+
+    def validate_verify!(cfg, source_path)
+      verify = cfg.fetch("verify")
+      validate_closed_mapping!(verify, DEFAULTS.fetch("verify").keys, "verify", source_path)
+      unless %w[auto required disabled].include?(verify["mode"])
+        raise ConfigError, "verify.mode in #{describe_source(source_path)} must be auto, required, or disabled"
+      end
+
+      path = verify["path"]
+      unless path.is_a?(String) && !path.empty? && path.bytesize <= 4096 &&
+             !path.match?(/[[:cntrl:]\\]|\A[A-Za-z]:/) &&
+             path.split("/", -1).none? { |part| [ "", ".", ".." ].include?(part) }
+        raise ConfigError, "verify.path in #{describe_source(source_path)} must be a project-relative executable path without traversal"
+      end
+
+      timeout = verify["launch_timeout_sec"]
+      unless timeout.is_a?(Integer) && timeout.between?(10, 600)
+        raise ConfigError, "verify.launch_timeout_sec in #{describe_source(source_path)} must be an integer between 10 and 600"
       end
     end
 

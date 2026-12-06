@@ -496,6 +496,100 @@ class HiveCommandsDoctorTest < Minitest::Test
     assert_empty errors
   end
 
+  def with_verification_project
+    with_tmp_global_config(runtime: false) do |home|
+      with_tmp_git_repo do |root|
+        config_path = File.join(root, ".hive-state/config.yml")
+        write_file(config_path, "{}")
+        File.write(File.join(home, "config.yml"), { "registered_projects" => [ { "name" => "demo", "path" => root } ] }.to_yaml)
+        yield root, config_path
+      end
+    end
+  end
+
+  def project_doctor(dir)
+    out = StringIO.new
+    inspector = Object.new
+    inspector.define_singleton_method(:inspect) { [] }
+    code = Hive::Commands::Doctor.new(project_root: dir, json: true,
+      output: out, inspector: inspector, environment: {}, mcp_discover: nil).call
+    payload = JSON.parse(out.string)
+    assert_doctor_schema_valid(payload)
+    [ code, payload.fetch("checks").to_h { |row| [ row.fetch("label"), row ] } ]
+  end
+
+  def test_registered_project_verification_and_deprecation_follow_existing_report_statuses
+    with_verification_project do |root, config_path|
+      code, rows = project_doctor(root)
+      assert_equal 0, code
+      assert_equal "warning", rows.fetch("verify/contract").fetch("status")
+      File.write(config_path, "verify: {mode: required}")
+      code, rows = project_doctor(root)
+      assert_equal 65, code
+      assert_equal "missing", rows.fetch("verify/contract").fetch("status")
+      File.write(config_path, "artifacts: {evidence: {producer: {agent: claude}}}")
+      code, rows = project_doctor(root)
+      assert_equal 65, code
+      assert_match(/producer/, rows.fetch("verify/contract").fetch("message"))
+      write_file(File.join(root, ".hive/verify/run"), "nonexecutable")
+      File.write(config_path, "{}")
+      code, rows = project_doctor(root)
+      assert_equal 65, code
+      assert_equal "missing", rows.fetch("verify/contract").fetch("status")
+      File.write(config_path, "verify: {mode: disabled}\nreview: {browser_test: {enabled: true}}")
+      code, rows = project_doctor(root)
+      assert_equal 0, code
+      assert_equal "not_applicable", rows.fetch("verify/contract").fetch("status")
+      assert_match(/deprecated/, rows.fetch("review/browser_test").fetch("message"))
+      assert_equal "warning", rows.fetch("review/browser_test").fetch("status")
+    end
+  end
+
+  def test_nested_directories_and_linked_worktrees_probe_only_the_registered_checkout
+    skip "Linux process custody required for info" unless RUBY_PLATFORM.include?("linux")
+    with_verification_project do |root, _|
+      info = { schema: "hive-verify-adapter", schema_version: 1, surfaces: [ "cli" ], capabilities: %w[launch doctor cleanup] }
+      adapter = File.join(root, ".hive/verify/run")
+      write_file(adapter, "#!/bin/sh\necho '#{JSON.generate(info)}'\n")
+      File.chmod(0o755, adapter)
+      write_file(File.join(root, ".hive/verify/SKILL.md"), "Read the CLI result.")
+      write_file(File.join(root, ".hive/verify/features/README.md"), "Read the answer.")
+      nested = File.join(root, "src")
+      Dir.mkdir(nested)
+      code, rows = project_doctor(nested)
+      assert_equal 0, code
+      assert_equal "present", rows.fetch("verify/contract").fetch("status")
+      with_tmp_dir do |parent|
+        linked = File.join(parent, "task")
+        run!("git", "-C", root, "worktree", "add", "--detach", linked)
+        write_file(File.join(linked, ".hive-state/config.yml"), "invalid: true")
+        write_file(File.join(linked, ".hive/verify/run"), "invalid")
+        code, rows = project_doctor(linked)
+        assert_equal 0, code
+        assert_equal "present", rows.fetch("verify/contract").fetch("status")
+      end
+      File.write(adapter, File.read(adapter).sub("echo", "echo mutated >> README.md\necho"))
+      code, rows = project_doctor(nested)
+      assert_equal 65, code
+      assert_match(/checkout changed during info/, rows.fetch("verify/contract").fetch("message"))
+    end
+  end
+
+  def test_unregistered_clone_under_a_registered_checkout_cannot_trigger_an_info_probe
+    with_verification_project do |root, _|
+      clone = File.join(root, "clone")
+      run!("git", "clone", "--quiet", root, clone)
+      write_file(File.join(clone, ".hive-state/config.yml"), "{}")
+      adapter = File.join(clone, ".hive/verify/run")
+      write_file(adapter, "#!/bin/sh\ntouch probe-ran\n")
+      File.chmod(0o755, adapter)
+      code, rows = project_doctor(clone)
+      assert_equal 0, code
+      refute rows.key?("verify/contract")
+      refute_path_exists File.join(clone, "probe-ran")
+    end
+  end
+
   def qmd_executable(path, body = 'printf "qmd 2.1.0\\n"')
     write_file(path, "#!/bin/sh\n#{body}\n")
     File.chmod(0o755, path)

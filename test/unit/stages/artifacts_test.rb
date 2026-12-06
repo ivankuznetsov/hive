@@ -20,7 +20,7 @@ class StagesArtifactsTest < Minitest::Test
         raise Hive::Artifacts::OutcomeEvidence::StoreError, "screenshot has no matching controller capture receipt"
       end
       with_replaced_singleton_method(Hive::Stages::Artifacts, :run_outcome_evidence!, collector) do
-        result = Hive::Stages::Artifacts.run!(task, {})
+        result = Hive::Stages::Artifacts.run!(task, { "verify" => { "mode" => "disabled" } })
         assert_equal :complete, result.fetch(:status)
         marker = Hive::Markers.current(task.state_file)
         assert_equal "unavailable", marker.attrs.fetch("evidence_status")
@@ -28,7 +28,7 @@ class StagesArtifactsTest < Minitest::Test
         assert_includes marker.attrs.fetch("diagnostic"), "capture receipt"
         assert_includes File.read(task.state_file), "Existing evidence notes"
         assert_equal "ready_to_finalize", Hive::TaskAction.for(task, marker).key
-        assert_equal :complete, Hive::Stages::Artifacts.run!(task, {}).fetch(:status)
+        assert_equal :complete, Hive::Stages::Artifacts.run!(task, { "verify" => { "mode" => "disabled" } }).fetch(:status)
         assert_equal 1, calls
       end
     end
@@ -40,7 +40,7 @@ class StagesArtifactsTest < Minitest::Test
       [ Hive::Stages::Artifacts::IntegrityError,
         Hive::Artifacts::OutcomeEvidence::ResolutionError ].each do |error_class|
         with_replaced_singleton_method(Hive::Stages::Artifacts, :run_outcome_evidence!, ->(*_) { raise error_class, "source changed" }) do
-          assert_equal :error, Hive::Stages::Artifacts.run!(task, {}).fetch(:status)
+          assert_equal :error, Hive::Stages::Artifacts.run!(task, { "verify" => { "mode" => "disabled" } }).fetch(:status)
           assert_equal "outcome_evidence_integrity_invalid", Hive::Markers.current(task.state_file).attrs.fetch("reason")
         end
       end
@@ -50,7 +50,7 @@ class StagesArtifactsTest < Minitest::Test
           { status: :error, commit: "rework" }
         end
         with_replaced_singleton_method(Hive::Stages::Artifacts, :run_outcome_evidence!, rework) do
-          assert_equal :error, Hive::Stages::Artifacts.run!(task, {}).fetch(:status)
+          assert_equal :error, Hive::Stages::Artifacts.run!(task, { "verify" => { "mode" => "disabled" } }).fetch(:status)
         end
       end
     end
@@ -67,7 +67,7 @@ class StagesArtifactsTest < Minitest::Test
       File.write(File.join(reworks, "rework-01.json"), "{}")
       invalid = ->(*_) { raise Hive::Artifacts::OutcomeEvidence::StoreError, "claim requires document proof, not terminal" }
       with_replaced_singleton_method(Hive::Stages::Artifacts, :run_outcome_evidence!, invalid) do
-        assert_equal :error, Hive::Stages::Artifacts.run!(task, {}).fetch(:status)
+        assert_equal :error, Hive::Stages::Artifacts.run!(task, { "verify" => { "mode" => "disabled" } }).fetch(:status)
         marker = Hive::Markers.current(task.state_file)
         assert_equal :error, marker.name
         assert_equal "outcome_evidence_invalid", marker.attrs.fetch("reason")
@@ -89,7 +89,7 @@ class StagesArtifactsTest < Minitest::Test
         { status: :error, commit: "blocked" }
       end
       with_replaced_singleton_method(Hive::Stages::Artifacts, :run_outcome_evidence!, blocked) do
-        assert_equal :complete, Hive::Stages::Artifacts.run!(task, {}).fetch(:status)
+        assert_equal :complete, Hive::Stages::Artifacts.run!(task, { "verify" => { "mode" => "disabled" } }).fetch(:status)
         assert_equal "outcome_evidence_capability_blocked",
                      Hive::Markers.current(task.state_file).attrs.fetch("warning_reason")
       end
@@ -106,7 +106,7 @@ class StagesArtifactsTest < Minitest::Test
           { status: :error, commit: "error" }
         end
         with_replaced_singleton_method(Hive::Stages::Artifacts, :run_outcome_evidence!, failed) do
-          assert_equal :complete, Hive::Stages::Artifacts.run!(task, {}).fetch(:status)
+          assert_equal :complete, Hive::Stages::Artifacts.run!(task, { "verify" => { "mode" => "disabled" } }).fetch(:status)
           assert_equal reason, Hive::Markers.current(task.state_file).attrs.fetch("warning_reason")
         end
       end
@@ -140,6 +140,7 @@ class StagesArtifactsTest < Minitest::Test
       store.define_singleton_method(:accepted?) { |generation:| false }
       store.define_singleton_method(:attempts) { |generation:| [] }
       store.define_singleton_method(:retain_candidate!) { |evidence:, **| evidence }
+      store.define_singleton_method(:record_candidate!) { |**input| input }
       store.define_singleton_method(:append_attempt!) do |**input|
         calls << [ :append, input ]
         { "attempt_id" => input.fetch(:attempt_id) }
@@ -727,6 +728,7 @@ class StagesArtifactsTest < Minitest::Test
       store.define_singleton_method(:accepted?) { |generation:| false }
       store.define_singleton_method(:attempts) { |generation:| attempts }
       store.define_singleton_method(:retain_candidate!) { |evidence:, **| evidence }
+      store.define_singleton_method(:record_candidate!) { |**input| input }
       store.define_singleton_method(:append_attempt!) do |**input|
         document = input.transform_keys(&:to_s).merge("attempt_id" => input.fetch(:attempt_id))
         attempts << document
@@ -1442,7 +1444,10 @@ class StagesArtifactsTest < Minitest::Test
         else
           {}
         end
-        requirement["claims"].first["proof_kind"] = "screenshot" if scenario == :capability
+        if scenario == :capability
+          requirement["claims"].first["proof_kind"] = "screenshot"
+          cfg["verify"] = { "mode" => "disabled" }
+        end
 
         result = Hive::Stages::Artifacts.run_outcome_evidence!(
           task, cfg, identity_resolver: resolver, store: store
@@ -1615,6 +1620,7 @@ class StagesArtifactsTest < Minitest::Test
         published = []
         store = terminal_store(requirement, [], published)
         store.define_singleton_method(:retain_candidate!) { |evidence:, **| evidence }
+        store.define_singleton_method(:record_candidate!) { |**input| input }
         store.define_singleton_method(:append_attempt!) do |**input|
           input.transform_keys(&:to_s).merge("attempt_id" => input.fetch(:attempt_id))
         end
@@ -1691,7 +1697,7 @@ class StagesArtifactsTest < Minitest::Test
         File.write(File.join(writable_root, "partial-capture"), "private")
         raise Hive::ConfigError, "ffmpeg unavailable"
       end
-      toolkit.define_singleton_method(:close) { closed = true }
+      toolkit.define_singleton_method(:close) { |proof_snapshots:| closed = true }
 
       result = Hive::Stages::Artifacts.run_outcome_evidence!(
         task, {}, identity_resolver: resolver, store: store, capture_toolkit: toolkit
@@ -1719,6 +1725,7 @@ class StagesArtifactsTest < Minitest::Test
       store.define_singleton_method(:blocked_for_identity?) { |_value| true }
       store.define_singleton_method(:current) { pointer }
       toolkit = Object.new
+      toolkit.define_singleton_method(:close) { |proof_snapshots:| true }
       probes = 0
       toolkit.define_singleton_method(:prepare!) do |**|
         probes += 1
@@ -1754,6 +1761,7 @@ class StagesArtifactsTest < Minitest::Test
       published = []
       store = terminal_store(requirement, [], published)
       toolkit = Object.new
+      toolkit.define_singleton_method(:close) { |proof_snapshots:| true }
       toolkit.define_singleton_method(:prepare!) do |**|
         raise Hive::ConfigError, "capture unavailable"
       end
@@ -1774,6 +1782,7 @@ class StagesArtifactsTest < Minitest::Test
       requirement = outcome_requirement(identity)
       store = terminal_store(requirement, [], [])
       store.define_singleton_method(:retain_candidate!) { |evidence:, **| evidence }
+      store.define_singleton_method(:record_candidate!) { |**input| input }
       original = Hive::Stages::Artifacts.method(:run_role!)
       Hive::Stages::Artifacts.define_singleton_method(:run_role!) do |role:, task:, writable_root: nil, **|
         if role == "producer"

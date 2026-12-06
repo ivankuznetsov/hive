@@ -902,6 +902,12 @@ module Hive
           @created_at = created_at
         end
 
+        # YAML also treats NEL and the Unicode line and paragraph separators
+        # as line breaks. Escape them inside the JSON-style quoted scalar.
+        def original_text_scalar
+          JSON.generate(original_text).gsub(/[\u0085\u2028\u2029]/) { |c| format("\\u%04x", c.ord) }
+        end
+
         attr_reader :slug, :original_text, :body_override, :created_at
 
         def binding_for_erb

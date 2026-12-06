@@ -261,4 +261,53 @@ class AgentSupportTest < Minitest::Test
 
     refute_match forbidden, source
   end
+
+  def test_verify_author_support_contract_covers_all_builtins
+    require "hive/agent_profiles"
+
+    expected_guests = {
+      codex: ".codex/auth.json",
+      claude: ".claude/.credentials.json",
+      pi: ".pi/agent/auth.json",
+      opencode: ".local/share/opencode/auth.json",
+      grok: ".grok/auth.json",
+      muse: ".config/muse/auth.json",
+      agy: ".gemini/antigravity-cli/antigravity-oauth-token"
+    }
+
+    expected_guests.each do |name, guest_relative|
+      profile = Hive::AgentProfiles.lookup(name)
+      support = Hive::AgentSupport.for(profile)
+      host_path, guest_path = support.verify_author_credential(profile)
+      assert_kind_of String, host_path
+      refute_empty host_path
+      assert_equal guest_relative, guest_path
+    end
+
+    assert_equal [], Hive::AgentSupport::OpenCode.verify_author_permission_arguments(Hive::AgentProfiles.lookup(:opencode))
+    assert_equal [ "--standalone" ], Hive::AgentSupport::OpenCode.verify_author_isolation_flags
+    assert_equal [ "--safe-mode" ], Hive::AgentSupport::Claude.verify_author_isolation_flags
+    assert_equal %w[--no-extensions --no-skills --no-prompt-templates --no-context-files],
+                 Hive::AgentSupport::Pi.verify_author_isolation_flags
+    assert_includes Hive::AgentSupport::Codex.verify_author_isolation_flags, "--ephemeral"
+
+    Dir.mktmpdir do |dir|
+      codex_bin = File.join(dir, "pkg", "bin", "codex")
+      FileUtils.mkdir_p(File.dirname(codex_bin))
+      assert_empty Hive::AgentSupport::Codex.verify_author_runtime_mounts(codex_bin)
+      FileUtils.mkdir_p(File.join(dir, "pkg", "codex-resources"))
+      FileUtils.mkdir_p(File.join(dir, "pkg", "codex-path"))
+      assert_equal [
+        [ File.join(dir, "pkg", "codex-resources"), "/author-runtime/codex-resources" ],
+        [ File.join(dir, "pkg", "codex-path"), "/author-runtime/codex-path" ]
+      ], Hive::AgentSupport::Codex.verify_author_runtime_mounts(codex_bin)
+
+      pi_bin = File.join(dir, "pi-pkg", "pi")
+      FileUtils.mkdir_p(File.dirname(pi_bin))
+      assert_empty Hive::AgentSupport::Pi.verify_author_runtime_mounts(pi_bin)
+      FileUtils.mkdir_p(File.join(dir, "pi-pkg", "theme"))
+      assert_equal [ [ File.join(dir, "pi-pkg", "theme"), "/author-runtime/bin/theme" ] ],
+                   Hive::AgentSupport::Pi.verify_author_runtime_mounts(pi_bin)
+    end
+  end
 end

@@ -38,6 +38,32 @@ module Hive
               targets: :code,
               description: "shell-pipe-to-interpreter: a curl/wget pipe into sh/bash/python/ruby/node executes attacker-controlled code if the URL ever serves something else."
             },
+            security_ignore_edit: {
+              detector: :regex, targets: :file_path, severity: :high,
+              regex: %r{(?:\A|/)(?:brakeman\.ignore|\.rubocop_todo\.ya?ml)\z},
+              description: "Changes the project's list of accepted security or lint findings."
+            },
+            linter_disable_comment: {
+              detector: :regex, targets: :code, severity: :high,
+              regex: %r{(?:\#|//|/\*|<!--)\s*(?:rubocop:disable|eslint-disable)\b},
+              description: "Disables lint checks in an automatic fix."
+            },
+            test_skip_added: {
+              detector: :regex, targets: :code, severity: :high,
+              regex: /\b(?:it|describe|test|context)\.skip\b|\b(?:xit|xdescribe|xcontext)\b|@pytest\.mark\.skip(?:if)?\b/,
+              description: "Disables a test or a group of tests."
+            },
+            ruby_test_skip: {
+              detector: :regex, targets: :code, severity: :high,
+              file_regex: %r{(?:\A|/)(?:spec|tests?)/.*\.rb\z|_(?:test|spec)\.rb\z},
+              regex: /(?:\A|[;\s])skip(?=[\s(]|\z)/,
+              description: "Adds a Ruby test skip."
+            },
+            verify_harness_edit: {
+              detector: :regex, targets: :file_path, severity: :high,
+              regex: %r{\A\.hive/verify/},
+              description: "Changes the project verification adapter or its contract documents."
+            },
             ci_workflow_edit: {
               detector: :regex,
               regex: %r{\A(?:\.github/workflows/|\.gitlab-ci\.ya?ml\z|\.circleci/config\.ya?ml\z|Jenkinsfile\z|bitbucket-pipelines\.ya?ml\z|\.azure-pipelines\.ya?ml\z|\.travis\.ya?ml\z)},

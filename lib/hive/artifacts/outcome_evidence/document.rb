@@ -31,7 +31,8 @@ module Hive
             raise StoreError, "#{label} must contain a JSON object"
           end
 
-          schemer = JSONSchemer.schema(
+          schemer = yield(value) if block_given?
+          schemer ||= JSONSchemer.schema(
             Pathname.new(Hive::Schemas.schema_path(schema, version: version))
           )
           errors = schemer.validate(value).take(3).map do |error|

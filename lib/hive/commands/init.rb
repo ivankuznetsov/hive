@@ -1288,6 +1288,22 @@ module Hive
         if no_custom_workflow_yet?(entry.fetch("hive_state_path"), workflow)
           $stdout.puts "  #{c.dim('tip:')} #{CUSTOM_WORKFLOW_HINT_MESSAGE}"
         end
+        hint = verification_hint
+        $stdout.puts "  #{c.dim('tip:')} #{hint}" if hint
+      end
+
+      def verification_hint
+        require "hive/verify"
+        adapter = File.join(@project_path, Hive::Verify::Contract::DEFAULT_PATH)
+        return if File.exist?(adapter) || File.symlink?(adapter)
+
+        surfaces = Hive::Verify::SurfaceDetector.detect(@project_path)
+        return if surfaces.empty?
+
+        "detected #{surfaces.join(', ')} surfaces. Run `hive verify init` to set up project verification."
+      rescue SystemCallError, IOError => error
+        write_warn("hive: could not detect verification surfaces (#{error.message})")
+        nil
       end
 
       def collect_prompt_answers

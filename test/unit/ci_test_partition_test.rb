@@ -28,6 +28,7 @@ class CiTestPartitionTest < Minitest::Test
       default_files = Object.const_get(:HIVE_DEFAULT_TEST_FILES).to_a
 
       assert_equal({
+        "test:verify_vertical_proof" => "test/integration/hive_verify_vertical_proof_test.rb",
         "test:packaged_web_bootstrap" => "test/integration/web_packaged_bootstrap_test.rb",
         "test:tui_reactivity_perf" => "test/integration/tui_reactivity_perf_test.rb",
         "test:setup_agents_integration" => "test/integration/setup_agents_test.rb",
@@ -113,6 +114,10 @@ class CiTestPartitionTest < Minitest::Test
       matrix = gate_job.fetch("strategy").fetch("matrix").fetch("include")
 
       assert_equal [
+        {
+          "name" => "project verification CLI and Web lifecycle",
+          "task" => "test:verify_vertical_proof"
+        },
         {
           "name" => "packaged Hive web bootstrap",
           "task" => "test:packaged_web_bootstrap"

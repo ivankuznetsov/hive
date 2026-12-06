@@ -37,6 +37,42 @@ class ArtifactsCaptureMailboxTest < Minitest::Test
     mailbox&.close
   end
 
+  def test_drain_settles_complete_requests_queued_behind_a_running_handler
+    started = Queue.new
+    release = Queue.new
+    operations = []
+    mailbox = Hive::Artifacts::CaptureMailbox.new(handler: ->(request) {
+      operations << request.fetch("operation")
+      if operations.length == 1
+        started << true
+        release.pop
+      end
+      { "ok" => true }
+    }).start!
+    reply = "reply-#{'a' * 24}.fifo"
+    File.mkfifo(File.join(mailbox.root, reply))
+    request = File.join(mailbox.root, "requests.fifo")
+    File.open(request, "w") do |writer|
+      writer.puts JSON.generate("reply" => reply, "operation" => "terminal")
+      writer.flush
+      started.pop
+      writer.puts JSON.generate("reply" => reply, "operation" => "restart")
+      writer.write("{")
+    end
+
+    drain = Thread.new { mailbox.drain! }
+    begin
+      Timeout.timeout(1) { sleep 0.001 while File.exist?(request) }
+    ensure
+      release << true
+    end
+    assert drain.value
+    assert_equal %w[terminal restart], operations
+  ensure
+    release << true if release
+    mailbox&.close
+  end
+
   def test_partial_request_does_not_block_controller_shutdown
     mailbox = Hive::Artifacts::CaptureMailbox.new(
       handler: ->(_request) { flunk "partial request must not execute" }
@@ -106,14 +142,13 @@ class ArtifactsCaptureMailboxTest < Minitest::Test
     writer.close
 
     mailbox = Hive::Artifacts::CaptureMailbox.new(handler: ->(*) { })
+    chunks = [ "x" * (Hive::Artifacts::CaptureMailbox::MAX_REQUEST_BYTES + 1), "remainder\n" ]
     request = Object.new
-    request.define_singleton_method(:read_nonblock) do |*|
-      "x" * (Hive::Artifacts::CaptureMailbox::MAX_REQUEST_BYTES + 1)
-    end
+    request.define_singleton_method(:read_nonblock) { |*| chunks.shift || :wait_readable }
     calls = 0
     mailbox.define_singleton_method(:closed?) do
       calls += 1
-      calls > 1
+      calls > 2
     end
     mailbox.instance_variable_set(:@request, request)
     with_replaced_singleton_method(IO, :select, ->(*) { true }) do
@@ -152,6 +187,7 @@ class ArtifactsCaptureMailboxTest < Minitest::Test
     abandoned = File.join(mailbox.root, "reply-#{'c' * 24}.fifo")
     File.mkfifo(abandoned, 0o600)
     assert_nil mailbox.send(:respond, abandoned, "ok" => true)
+    assert_nil mailbox.send(:respond, abandoned, "stdout" => "x" * Hive::Artifacts::CaptureMailbox::MAX_RESPONSE_BYTES)
   ensure
     mailbox&.close
   end

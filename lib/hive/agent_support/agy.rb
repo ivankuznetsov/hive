@@ -32,6 +32,7 @@ module Hive::AgentSupport::Agy
   def credential_path(home: nil)
     AgentCliRuntime::Profiles.agy_auth_path(home:, env: ENV)
   end
+  def verify_author_credential(_profile) = [ credential_path, ".gemini/antigravity-cli/antigravity-oauth-token" ]
 
   def config_directory(environment: ENV)
     AgentCliRuntime::Profiles.fetch(:agy).configuration_directory(

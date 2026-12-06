@@ -46,6 +46,106 @@ class ReviewersAgentTest < Minitest::Test
     }.merge(overrides)
   end
 
+  def test_tampering_discards_findings_and_restores_idea
+    with_tmp_dir do |dir|
+      ctx = make_ctx(dir)
+      reviewer = Hive::Reviewers::Agent.new(make_spec, ctx)
+      idea = File.join(ctx.task_folder, "idea.md")
+      File.write(idea, "operator idea\n")
+      spawn = lambda do |*, **|
+        File.write(idea, "unauthorized waiver\n")
+        File.write(reviewer.failure_output_path, "## High\n- [ ] forged\n")
+        { status: :ok }
+      end
+      with_replaced_singleton_method(Hive::Stages::Base, :spawn_agent, spawn) do
+        assert_raises(Hive::Reviewers::Custody::Tampered) { reviewer.run! }
+      end
+      refute File.exist?(reviewer.failure_output_path)
+      refute File.exist?(reviewer.output_path)
+      assert_equal "operator idea\n", File.read(idea)
+      marker = Hive::Markers.current(File.join(ctx.task_folder, "task.md"))
+      assert_equal :review_error, marker.name
+      assert_equal "reviewer_tampered", marker.attrs.fetch("reason")
+    end
+  end
+
+  def test_custody_rejects_escaped_reviews_or_outputs_and_propagates_restore_failures
+    assert_match(/requires a task folder/, assert_raises(Hive::ArtifactFirewall::CaptureError) {
+      Hive::Reviewers::Custody.call(nil, outputs: []) { nil }
+    }.message)
+
+    with_tmp_dir do |dir|
+      ctx = make_ctx(dir)
+      # Overlapping custody windows wait for the last active member before closing.
+      both_in = Queue.new
+      release_second = Queue.new
+      first_thread = Thread.new do
+        Hive::Reviewers::Custody.call(ctx, outputs: [ File.join(ctx.task_folder, "reviews", "a-01.md") ]) do
+          both_in.pop
+        end
+      end
+      second_thread = Thread.new do
+        Hive::Reviewers::Custody.call(ctx, outputs: [ File.join(ctx.task_folder, "reviews", "b-01.md") ]) do
+          both_in << :ready
+          release_second.pop
+        end
+      end
+      sleep 0.05
+      release_second << :go
+      first_thread.join
+      second_thread.join
+
+      # Escaped output path outside reviews/ fails closed.
+      assert_match(/inside the reviews directory/, assert_raises(Hive::ArtifactFirewall::CaptureError) {
+        Hive::Reviewers::Custody.call(ctx, outputs: [ File.join(ctx.task_folder, "task.md") ]) { nil }
+      }.message)
+
+      # Symlinked reviews directory outside task_folder fails closed.
+      FileUtils.rm_rf(File.join(ctx.task_folder, "reviews"))
+      outside = File.join(dir, "outside-reviews")
+      Dir.mkdir(outside)
+      File.symlink(outside, File.join(ctx.task_folder, "reviews"))
+      assert_match(/inside the task folder/, assert_raises(Hive::ArtifactFirewall::CaptureError) {
+        Hive::Reviewers::Custody.call(ctx, outputs: []) { nil }
+      }.message)
+      File.unlink(File.join(ctx.task_folder, "reviews"))
+
+      # ArtifactFirewall::Error during finish validation is recorded on window.error and raised.
+      out_path = File.join(ctx.task_folder, "reviews", "out-01.md")
+      with_replaced_singleton_method(Hive::ArtifactFirewall, :validate_and_restore, ->(*_) { raise Hive::ArtifactFirewall::CaptureError, "disk failed" }) do
+        assert_match(/disk failed/, assert_raises(Hive::ArtifactFirewall::CaptureError) {
+          Hive::Reviewers::Custody.call(ctx, outputs: [ out_path ]) { nil }
+        }.message)
+      end
+
+      # Unrestorable reviewer output and unexpected errors during reject_outputs! propagate cleanly.
+      bad_report = Struct.new(:tampered?, :valid?, :restored?, :diagnostic, :tampered_labels).new(true, false, false, "cannot restore", [ "idea.md" ])
+      with_replaced_singleton_method(Hive::ArtifactFirewall, :validate_and_restore, ->(*_) { bad_report }) do
+        assert_match(/could not restore reviewer output/, assert_raises(Hive::Reviewers::Custody::Tampered) {
+          Hive::Reviewers::Custody.call(ctx, outputs: [ out_path ]) { nil }
+        }.message)
+      end
+
+      with_replaced_singleton_method(Hive::ArtifactFirewall, :validate_and_restore, ->(*_) { bad_report }) do
+        with_replaced_singleton_method(Hive::Markers, :set, ->(*_, **_) { raise RuntimeError, "marker boom" }) do
+          assert_match(/could not restore reviewer output|marker boom/, assert_raises(StandardError) {
+            Hive::Reviewers::Custody.call(ctx, outputs: [ out_path ]) { nil }
+          }.message)
+        end
+      end
+      # Distinct error inside reject_outputs! when output restore succeeds but Markers.set raises.
+      ok_restore = Struct.new(:tampered?, :valid?, :restored?, :diagnostic, :tampered_labels).new(false, true, true, "", [])
+      calls = 0
+      with_replaced_singleton_method(Hive::ArtifactFirewall, :validate_and_restore, ->(*_) { (calls += 1) == 1 ? bad_report : ok_restore }) do
+        with_replaced_singleton_method(Hive::Markers, :set, ->(*_, **_) { raise RuntimeError, "marker boom" }) do
+          assert_match(/marker boom/, assert_raises(RuntimeError) {
+            Hive::Reviewers::Custody.call(ctx, outputs: [ out_path ]) { nil }
+          }.message)
+        end
+      end
+    end
+  end
+
   def test_run_returns_ok_when_agent_writes_expected_output_file
     with_tmp_dir do |dir|
       ctx = make_ctx(dir)

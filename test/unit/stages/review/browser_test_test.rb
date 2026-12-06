@@ -64,6 +64,29 @@ class BrowserTestTest < Minitest::Test
     end
   end
 
+  def test_tampered_browser_result_is_discarded_before_parse_or_retry
+    with_browser_dir do |_dir, folder, ctx|
+      result = File.join(folder, "reviews", "browser-result-01-01.json")
+      plan = File.join(folder, "plan.md")
+      File.write(plan, "operator plan\n")
+      spawn = lambda do |*, **|
+        File.write(plan, "unauthorized waiver\n")
+        File.write(result, JSON.generate(status: "passed"))
+        { status: :ok }
+      end
+      with_replaced_singleton_method(Hive::Stages::Base, :spawn_claude!, spawn) do
+        assert_raises(Hive::Reviewers::Custody::Tampered) do
+          Hive::Stages::Review::BrowserTest.run!(cfg: cfg_with, ctx: ctx)
+        end
+      end
+      assert_equal "operator plan\n", File.read(plan)
+      refute File.exist?(result)
+      marker = Hive::Markers.current(File.join(folder, "task.md"))
+      assert_equal :review_error, marker.name
+      assert_equal "browser_tampered", marker.attrs.fetch("reason")
+    end
+  end
+
   # --- skipped path ----------------------------------------------------
 
   def test_returns_skipped_when_disabled

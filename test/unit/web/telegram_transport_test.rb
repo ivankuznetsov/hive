@@ -87,8 +87,31 @@ class WebTelegramTransportTest < Minitest::Test
 
   private
 
-  # Canned [http_status, json_body] responses, keyed to the Bot-API shapes.
-  BOT_OK_USER = [ 200, { "ok" => true, "result" => { "id" => 1, "is_bot" => true, "first_name" => "B" } } ].freeze
+  # Canned [http_status, json_body] responses, keyed to the Bot-API shapes
+  # (getMe returns BotFullInfo in telegram-bot-ruby >= 2.10).
+  BOT_OK_USER = [
+    200,
+    {
+      "ok" => true,
+      "result" => {
+        "id" => 1,
+        "is_bot" => true,
+        "first_name" => "B",
+        "can_join_groups" => false,
+        "can_read_all_group_messages" => false,
+        "supports_guest_queries" => false,
+        "supports_inline_queries" => false,
+        "needs_inline_query_location" => false,
+        "can_connect_to_business" => false,
+        "has_main_web_app" => false,
+        "has_topics_enabled" => false,
+        "allows_users_to_create_topics" => false,
+        "has_topic_sidebar" => false,
+        "can_manage_bots" => false,
+        "supports_join_request_queries" => false
+      }
+    }
+  ].freeze
   SENT_MESSAGE = [
     200, { "ok" => true, "result" => { "message_id" => 1, "date" => 0, "chat" => { "id" => 1, "type" => "private" } } }
   ].freeze

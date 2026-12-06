@@ -57,7 +57,7 @@ module Hive
       end
 
       def command(args)
-        [ RbConfig.ruby, "-I#{Paths.lib_dir}", Paths.hive_bin, *args.map(&:to_s) ]
+        Paths.hive_command(args.map(&:to_s))
       end
 
       private

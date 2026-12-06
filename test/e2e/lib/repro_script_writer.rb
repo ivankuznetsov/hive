@@ -154,7 +154,7 @@ module Hive
         # inside the `( cd <sandbox> && ... )` subshell. The outer `cd <repo>`
         # at the script top doesn't apply within the subshell, so a relative
         # `-Ilib bin/hive` would look up paths under the sandbox and fail.
-        command = Shellwords.join([ RbConfig.ruby, "-I#{Paths.lib_dir}", Paths.hive_bin, *args ])
+        command = Shellwords.join(Paths.hive_command(args))
         command = Shellwords.join([ "env", *env.map { |key, value| "#{key}=#{value}" } ]) + " #{command}" unless env.empty?
 
         lines = [
@@ -342,7 +342,7 @@ module Hive
         # Match executor: if the caller didn't pin it and a stub is running,
         # auto-inject HIVE_RELEASES_API_URL=$HIVE_RELEASES_API_URL at runtime.
         injected = env.key?("HIVE_RELEASES_API_URL") ? "" : " ${HIVE_RELEASES_API_URL:+HIVE_RELEASES_API_URL=$HIVE_RELEASES_API_URL}"
-        command = Shellwords.join([ RbConfig.ruby, "-I#{Paths.lib_dir}", Paths.hive_bin, *args ])
+        command = Shellwords.join(Paths.hive_command(args))
         env_prefix = env_assignments.empty? ? "" : "#{Shellwords.join([ "env", *env_assignments ])} "
         [
           "# step #{step.position} spawn_background id=#{id}: hive #{args.join(' ')}",
@@ -434,11 +434,10 @@ module Hive
           "require 'hive'",
           "require #{File.join(Paths.e2e_root, 'lib', 'schemas').inspect}",
           "env = #{env.inspect}",
-          "args = #{args.inspect}",
           "cwd = #{cwd.inspect}",
           "expected = #{expected.inspect}",
           "schema_name = #{schema_name.inspect}",
-          "cmd = #{[ RbConfig.ruby, "-I#{Paths.lib_dir}", Paths.hive_bin ].inspect} + args",
+          "cmd = #{Paths.hive_command(args).inspect}",
           "out, err, status = Dir.chdir(cwd) { Open3.capture3(env, *cmd) }",
           "actual = status.exitstatus || -1",
           "abort(\"expected exit #{expected}, got \#{actual}\\n\#{err}\") unless expected.nil? || actual == expected.to_i",

@@ -170,6 +170,7 @@ class WebPackagedBootstrapTest < Minitest::Test
   def setup_fixture_source
     <<~'RUBY'
       require "hive"
+      require ENV.fetch("HIVE_TEST_STORAGE_BOOT")
       require "hive/commands/setup"
       require "hive/commands/babysit/service_installer"
       require "hive/commands/daemon/service_installer"

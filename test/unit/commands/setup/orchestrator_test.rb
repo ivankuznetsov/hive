@@ -130,7 +130,7 @@ class SetupOrchestratorTest < Minitest::Test
   # Run the given block with EVERY provisioning collaborator stubbed to a
   # benign success. Individual tests re-stub the one collaborator they
   # exercise on top of this baseline.
-  def with_all_collaborators_ok(diagnostics:)
+  def with_all_collaborators_ok(diagnostics:, agent_refused: false)
     fake_diag = Object.new
     fake_diag.define_singleton_method(:run) { diagnostics }
     # Precompute the installers in local scope: the `new` stubs are defined as
@@ -151,8 +151,8 @@ class SetupOrchestratorTest < Minitest::Test
       consent: { "granted" => false, "provenance" => "not_required" }.freeze,
       operation_results: [].freeze,
       final_health: [].freeze,
-      exit_code: 0,
-      classification: "no_op"
+      exit_code: agent_refused ? 64 : 0,
+      classification: agent_refused ? "refused" : "no_op"
     ).freeze
     agent_setup = Object.new
     agent_setup.define_singleton_method(:run) { agent_result }
@@ -276,6 +276,77 @@ class SetupOrchestratorTest < Minitest::Test
     assert payload["phases"].all? { |p| p["ok"] }, "every phase ok on the happy path"
   end
 
+  def test_agent_refusal_leaves_state_directory_absent
+    with_xdg_home do
+      with_all_collaborators_ok(diagnostics: diag(ok_row), agent_refused: true) do
+        unexpected = ->(**) { flunk "refused setup must skip storage preparation" }
+        with_replaced_singleton_method(Hive::RuntimeControlPlane::StorageAttributes, :prepare, unexpected) do
+          output = StringIO.new
+          assert_equal 1, Hive::Commands::Setup.new(json: true, yes: true, output: output).call
+          phase = JSON.parse(output.string).fetch("phases").find { |row| row["name"] == "agent_skills" }
+          assert_equal "refused", phase.fetch("classification")
+          refute_path_exists Hive::Paths.state_home
+        end
+      end
+    end
+  end
+
+  def test_prepares_fresh_xdg_storage_before_bootstrap_and_preserves_shared_hive_home
+    install = Hive::RuntimeControlPlane::Installation.method(:setup)
+    [ :xdg, :shared_json, :shared_text, :failed_chattr ].each do |scenario|
+      with_xdg_home do |sandbox|
+        shared = scenario != :xdg
+        state = shared ? File.join(sandbox, "shared") : Hive::Paths.state_home
+        populated = shared && scenario != :failed_chattr
+        if populated
+          Dir.mkdir(state, 0o700)
+          File.write(File.join(state, "keep"), "shared content")
+        end
+        mutations = []
+        runner = lambda do |command, *args|
+          case command
+          when "stat" then "9123683e btrfs"
+          when "lsattr" then "----------------#{mutations.empty? || scenario == :failed_chattr ? '-' : 'C'}----- #{args.last}"
+          when "chattr"
+            assert_empty Dir.children(state)
+            mutations << args.last
+            raise Errno::EACCES if scenario == :failed_chattr
+            ""
+          end
+        end
+        output = StringIO.new
+        json = scenario != :shared_text
+        with_env("HIVE_HOME" => shared ? state : nil) do
+          with_linux_storage(runner: runner) do
+            with_all_collaborators_ok(diagnostics: diag(ok_row)) do
+              with_replaced_singleton_method(Hive::RuntimeControlPlane::Installation, :setup, install) do
+                setup = Hive::Commands::Setup.new(json: json, yes: true, no_init: true, output: output)
+                setup.define_singleton_method(:bootstrap_qmd_if_missing) do |_diagnostics|
+                  File.write(File.join(state, "bootstrap-marker"), "")
+                end
+                assert_equal 0, setup.call
+              end
+            end
+          end
+        end
+        assert_equal(populated ? [] : [ state ], mutations)
+        assert File.file?(Hive::Paths.runtime_control_plane_path(state))
+        if shared
+          assert_equal "shared content", File.read(File.join(state, "keep")) if populated
+          assert_includes output.string, "chattr: Permission denied" if scenario == :failed_chattr
+          assert_equal 1, output.string.scan("wiki/commands/runtime.md#btrfs-nocow-migration").size
+        end
+        if json
+          payload = JSON.parse(output.string)
+          phase = payload.fetch("phases").find { |row| row["name"] == "runtime_control_plane" }
+          assert phase["ok"]
+          assert_equal shared ? 1 : 0, Array(phase["storage_warnings"]).size
+          assert_empty payload.fetch("warnings")
+        end
+      end
+    end
+  end
+
   def test_setup_json_and_stderr_include_deduplicated_alias_guidance
     output = StringIO.new
     error = StringIO.new
@@ -325,7 +396,14 @@ class SetupOrchestratorTest < Minitest::Test
           with_replaced_singleton_method(Hive::Commands::Daemon::ServiceInstaller, :new,
             ->(**_kw) { flunk "daemon must not be installed in --no-bootstrap" }) do
             stub_web_config do
-              Hive::Commands::Setup.new(json: true, no_bootstrap: true, output: output).call
+              with_xdg_home do
+                refuse = ->(**) { raise "diagnose-only attempted storage preparation" }
+                with_replaced_singleton_method(Hive::RuntimeControlPlane::StorageAttributes, :prepare, refuse) do
+                  result = Hive::Commands::Setup.new(json: true, no_bootstrap: true, output: output).call
+                  refute_path_exists Hive::Paths.state_home
+                  result
+                end
+              end
             end
           end
         end

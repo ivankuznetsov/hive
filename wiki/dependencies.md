@@ -21,6 +21,10 @@ rails-html-sanitizer 1.7.2 to address the November 2, 2026 HTML parsing and
 sanitization advisories. These are patch updates within the existing bundle
 constraints; CI audits both the root and web lockfiles.
 
+The web bundle uses websocket-driver 0.9.2 with websocket-extensions 0.3.0.
+The driver update addresses GHSA-pf93-24xc-xgxc in Action Cable's WebSocket
+dependency.
+
 ## Bundled secret detection
 
 Hive's release gem includes Betterleaks 1.8.1 for Linux/macOS on x64/arm64,

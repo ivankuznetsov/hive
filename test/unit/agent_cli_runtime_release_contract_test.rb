@@ -50,7 +50,7 @@ class AgentCliRuntimeReleaseContractTest < Minitest::Test
 
     assert_includes content,
                     "rubygems/configure-rubygems-credentials@" \
-                    "dc5a8d8553e6ee01fc26761a49e99e733d17954a"
+                    "c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f"
     publish = content.split(/^  publish:\n/, 2).fetch(1)
     assert_includes publish, "gem push \"$gem_file\""
     refute_includes publish, "gem build"

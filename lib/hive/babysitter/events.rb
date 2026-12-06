@@ -14,13 +14,20 @@ module Hive
         force-push
         pr-comment
         label-apply
+        label-remove
         give-up
         dry_run
+        sweep-eval
+        sweep-llm
+        sweep-card
+        sweep-close-propose
+        sweep-close
       ].freeze
 
       OUTCOMES = %w[
         success
         failure
+        unchanged
         conflict
         timeout
         budget_exhausted
@@ -36,6 +43,13 @@ module Hive
         ci_blocked
         dry_run
         shutdown
+        ready_to_merge
+        needs_polish
+        superseded
+        needs_redesign
+        unsafe_dep
+        stale_wait
+        close_blocked
       ].freeze
 
       module_function

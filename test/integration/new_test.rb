@@ -2,6 +2,7 @@ require "test_helper"
 require "json_schemer"
 require "hive/commands/init"
 require "hive/commands/new"
+require "hive/verify/opt_out"
 require "hive/cli"
 require "hive/task"
 require "hive/task_counter"
@@ -20,6 +21,24 @@ class NewTest < Minitest::Test
 
   def initialize_project(dir)
     Hive::Commands::Init.new(dir).call
+  end
+
+  def test_task_description_round_trips_as_one_frontmatter_scalar
+    with_tmp_global_config do
+      with_tmp_git_repo do |dir|
+        setup_project { initialize_project(dir) }
+        [ "\n", "\r\n", "\r", "\u0085", "\u2028", "\u2029" ].each_with_index do |separator, i|
+          text = [ "   quoted \"idea\" 🙂", 'verify_opt_out: "bypass"', "---", "  end  " ].join(separator)
+          slug = "scalar-#{i}"
+          capture_io { Hive::Commands::New.new(File.basename(dir), text, slug_override: slug).call! }
+          folder = File.join(dir, ".hive-state", "stages", "1-inbox", slug)
+          frontmatter = Hive::PlanFrontmatter.read(File.join(folder, "idea.md"))
+          assert_equal text, frontmatter.data.fetch("original_text")
+          refute frontmatter.data.key?("verify_opt_out")
+          assert_nil Hive::Verify::OptOut.read(folder)
+        end
+      end
+    end
   end
 
   def test_creates_idea_in_inbox
@@ -1104,7 +1123,7 @@ class NewTest < Minitest::Test
         glob = Dir[File.join(dir, ".hive-state", "stages", "1-inbox", "title-*")]
         assert_equal 1, glob.size
         idea = File.read(File.join(glob.first, "idea.md"))
-        assert_includes idea, "original_text: |\n  title"
+        assert_equal "title", Hive::PlanFrontmatter.read(File.join(glob.first, "idea.md")).data.fetch("original_text")
         assert_includes idea, "see ![](assets/bug-1.png)"
         refute_match(/^title$/m, idea.split("<!-- WAITING -->").first.lines.last(4).join)
 

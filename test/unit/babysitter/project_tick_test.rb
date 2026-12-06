@@ -387,6 +387,38 @@ class BabysitterProjectTickTest < Minitest::Test
     end
   end
 
+  def test_label_remove_counts_as_attempt_and_tick_shares_viewer_cache
+    with_tmp_dir do |dir|
+      project = project_entry(dir)
+      events = File.join(project.fetch("hive_state_path"), "babysitter", "events.jsonl")
+      FileUtils.mkdir_p(File.dirname(events))
+      File.write(events, JSON.generate(
+        "ts" => "2026-05-26T12:00:00Z", "pr" => 1, "action" => "label-remove", "outcome" => "success"
+      ) + "\n")
+      prs = [
+        { "number" => 1, "labels" => [], "mergeStateStatus" => "CLEAN", "updatedAt" => "2026-05-26T09:00:00Z" },
+        { "number" => 2, "labels" => [], "mergeStateStatus" => "CLEAN", "updatedAt" => "2026-05-26T10:00:00Z" }
+      ]
+      assert_equal [ 2, 1 ], Hive::Babysitter::ProjectTick.fair_order(prs, project).map { |pr| pr["number"] }
+
+      write_config(dir, babysitter: { "enabled" => true, "labels_ignore" => [], "max_concurrent_prs" => 2 })
+      logger = make_logger(dir)
+      caches = []
+      with_replaced_singleton_method(Hive::Gh, :list_open_prs, ->(_path, **_kwargs) { prs }) do
+        with_replaced_singleton_method(Hive::Babysitter::PrFixer, :run, lambda { |_pr, _proj, _cfg, **kwargs|
+          caches << kwargs.fetch(:viewer_cache)
+          :already_green
+        }) do
+          Hive::Babysitter::ProjectTick.run(project, dry_run: false, logger: logger, inflight: Set.new)
+        end
+      end
+      assert_equal 2, caches.size
+      assert_same caches[0], caches[1], "selected PRs in one tick must share a viewer_cache"
+    ensure
+      logger&.close
+    end
+  end
+
   def test_missing_or_unreadable_attempt_log_means_no_history
     with_tmp_dir do |dir|
       project = project_entry(dir)
@@ -838,6 +870,90 @@ class BabysitterProjectTickTest < Minitest::Test
 
       refute_path_exists File.join(project.fetch("hive_state_path"), "babysitter", "events.jsonl")
       refute_path_exists File.join(project.fetch("hive_state_path"), "babysitter", "status.md")
+    end
+  end
+
+  def test_runs_sweep_pass_when_enabled_reusing_open_prs_and_maps_unsafe_dep_to_needs_human
+    with_tmp_dir do |dir|
+      project = project_entry(dir)
+      write_config(
+        dir,
+        babysitter: {
+          "enabled" => true,
+          "max_concurrent_prs" => 2,
+          "sweep" => { "enabled" => true, "dry_run" => true }
+        }
+      )
+      prs = [ { "number" => 7, "headRefName" => "dep-bump", "labels" => [], "updatedAt" => "2026-05-26T10:00:00Z" } ]
+      logger = make_logger(dir)
+      sweep_calls = []
+
+      with_replaced_singleton_method(Hive::Gh, :list_open_prs, ->(*_a, **_k) { prs }) do
+        with_replaced_singleton_method(Hive::Babysitter::PrFixer, :run, lambda { |_pr, _proj, _cfg, detail_sink: nil, **_k|
+          detail_sink&.call({ "mergeable" => "MERGEABLE" })
+          :unsafe_dep
+        }) do
+          with_replaced_singleton_method(Hive::Babysitter::SweepPass, :run, lambda { |_proj, _cfg, **kwargs|
+            sweep_calls << kwargs
+            { ran: true, dry_run: true, evaluated: 1, interrupted: true, counts: { "UNSAFE_DEP" => 1 }, prs: [] }
+          }) do
+            summary = Hive::Babysitter::ProjectTick.run(
+              project, dry_run: false, logger: logger, inflight: Set.new, detailed: true
+            )
+            assert_equal 1, summary[:needs_human]
+            assert_equal :operator, Hive::Babysitter::ProjectTick.outcome_class(:unsafe_dep)
+            assert_equal true, summary[:interrupted]
+            assert_equal true, summary.dig(:sweep, :ran)
+          end
+        end
+      end
+
+      assert_equal 1, sweep_calls.size
+      assert_equal prs, sweep_calls.first.fetch(:open_prs)
+      assert_equal({ 7 => { "mergeable" => "MERGEABLE" } }, sweep_calls.first.fetch(:status_by_pr))
+    ensure
+      logger&.close
+    end
+  end
+
+  def test_project_tick_does_not_pass_stale_status_to_sweep_after_rebase_or_fix
+    with_tmp_dir do |dir|
+      project = project_entry(dir)
+      write_config(
+        dir,
+        babysitter: {
+          "enabled" => true,
+          "max_concurrent_prs" => 2,
+          "sweep" => { "enabled" => true, "dry_run" => true }
+        }
+      )
+      prs = [
+        { "number" => 11, "headRefName" => "rebased-pr", "labels" => [], "updatedAt" => "2026-05-26T10:00:00Z" },
+        { "number" => 12, "headRefName" => "fixed-pr", "labels" => [], "updatedAt" => "2026-05-26T10:01:00Z" }
+      ]
+      logger = make_logger(dir)
+      sweep_calls = []
+
+      with_replaced_singleton_method(Hive::Gh, :list_open_prs, ->(*_a, **_k) { prs }) do
+        with_replaced_singleton_method(Hive::Babysitter::PrFixer, :run, lambda { |pr, _proj, _cfg, detail_sink: nil, **_k|
+          detail_sink&.call({ "headRefOid" => "stale" })
+          pr["number"] == 11 ? :rebased : :success
+        }) do
+          with_replaced_singleton_method(Hive::Babysitter::SweepPass, :run, lambda { |_proj, _cfg, **kwargs|
+            sweep_calls << kwargs
+            { ran: true, dry_run: true, evaluated: 2, interrupted: false, counts: {}, prs: [] }
+          }) do
+            Hive::Babysitter::ProjectTick.run(
+              project, dry_run: false, logger: logger, inflight: Set.new, detailed: true
+            )
+          end
+        end
+      end
+
+      assert_equal 1, sweep_calls.size
+      assert_equal({}, sweep_calls.first.fetch(:status_by_pr))
+    ensure
+      logger&.close
     end
   end
 end

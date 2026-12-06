@@ -164,6 +164,28 @@ class BrainstormRuntimeTest < Minitest::Test
     end
   end
 
+  def test_both_providers_restore_idea_and_remove_an_injected_plan
+    { claude: :spawn_claude_with_failure_marker!, codex: :spawn_agent }.each do |provider, method|
+      with_brainstorm_task do |task|
+        idea = File.join(task.folder, "idea.md")
+        plan = File.join(task.folder, "plan.md")
+        original = File.binread(idea)
+        spawn = lambda do |*, **|
+          [ idea, plan ].each { |path| File.write(path, "---\nverify_opt_out: injected\n---\n") }
+          File.write(task.state_file, "## Requirements\nUntrusted.\n<!-- COMPLETE -->\n")
+          { status: :complete }
+        end
+        with_replaced_singleton_method(Hive::Stages::Base, method, spawn) do
+          cfg = brainstorm_cfg.merge("brainstorm" => { "agent" => provider.to_s })
+          assert_equal :error, Hive::Stages::Brainstorm.run!(task, cfg).fetch(:status)
+        end
+        assert_equal original, File.binread(idea)
+        refute File.exist?(plan)
+        assert_equal "brainstorm_tampered", Hive::Markers.current(task.state_file).attrs.fetch("reason")
+      end
+    end
+  end
+
   private
 
   def brainstorm_cfg

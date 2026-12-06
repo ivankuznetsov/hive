@@ -19,6 +19,10 @@ module Hive::AgentSupport::Agy
     "orchestrator (argon)" => "gemini-pro-orchestrator-argon"
   }.freeze
 
+  EFFORT_TIERS = %w[low medium high xhigh max].freeze
+  MODEL_EFFORT_SUFFIX = /-(#{EFFORT_TIERS.join('|')})\z/i
+  private_constant :MODEL_EFFORT_SUFFIX
+
   autoload :Skills, "hive/agent_support/agy/skills"
   autoload :SetupAdapter, "hive/agent_support/agy/setup_adapter"
   autoload :Stream, "hive/agent_support/agy/stream"
@@ -28,6 +32,7 @@ module Hive::AgentSupport::Agy
   def credential_path(home: nil)
     AgentCliRuntime::Profiles.agy_auth_path(home:, env: ENV)
   end
+  def verify_author_credential(_profile) = [ credential_path, ".gemini/antigravity-cli/antigravity-oauth-token" ]
 
   def config_directory(environment: ENV)
     AgentCliRuntime::Profiles.fetch(:agy).configuration_directory(
@@ -97,6 +102,25 @@ module Hive::AgentSupport::Agy
     end
 
     raw
+  end
+
+  # `agy` rejects `--model <base>-<tier>` when an explicit `--effort` selects a
+  # different tier. Strip only a conflicting trailing tier suffix so `agy`
+  # resolves `<base>` at the requested effort while preserving matching tiers,
+  # effort-free launches, and non-tiered models (e.g. orchestrators). Kept local
+  # alongside `agent-cli-runtime` so installed Hive continues working against
+  # the published 0.2.5 component.
+  def model_for_effort(model, effort)
+    normalized_model = model.to_s
+    normalized_effort = effort.to_s.strip.downcase
+    return normalized_model if normalized_effort.empty?
+
+    match = normalized_model.match(MODEL_EFFORT_SUFFIX)
+    return normalized_model unless match
+    return normalized_model if match[1].downcase == normalized_effort
+
+    base = match.pre_match
+    base.empty? ? normalized_model : base
   end
 
   def extract_message(data)

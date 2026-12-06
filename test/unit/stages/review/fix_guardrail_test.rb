@@ -45,6 +45,41 @@ class FixGuardrailTest < Minitest::Test
 
   # --- skipped paths ----------------------------------------------------
 
+  def test_auto_fix_cannot_remove_or_rename_verification_added_on_task_branch
+    %w[delete rename].each do |action|
+      with_tmp_git_repo do |dir|
+        run!("git", "-C", dir, "checkout", "-qb", "task")
+        path = ".hive/verify/run"
+        FileUtils.mkdir_p(File.join(dir, File.dirname(path)))
+        File.write(File.join(dir, path), "#!/bin/sh\n")
+        run!("git", "-C", dir, "add", path)
+        run!("git", "-C", dir, "commit", "-qm", "add verification")
+        base = IO.popen([ "git", "-C", dir, "rev-parse", "HEAD" ], &:read).strip
+        args = action == "delete" ? [ "rm", path ] : [ "mv", path, "old-run" ]
+        run!("git", "-C", dir, *args)
+        run!("git", "-C", dir, "commit", "-qm", "remove verification")
+        result = Hive::Stages::Review::FixGuardrail.run!(cfg: cfg, ctx: make_ctx(dir), base_sha: base, head_sha: "HEAD")
+        assert_includes result.matches.map(&:pattern_name), "verify_harness_edit", action
+      end
+    end
+  end
+
+  def test_auto_fix_protects_gate_files_comments_and_skips
+    {
+      "web/config/brakeman.ignore" => [ "{}", "security_ignore_edit" ],
+      ".rubocop_todo.yml" => [ "{}", "security_ignore_edit" ],
+      "lib/app.js" => [ "// eslint-disable-next-line", "linter_disable_comment" ],
+      "lib/check.js" => [ "it.skip('disabled')", "test_skip_added" ],
+      "test/component_test.rb" => [ "  skip 'disabled'", "ruby_test_skip" ],
+      "lib/component.rb" => [ "  def skip_check = 0", nil ]
+    }.each do |file, (line, expected)|
+      with_two_commits(file: file, content: line) do |dir, base, head|
+        result = Hive::Stages::Review::FixGuardrail.run!(cfg: cfg, ctx: make_ctx(dir), base_sha: base, head_sha: head)
+        expected ? assert_includes(result.matches.map(&:pattern_name), expected, file) : assert_empty(result.matches)
+      end
+    end
+  end
+
   def test_skipped_when_disabled
     with_two_commits(file: "innocent.rb", content: "class A\nend\n") do |dir, base, head|
       result = Hive::Stages::Review::FixGuardrail.run!(

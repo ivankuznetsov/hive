@@ -41,6 +41,19 @@ class CliUsageContractsTest < Minitest::Test
     )
   end
 
+  def test_verify_usage_contract_cold_loads_only_for_doctor
+    out = cold_ruby(<<~RUBY)
+      require "hive/cli_usage_contracts"
+      puts JSON.generate([
+        Hive::CliUsageContracts.contract(%w[verify doctor --bogus]),
+        Hive::CliUsageContracts.contract(%w[verify init --bogus]),
+        Hive::CliUsageContracts.contract(%w[verify --agent doctor init --bogus]),
+        Hive::CliUsageContracts.contract(%w[verify other --bogus])
+      ])
+    RUBY
+    assert_equal [ { "schema" => "hive-verify-doctor", "error_kind" => "usage" }, nil, nil, nil ], JSON.parse(out)
+  end
+
   def test_act_variant_preserves_action_identity_from_positionals
     contract = Hive::CliUsageContracts.contract(%w[act workflow.advance demo:task --observation abc])
     assert_equal "hive-act", contract.fetch(:schema)

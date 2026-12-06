@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "hive-verify-doctor.v1.json",
+  "title": "hive verify doctor",
+  "oneOf": [{ "$ref": "#/$defs/Report" }, { "$ref": "#/$defs/ErrorPayload" }],
+  "$defs": {
+    "Surfaces": {
+      "type": "array", "uniqueItems": true,
+      "items": { "enum": ["web", "cli", "api", "worker"] }
+    },
+    "Report": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema", "schema_version", "ok", "detected_surfaces", "checks"],
+      "properties": {
+        "schema": { "const": "hive-verify-doctor" },
+        "schema_version": { "const": 1 },
+        "ok": { "type": "boolean" },
+        "mode": { "enum": ["auto", "required", "disabled"] },
+        "path": { "type": "string" },
+        "detected_surfaces": { "$ref": "#/$defs/Surfaces" },
+        "surfaces": { "$ref": "#/$defs/Surfaces" },
+        "capabilities": { "type": "array", "uniqueItems": true, "items": { "type": "string" } },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["name", "ok", "message"],
+            "properties": {
+              "name": { "type": "string" }, "ok": { "type": "boolean" }, "message": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "ErrorPayload": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema", "schema_version", "ok", "error_class", "error_kind", "exit_code", "message"],
+      "properties": {
+        "schema": { "const": "hive-verify-doctor" },
+        "schema_version": { "const": 1 },
+        "ok": { "const": false },
+        "error_class": { "type": "string" },
+        "error_kind": { "enum": ["config", "usage"] },
+        "exit_code": { "type": "integer" },
+        "message": { "type": "string" }
+      }
+    }
+  }
+}

@@ -830,6 +830,19 @@ class GhUnitTest < Minitest::Test
     end
   end
 
+  def test_pr_state_returns_state_and_rejects_non_hash
+    status = Hive::Gh::CommandStatus.new(exitstatus: 0)
+    with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_args, **_kwargs) { [ '{"state":"MERGED"}', "", status ] }) do
+      assert_equal "MERGED", Hive::Gh.pr_state("https://example.com/pr/42")
+    end
+    with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_args, **_kwargs) { [ "[]", "", status ] }) do
+      err = assert_raises(Hive::GhError) { Hive::Gh.pr_state("https://example.com/pr/42") }
+      assert_match(/expected Hash/, err.message)
+    end
+    assert_equal({ "host" => "github.com", "repository" => "acme/demo" },
+                 Hive::Gh.repository_identity_from_remote("git@github.com:acme/demo.git"))
+  end
+
   # --- push_branch returns PushResult, push_branch! hard-fails ---------
 
   def test_push_branch_returns_push_result_on_failure
@@ -1241,8 +1254,89 @@ def test_list_open_prs_parses_gh_json_array
     assert_equal 42, prs.first.fetch("number")
   end
   assert_includes captured.first, "list"
-  assert_match(/(^|,)mergeStateStatus(,|$)/, captured.first.fetch(captured.first.index("--json") + 1))
+  requested_fields = captured.first.fetch(captured.first.index("--json") + 1).split(",")
+  %w[
+    mergeStateStatus headRefOid title createdAt mergeable reviewDecision additions deletions changedFiles
+  ].each do |field|
+    assert_includes requested_fields, field
+  end
   assert_equal "/tmp/repo", captured.last.fetch(:chdir)
+end
+
+def test_pr_changed_files_paginates_and_raises_on_errors
+  ok = Hive::Gh::CommandStatus.new(exitstatus: 0)
+  fail_status = Hive::Gh::CommandStatus.new(exitstatus: 1)
+  id = { "host" => "github.com", "repository" => "acme/demo" }
+
+  paginated = "[\"lib/a.rb\",\" \"]\n[\"lib/b.rb\",\"lib/a.rb\"]\n"
+  captured = nil
+  with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(_p, **_k) { id }) do
+    with_replaced_singleton_method(Hive::Gh, :capture3, lambda { |*cmd, **kwargs|
+      captured = [ cmd, kwargs ]
+      [ paginated, "", ok ]
+    }) do
+      assert_equal %w[lib/a.rb lib/b.rb], Hive::Gh.pr_changed_files("/tmp/repo", 42)
+    end
+  end
+  assert_equal [
+    "gh", "api", "--hostname", "github.com", "--paginate",
+    "repos/acme/demo/pulls/42/files?per_page=100", "--jq", "[.[].filename]"
+  ], captured.first
+  assert_equal "/tmp/repo", captured.last.fetch(:chdir)
+
+  # Single-page array and empty response
+  with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_c, **_k) { [ '["lib/only.rb"]', "", ok ] }) do
+    assert_equal %w[lib/only.rb], Hive::Gh.pr_changed_files("/tmp/repo", 42, identity: id)
+  end
+  with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_c, **_k) { [ "  \n", "", ok ] }) do
+    assert_equal [], Hive::Gh.pr_changed_files("/tmp/repo", 42, identity: id)
+  end
+
+  # Invalid PR number, non-zero exit, non-array JSON, multi-line non-array, and unparseable JSON
+  assert_raises(Hive::GhError) { Hive::Gh.pr_changed_files("/tmp/repo", 0, identity: id) }
+  with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_c, **_k) { [ "", "boom", fail_status ] }) do
+    assert_raises(Hive::GhError) { Hive::Gh.pr_changed_files("/tmp/repo", 42, identity: id) }
+  end
+  with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_c, **_k) { [ "{}", "", ok ] }) do
+    assert_raises(Hive::GhError) { Hive::Gh.pr_changed_files("/tmp/repo", 42, identity: id) }
+  end
+  with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_c, **_k) { [ "[\"a.rb\"]\n{\"bad\":1}\n", "", ok ] }) do
+    assert_raises(Hive::GhError) { Hive::Gh.pr_changed_files("/tmp/repo", 42, identity: id) }
+  end
+  with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_c, **_k) { [ "{bad", "", ok ] }) do
+    assert_raises(Hive::GhError) { Hive::Gh.pr_changed_files("/tmp/repo", 42, identity: id) }
+  end
+end
+
+def test_pr_file_content_fetches_raw_file_at_ref_and_validates_inputs
+  ok = Hive::Gh::CommandStatus.new(exitstatus: 0)
+  fail_status = Hive::Gh::CommandStatus.new(exitstatus: 1)
+  id = { "host" => "github.com", "repository" => "acme/demo" }
+  sha = "a" * 40
+  captured = nil
+
+  with_replaced_singleton_method(Hive::Gh, :repository_identity, ->(_p, **_k) { id }) do
+    with_replaced_singleton_method(Hive::Gh, :capture3, lambda { |*cmd, **kwargs|
+      captured = [ cmd, kwargs ]
+      [ "name: Release\n", "", ok ]
+    }) do
+      out = Hive::Gh.pr_file_content("/tmp/repo", path: ".github/workflows/release.yml", ref: sha)
+      assert_equal "name: Release\n", out
+    end
+  end
+  assert_equal [
+    "gh", "api", "--hostname", "github.com",
+    "-H", "Accept: application/vnd.github.raw+json",
+    "repos/acme/demo/contents/.github/workflows/release.yml?ref=#{sha}"
+  ], captured.first
+  assert_equal 256 * 1024, captured.last.fetch(:max_stdout_bytes)
+
+  assert_raises(Hive::GhError) { Hive::Gh.pr_file_content("/tmp/repo", path: "../secret", ref: sha, identity: id) }
+  assert_raises(Hive::GhError) { Hive::Gh.pr_file_content("/tmp/repo", path: "/etc/passwd", ref: sha, identity: id) }
+  assert_raises(Hive::GhError) { Hive::Gh.pr_file_content("/tmp/repo", path: "lib/a.rb", ref: "bad ref", identity: id) }
+  with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_c, **_k) { [ "", "not found", fail_status ] }) do
+    assert_raises(Hive::GhError) { Hive::Gh.pr_file_content("/tmp/repo", path: "lib/a.rb", ref: sha, identity: id) }
+  end
 end
 
 def test_list_open_prs_raises_on_gh_error
@@ -1717,6 +1811,40 @@ def test_failing_job_logs_support_check_urls_and_legacy_status_contexts
     assert_includes logs.last.fetch("log"), "no job id available"
   end
   assert calls.any? { |cmd| cmd.include?("--job") && cmd.include?("12345") }
+end
+
+def test_failing_jobs_from_rollup_includes_action_required_and_startup_failure
+  rollup = {
+    "statusCheckRollup" => [
+      { "name" => "unit", "databaseId" => 11, "conclusion" => "FAILURE" },
+      { "name" => "slow", "databaseId" => 12, "conclusion" => "TIMED_OUT" },
+      { "name" => "cancelled", "databaseId" => 13, "conclusion" => "CANCELLED" },
+      { "name" => "approval-gate", "databaseId" => 14, "conclusion" => "ACTION_REQUIRED" },
+      { "name" => "broken-yaml", "databaseId" => 15, "conclusion" => "STARTUP_FAILURE" },
+      { "name" => "status-fail", "databaseId" => 16, "status" => "FAILURE" },
+      { "context" => "legacy-fail", "state" => "FAILURE" },
+      { "context" => "legacy-error", "state" => "ERROR" },
+      { "name" => "ok", "databaseId" => 17, "conclusion" => "SUCCESS" },
+      "non-hash"
+    ]
+  }
+
+  failing = Hive::Gh.failing_jobs_from_rollup(rollup)
+  assert_equal %w[unit slow cancelled approval-gate broken-yaml status-fail legacy-fail legacy-error],
+               failing.map { |entry| entry["name"] || entry["context"] }
+
+  status = Hive::Gh::CommandStatus.new(exitstatus: 0)
+  action_rollup = {
+    "statusCheckRollup" => [
+      { "name" => "approval-gate", "databaseId" => 14, "conclusion" => "ACTION_REQUIRED" },
+      { "name" => "broken-yaml", "databaseId" => 15, "conclusion" => "STARTUP_FAILURE" }
+    ]
+  }
+  with_replaced_singleton_method(Hive::Gh, :capture3, ->(*_cmd, **_k) { [ "workflow error", "", status ] }) do
+    logs = Hive::Gh.failing_jobs_with_logs("/tmp/repo", action_rollup, byte_cap: 1024)
+    assert_equal %w[approval-gate broken-yaml], logs.map { |entry| entry.fetch("name") }
+    assert_equal [ 14, 15 ], logs.map { |entry| entry.fetch("job_id") }
+  end
 end
 
 def test_push_branch_rejects_conflicting_or_invalid_exact_leases

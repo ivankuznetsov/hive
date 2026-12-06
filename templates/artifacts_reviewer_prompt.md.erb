@@ -33,7 +33,12 @@ descriptor. The video remains the user-facing proof; the storyboard is the
 safe semantic-review view. Judge whether each
 claim is meaningfully demonstrated and whether each exclusion is justified by
 the frozen diff. Independently read `task.md`, `plan.md` when present, and the
-controller-materialized exact diff above. Reject the package if its claims omit a requested outcome even when its
+controller-materialized exact diff above. Judge strictly against the frozen requirement, the plan verification contract,
+and the declared fixture boundaries. Do not invent new requirements or require
+production integrations outside those boundaries. Blocked offline third-party CDN
+requests (fonts, tiles or external stylesheets) alone are non-fatal. A same-origin
+HTTP 5xx or an uncaught browser `pageerror` is a session failure.
+Reject the package if its claims omit a requested outcome even when its
 changed-path traceability is complete. Reject unrelated fixtures, mismatched
 states, vague evidence, or proof that does not establish the named outcome.
 Reject generated slides, diagrams, narrated summaries, or pictures of test
@@ -47,8 +52,8 @@ change to repair a demonstrated product defect before truthful proof can exist.
 Missing screenshots, unavailable historical captures, unsupported capture tools,
 or collector environment limitations alone are not implementation defects:
 use `blocked` with the exact collection limitation, never `rework` to demand
-evidence-tooling improvements. Hive records evidence-only limitations and
-continues without claiming accepted proof. If any target needs a product repository
+evidence-tooling improvements. An enforced task stays blocked on collection limitations. A missing adapter or
+coverage explicitly required by the plan is a repository deliverable. If any target needs a product repository
 change, prefer `rework` over another non-accepted verdict. Use `blocked` for
 evidence that cannot be collected with available tools, credentials, or
 environment; state the unverified outcome precisely. Hive records the exact immutable representation

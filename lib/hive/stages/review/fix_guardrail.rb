@@ -39,7 +39,7 @@ module Hive
           patterns = resolve_patterns(cfg)
           waivers = resolve_waivers(cfg)
           found = scope_to_task_changes(ctx.worktree_path, ctx.default_branch, head_sha,
-                                        scan_diff(diff, patterns), patterns)
+                                        scan_diff(diff, patterns), patterns, base: base_sha)
           matches, waived = found.partition do |match|
             !waivers.include?([ match.pattern_name, match.match_sha256 ])
           end
@@ -94,7 +94,7 @@ module Hive
         # superset) when the upstream ref is unset or unresolvable, the
         # histories share no merge base, or head is already reachable
         # from upstream. git failure on the task diff itself raises.
-        def scope_to_task_changes(worktree_path, upstream_ref, head, matches, patterns)
+        def scope_to_task_changes(worktree_path, upstream_ref, head, matches, patterns, base: nil)
           return matches if matches.empty?
 
           fork_point = task_fork_point(worktree_path, upstream_ref, head)
@@ -102,6 +102,16 @@ module Hive
 
           owned = scan_diff(capture_diff(worktree_path, fork_point, head), patterns)
                   .to_set { |match| task_match_key(match) }
+          # A fix can delete the only copy of a task-authored adapter. Its
+          # path is then visible only in the task tree preceding the fix.
+          if base && matches.any? { |match| match.pattern_name == "verify_harness_edit" }
+            base_fork = task_fork_point(worktree_path, upstream_ref, base)
+            if base_fork
+              scan_diff(capture_diff(worktree_path, base_fork, base), patterns).each do |match|
+                owned.add(task_match_key(match)) if match.pattern_name == "verify_harness_edit"
+              end
+            end
+          end
           matches.select { |match| owned.include?(task_match_key(match)) }
         end
 
@@ -140,6 +150,11 @@ module Hive
         def resolve_patterns(cfg)
           overrides = cfg.dig("review", "fix", "guardrail", "patterns_override") || {}
           patterns = Patterns::DEFAULTS.dup
+          directory = File.dirname(cfg.dig("verify", "path") || ".hive/verify/run")
+          configured = directory == "." ? /./ : %r{\A#{Regexp.escape(directory)}/}
+          patterns[:verify_harness_edit] = patterns.fetch(:verify_harness_edit).merge(
+            regex: Regexp.union(patterns.fetch(:verify_harness_edit).fetch(:regex), configured)
+          )
 
           overrides.each do |name, value|
             sym = name.to_sym
@@ -265,6 +280,10 @@ module Hive
               next
             end
 
+            if current_file && chomped.match?(/\A(?:new|old|deleted file|new file) mode /)
+              add_file_path_matches(matches, patterns, current_file)
+            end
+
             # Mode-change line: "new mode 100755" / "old mode 100644".
             patterns.each do |name, spec|
               next unless spec[:targets] == :raw_diff_header
@@ -288,6 +307,7 @@ module Hive
 
             patterns.each do |name, spec|
               next unless spec[:targets] == :code
+              next if spec[:file_regex] && !spec[:file_regex].match?(current_file.to_s)
 
               # Dispatch on the descriptor's explicit detector strategy,
               # not on the pattern name — a Hash override of any default
@@ -327,7 +347,7 @@ module Hive
               )
             end
           end
-          matches
+          matches.uniq
         end
 
         # Evaluate :file_path patterns against a path extracted from a

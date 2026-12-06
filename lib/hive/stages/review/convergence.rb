@@ -41,6 +41,7 @@ module Hive
 
         def reviewer_section(cfg, pass)
           lines = [ "Review scope rules (pass #{pass}):", "" ]
+          lines << "For every High finding include the repro command and observed failing output, or tag it [unrun]. Name the blast radius of the proposed fix."
           lines << PROCESS_EVIDENCE_RULE
           if verify_only?(cfg, pass)
             lines << "- This is a VERIFY-ONLY pass. Report only findings that are still " \
@@ -57,6 +58,7 @@ module Hive
 
         def triage_section(cfg, pass)
           lines = [ "## Convergence rules (pass #{pass})", "" ]
+          lines << "[unrun] High findings require ESCALATE. A missing planned .hive/verify/ deliverable is an implementation finding."
           lines << "These rules take precedence over the bias rules below."
           lines << ""
           lines << "- **Release-evidence gates are RESOLVED/NO-FIX.** Findings asking to sign off " \

@@ -16,7 +16,7 @@ module Hive::AgentSupport::Pi::Runtime
 
   def self.compile_evidence_actor(host:, task_folder:, package_root:, profile:, environment:,
                                      mailbox_root:, writable_root:, hive_executable:,
-                                     browser: false)
+                                     browser: false, verify_runner_active: false, restart_timeout_sec: 165)
     unless profile.name == :pi
       raise Hive::ConfigError, "managed Pi evidence runtime requires the Pi agent"
     end
@@ -51,16 +51,15 @@ module Hive::AgentSupport::Pi::Runtime
         writable_root: writable_root,
         task_relative_write_root: task_relative_write_root,
         hive_executable: File.join("/hive-runtime", hive_relative),
-        browser: browser
+        browser:, verify_runner_active:, restart_timeout_sec:
       ),
       mode: 0o600
     )
 
     tool_names = %w[read ls grep find evidence_write evidence_terminal]
-    if browser
-      tool_names << "evidence_browser"
-      tool_names << "evidence_server"
-    end
+    tool_names << "evidence_browser" if browser
+    tool_names << "evidence_server" if browser && !verify_runner_active
+    tool_names << "evidence_restart" if verify_runner_active
     flags = [
       "--no-builtin-tools", "--no-extensions", "--no-skills",
       "--no-prompt-templates", "--no-context-files",
@@ -250,7 +249,8 @@ module Hive::AgentSupport::Pi::Runtime
   end
 
   def self.evidence_extension(source_root:, task_root:, writable_root:,
-                                 task_relative_write_root:, hive_executable:, browser:)
+                                 task_relative_write_root:, hive_executable:, browser:,
+                                 verify_runner_active: false, restart_timeout_sec: 165)
     browser_tool = if browser
       <<~TYPESCRIPT
         pi.registerTool(defineTool({
@@ -267,6 +267,23 @@ module Hive::AgentSupport::Pi::Runtime
           }
         }));
 
+      TYPESCRIPT
+    end
+
+    lifecycle_tool = if verify_runner_active
+      <<~TYPESCRIPT
+        pi.registerTool(defineTool({
+          name: "evidence_restart",
+          label: "Restart the verification runtime",
+          description: "Restart the seeded project runtime and wait for its replacement to pass doctor.",
+          parameters: Type.Object({}),
+          async execute(_id, _params, signal) {
+            return runHive(["evidence", "restart", "--json"], signal, #{(Integer(restart_timeout_sec) + 10) * 1000});
+          }
+        }));
+      TYPESCRIPT
+    elsif browser
+      <<~TYPESCRIPT
         pi.registerTool(defineTool({
           name: "evidence_server",
           label: "Start project evidence server",
@@ -382,6 +399,7 @@ module Hive::AgentSupport::Pi::Runtime
         }));
 
         #{browser_tool}
+        #{lifecycle_tool}
       }
     TYPESCRIPT
   end

@@ -23,6 +23,7 @@ module Hive::AgentSupport::Muse
   module_function
 
   def credential_path(home: nil) = AgentCliRuntime::Profiles.muse_auth_path(home:, env: ENV)
+  def verify_author_credential(_profile) = [ credential_path, ".config/muse/auth.json" ]
   def config_directory(environment: ENV)
     AgentCliRuntime::Profiles.muse_configuration_directory(
       home: environment["HOME"], env: environment

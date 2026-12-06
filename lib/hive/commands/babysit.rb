@@ -1,14 +1,17 @@
 require "fileutils"
+require "json"
 require "time"
 require "yaml"
 require "hive/config"
 require "hive/invoked_binary"
 require "hive/one_shot/babysitter_adapter"
+require "hive/one_shot/project_guard"
 require "hive/paths"
 require "hive/lock"
 require "hive/pid_file"
 require "hive/babysitter/dispatcher"
 require "hive/babysitter/logger"
+require "hive/babysitter/sweep_pass"
 require "hive/commands/service_installer/result_presenter"
 require "hive/runtime_control_plane/database"
 require "hive/runtime_control_plane/lifecycle_repository"
@@ -19,7 +22,7 @@ module Hive
       include Hive::PidFile
       include Hive::Commands::ServiceInstaller::ResultPresenter
 
-      VALID_SUBCOMMANDS = %w[start stop restart status reload tail install].freeze
+      VALID_SUBCOMMANDS = %w[start stop restart status reload tail install sweep].freeze
       # Give an active PR repair tick time to drain; PrFixer may be inside
       # a synchronous agent spawn with child processes and temporary worktrees.
       STOP_GRACE_SEC = 600
@@ -61,6 +64,7 @@ module Hive
         when "reload"  then reload_daemon
         when "tail"    then tail_daemon
         when "install" then install_babysitter
+        when "sweep"   then sweep_project
         end
       end
 
@@ -81,6 +85,68 @@ module Hive
           hive_home: @hive_home
         )
         perform_service_install(installer)
+      end
+
+      def sweep_project
+        raise Hive::InvalidTaskPath, "hive babysit sweep: --all is not supported; pass PROJECT" if @all
+        raise Hive::InvalidTaskPath, "hive babysit sweep: --detach is a service-only option" if @detach
+        raise Hive::InvalidTaskPath, "hive babysit sweep: missing PROJECT" unless present?(@target)
+
+        entry = Hive::Config.find_project(@target)
+        unless entry
+          raise Hive::InvalidTaskPath,
+                "hive babysit sweep: unknown project #{@target.inspect} " \
+                "(see `hive status` for the registered set)"
+        end
+
+        cfg = Hive::Config.load(entry.fetch("path"))
+        state_root = entry["hive_state_path"].to_s
+        state_root = File.join(entry.fetch("path"), ".hive-state") if state_root.empty?
+        guard = Hive::OneShot::ProjectGuard.new(
+          state_root: state_root,
+          project: entry.fetch("name"),
+          kind: :babysitter,
+          lock_name: Hive::Babysitter::ProjectTick::EXECUTION_LOCK_NAME
+        )
+        summary = guard.synchronize do
+          Hive::Babysitter::SweepPass.run(
+            entry,
+            cfg,
+            dry_run: @dry_run,
+            force: true
+          )
+        end
+
+        raise Hive::GhError, summary.dig(:error, :message) if summary[:error]
+
+        render_sweep_output(entry, summary)
+        summary
+      end
+
+      def render_sweep_output(entry, summary)
+        if @json
+          payload = {
+            "project" => entry.fetch("name"),
+            "dry_run" => summary.fetch(:dry_run),
+            "evaluated" => summary.fetch(:evaluated),
+            "interrupted" => summary.fetch(:interrupted),
+            "counts" => summary.fetch(:counts),
+            "prs" => summary.fetch(:prs).map { |row| row.transform_keys(&:to_s) }
+          }
+          puts JSON.generate(payload)
+          return
+        end
+
+        mode_label = summary[:dry_run] ? "dry-run" : "live"
+        project_name = entry.fetch("name")
+        puts "hive babysit sweep (#{project_name}, #{mode_label}): evaluated #{summary[:evaluated]} PR(s)"
+        summary[:prs].each do |row|
+          if row[:error]
+            puts "  ##{row[:number]} [ERROR] #{row[:error]}"
+          else
+            puts "  ##{row[:number]} [#{row[:verdict]}] #{row[:headline]} \u2014 #{row[:detail]}"
+          end
+        end
       end
 
       def service_install_label = "babysit"

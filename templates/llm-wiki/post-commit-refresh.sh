@@ -234,15 +234,15 @@ if [ "$drain_mode" -eq 0 ] && [ -z "$retry_selector" ]; then
 
   # Compiled projections contain no new source for either compiler. A commit
   # that changes another path in the same batch still enters the queue.
-  if ! printf '%s\n' "$changed_files" | grep -Evqx \
-    '(wiki/log\.md|wiki/proposals\.json|wiki/proposals\.md)'; then
+  if ! grep -Evqx \
+    '(wiki/log\.md|wiki/proposals\.json|wiki/proposals\.md)' <<<"$changed_files"; then
     exit 0
   fi
 
-  if ! printf '%s\n' "$changed_files" | grep -Eq \
-    '^proposals/v1/(records/|events/)' && \
-     ! printf '%s\n' "$changed_files" | grep -Eq \
-    '(^|/)(schema\.rb|structure\.sql|db/migrate/|migrations/|models/|entities/|prisma/schema\.prisma|routes|controllers|handlers|resolvers|app/|src/|lib/|test/|tests/|spec/|templates/|config/|bin/|README\.md|Gemfile|Gemfile\.lock|package\.json|package-lock\.json|go\.mod|go\.sum|Cargo\.toml|Cargo\.lock|requirements\.txt|pyproject\.toml|poetry\.lock|composer\.json|composer\.lock|docs/|wiki/|raw/notes/|plans/|todos/|CHANGELOG\.md|AGENTS\.md|CLAUDE\.md)'; then
+  if ! grep -Eq \
+    '^proposals/v1/(records/|events/)' <<<"$changed_files" && \
+     ! grep -Eq \
+    '(^|/)(schema\.rb|structure\.sql|db/migrate/|migrations/|models/|entities/|prisma/schema\.prisma|routes|controllers|handlers|resolvers|app/|src/|lib/|test/|tests/|spec/|templates/|config/|bin/|README\.md|Gemfile|Gemfile\.lock|package\.json|package-lock\.json|go\.mod|go\.sum|Cargo\.toml|Cargo\.lock|requirements\.txt|pyproject\.toml|poetry\.lock|composer\.json|composer\.lock|docs/|wiki/|raw/notes/|plans/|todos/|CHANGELOG\.md|AGENTS\.md|CLAUDE\.md)' <<<"$changed_files"; then
     exit 0
   fi
 
@@ -648,7 +648,7 @@ if ! acquire_lock; then
 fi
 
 cleanup_refresh_worktree() {
-  if git worktree list --porcelain 2>/dev/null | grep -Fqx "worktree $refresh_root"; then
+  if grep -Fqx "worktree $refresh_root" < <(git worktree list --porcelain 2>/dev/null); then
     git worktree remove --force "$refresh_root" >>"$log_file" 2>&1 || true
   elif [ -e "$refresh_root" ]; then
     rm -rf "$refresh_root" 2>/dev/null || true

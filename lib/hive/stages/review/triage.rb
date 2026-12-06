@@ -8,6 +8,7 @@ require "hive/reviewers/synthetic_task"
 require "hive/stages/base"
 require "hive/stages/review/orchestrator_owned"
 require "hive/stages/review/convergence"
+require "hive/stages/review/unrun_high"
 
 module Hive
   module Stages
@@ -101,7 +102,7 @@ module Hive
 
           custody_manifest = Hive::ArtifactFirewall::Manifest.new(
             root: ctx.task_folder,
-            protected_anchors: TRIAGE_PROTECTED_FILES,
+            protected_anchors: TRIAGE_PROTECTED_FILES + UnrunHigh.anchors(ctx),
             permitted_writable_roots: [ ctx.task_folder, ctx.worktree_path ],
             required_outputs: { File.basename(escalations) => escalations }
           )

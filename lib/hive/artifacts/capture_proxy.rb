@@ -30,6 +30,11 @@ module Hive
         @clients = []
         @client_threads = []
         @mutex = Mutex.new
+        @settled = ConditionVariable.new
+        @active = {}
+        @same_origin_errors = []
+        @blocked_third_party_requests = []
+        @quiesced = false
         @closed = false
         @accept_thread = Thread.new { accept_connections }
         @accept_thread.report_on_exception = false
@@ -38,10 +43,38 @@ module Hive
         raise ProxyError, "capture origin proxy is unavailable: #{e.message}"
       end
 
+      def same_origin_errors = @mutex.synchronize { @same_origin_errors.dup }
+      def blocked_third_party_requests = @mutex.synchronize { @blocked_third_party_requests.dup }
+
+      def quiesce_for_restart!
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + READ_TIMEOUT_SECONDS
+        @mutex.synchronize do
+          @quiesced = true
+          until @active.empty?
+            # An upgraded connection may stay open for the entire browser
+            # session. Wake its relay pipe so the owning thread tears down both
+            # sockets cleanly without relying on cross-thread close waking select.
+            @active.each_value { |entry| entry[:wake].close if entry[:upgraded] && !entry[:wake].closed? }
+            remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            raise ProxyError, "active browser requests did not settle" unless remaining.positive?
+            @settled.wait(@mutex, remaining)
+          end
+        end
+      end
+
+      def resume_after_restart!
+        @mutex.synchronize do
+          @quiesced = false
+          @settled.broadcast
+        end
+      end
+
       def close
         @mutex&.synchronize do
           @closed = true
+          @settled&.broadcast
           @server&.close unless @server&.closed?
+          @active&.each_value { |entry| entry[:wake].close unless entry[:wake].closed? }
           @clients&.each { |socket| socket.close unless socket.closed? }
         end
         @accept_thread&.join(1)
@@ -90,22 +123,56 @@ module Hive
 
       def handle(client)
         upstream = nil
+        wake_r = nil
+        wake_w = nil
+        responded = false
         head, remainder = read_header(client)
         method, target, version = head.lines.first.to_s.strip.split(" ", 3)
         uri = URI.parse(target.to_s)
-        return reject(client, "403 Forbidden") unless request_allowed?(method, uri, version)
+        unless request_allowed?(method, uri, version)
+          @mutex.synchronize do
+            @blocked_third_party_requests << uri.host if @blocked_third_party_requests.length < MAX_CONNECTIONS
+          end
+          return reject(client, "403 Forbidden")
+        end
+
+        wake_r, wake_w = IO.pipe
+        @mutex.synchronize do
+          @settled.wait(@mutex) while @quiesced && !@closed
+          return if @closed
+          @active[client] = { upgraded: false, wake: wake_w }
+        end
+        admitted = true
 
         upstream = Socket.tcp("127.0.0.1", app_port, connect_timeout: READ_TIMEOUT_SECONDS)
         upstream.write(rewrite_request(head, method, uri, version))
         upstream.write(remainder) unless remainder.empty?
-        relay(client, upstream)
+        relay(client, upstream, wake_r) do |status|
+          responded = true
+          @mutex.synchronize do
+            @same_origin_errors |= [ status ] if (500..599).cover?(status)
+            if status == 101
+              @active[client][:upgraded] = true
+              @settled.broadcast
+            end
+          end
+        end
       rescue URI::InvalidURIError, ProxyError
         reject(client, "400 Bad Request")
       rescue SystemCallError, IOError
-        reject(client, "502 Bad Gateway")
+        if admitted && !responded
+          @mutex.synchronize { @same_origin_errors |= [ 502 ] }
+          reject(client, "502 Bad Gateway")
+        end
       ensure
         upstream&.close unless upstream&.closed?
-        @mutex.synchronize { @clients.delete(client) }
+        @mutex.synchronize do
+          @active.delete(client)
+          @clients.delete(client)
+          @settled.broadcast
+        end
+        wake_w&.close unless wake_w&.closed?
+        wake_r&.close unless wake_r&.closed?
         client.close unless client.closed?
       end
 
@@ -209,12 +276,13 @@ module Hive
           connection.to_s.split(",").any? { |token| token.strip.casecmp?("upgrade") }
       end
 
-      def relay(client, upstream)
-        sockets = [ client, upstream ]
+      def relay(client, upstream, wake = nil)
+        sockets = [ client, upstream, wake ].compact
         response_header = +"".b
         loop do
           ready = IO.select(sockets)&.first
           break unless ready
+          return if wake && ready.include?(wake)
           ready.each do |source|
             chunk = source.read_nonblock(16 * 1024, exception: false)
             return if chunk.nil?
@@ -229,6 +297,7 @@ module Hive
               raise ProxyError, "capture proxy response header is oversized" if header_size > MAX_HEADER_BYTES
               next unless boundary
 
+              yield(response_header.lines.first.split[1].to_i) if block_given?
               chunk = rewrite_response(response_header.byteslice(0, header_size)) +
                 response_header.byteslice(header_size..)
               response_header = nil

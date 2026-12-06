@@ -27,6 +27,7 @@ require "hive/stages/review/orchestrator_owned"
 require "hive/stages/review/reviewer_reuse"
 require "hive/stages/review/limit_fallback"
 require "hive/stages/review/suppression"
+require "hive/stages/review/unrun_high"
 require "hive/stages/review/ci_fix"
 require "hive/stages/review/remote_ci"
 require "hive/stages/review/triage"
@@ -563,7 +564,11 @@ module Hive
           # prompt.
           skip_review_and_triage = !verify_only &&
                                    (resuming_from_waiting?(marker, pass) || pass == fix_retry_pass || pass == preserved_grant_pass)
-          if skip_review_and_triage &&
+          unrun_high = UnrunHigh.load(ctx_pass) if skip_review_and_triage
+          if skip_review_and_triage && !unrun_high && marker.attrs["reason"] == "unrun_high_escalation"
+            raise Hive::ConfigError, "missing unrun High finding identities for pass #{pass}"
+          end
+          if skip_review_and_triage && !unrun_high &&
              Hive::Stages::Review::Triage.discover_reviewer_files(ctx_pass).empty?
             Hive::Markers.set(task.state_file, :review_error,
                               phase: :resume, reason: "resume_no_findings",
@@ -632,6 +637,7 @@ module Hive
               return finalize_wall_clock_stale(task, started_at, pass: pass)
             end
 
+            unrun_high = UnrunHigh.capture(ctx_pass, head: reviewed_head)
             if triage_enabled?(cfg)
               if @suppression_base_degraded && Hive::Stages::Review::Suppression.enabled?(cfg)
                 warn "[hive.review] suppression base unresolved (compare ref did not resolve); " \
@@ -689,6 +695,7 @@ module Hive
                 return { commit: "#{label}_pass_#{format('%02d', pass)}",
                          status: :review_error }
               end
+              unrun_high&.reconcile!
               seeded = Hive::Stages::Review::Suppression.seed_from_triage!(
                 cfg: cfg,
                 ctx: ctx_pass,
@@ -697,8 +704,11 @@ module Hive
               warn "[hive.review] seeded #{seeded} no-fix suppression(s) from triage for pass #{format('%02d', pass)}" if seeded.positive?
             else
               write_manual_escalations(ctx_pass)
+              unrun_high&.reconcile!
             end
             publish_escalations(task, cfg, pass)
+          else
+            unrun_high&.resume!
           end
 
           # Branch on triage output. Read per-reviewer files for [x]
@@ -708,7 +718,8 @@ module Hive
           accepted = accepted_findings.text
           escalations_count = count_escalations(ctx_pass)
 
-          if accepted.strip.empty? && escalations_count.zero?
+          unrun_pending = unrun_high&.pending_count.to_i
+          if accepted.strip.empty? && escalations_count.zero? && unrun_pending.zero?
             # Mixed reviewer success/failure must not silently
             # auto-complete. If errors-NN.md exists
             # (at least one reviewer's adapter failed in this pass),
@@ -793,6 +804,12 @@ module Hive
                               pass: pass)
             return { commit: "stale_final_fix_unverified_pass_#{format('%02d', pass)}",
                      status: :review_stale }
+          end
+
+          if unrun_pending.positive?
+            Hive::Markers.set(task.state_file, :review_waiting, reason: "unrun_high_escalation",
+                              escalations: [ escalations_count, unrun_pending ].max, pass: pass)
+            return { commit: "review_waiting_unrun_high_pass_#{format('%02d', pass)}", status: :review_waiting }
           end
 
           if accepted.strip.empty?
@@ -890,7 +907,7 @@ module Hive
           # fix_tampered. The orchestrator's own legitimate write via
           # write_fix_guardrail_findings happens AFTER after_fix_sha
           # is captured, so it is unaffected.
-          protected_set = FIX_PROTECTED_FILES + [
+          protected_set = FIX_PROTECTED_FILES + UnrunHigh.anchors(ctx_pass) + [
             "reviews/escalations-#{format('%02d', pass)}.md",
             "reviews/fix-guardrail-#{format('%02d', pass)}.md",
             # reviews/errors-NN.md is the orchestrator-owned record of
@@ -1055,6 +1072,8 @@ module Hive
         # path missing) are intentional terminations — let them through
         # so the existing test contract is preserved.
         raise
+      rescue Hive::Reviewers::Custody::Tampered
+        { commit: "review_error", status: :review_error }
       rescue Hive::ReviewBudget::Refused => e
         if %w[agent_modified_budget unsafe_state].include?(e.reason) && @current_phase != :pre_flight
           Hive::Markers.set(task.state_file, :review_error, phase: @current_phase,
@@ -2278,11 +2297,14 @@ module Hive
         end
         result =
           begin
-            if accepts_deadline
-              adapter.run!(deadline: deadline)
+            invocation = -> { accepts_deadline ? adapter.run!(deadline: deadline) : adapter.run! }
+            if adapter.method(:run!).owner == Hive::Reviewers::Custody::PerAttempt
+              invocation.call
             else
-              adapter.run!
+              Hive::Reviewers::Custody.call(ctx, outputs: [ adapter.output_path, failure_output_path ], &invocation)
             end
+          rescue Hive::Reviewers::Custody::Tampered, Hive::ArtifactFirewall::Error
+            raise
           rescue Hive::AgentError => e
             # A trusted provider transport failure ends the enclosing durable
             # attempt. Converting it into one failed reviewer would allow the

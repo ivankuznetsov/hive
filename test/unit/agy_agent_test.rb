@@ -185,6 +185,95 @@ class AgyAgentTest < Minitest::Test
     assert_raises(Hive::ConfigError) { agy.routing_arguments(invalid) }
   end
 
+  def test_conflicting_model_tier_suffix_is_stripped_for_routed_and_identity_launches
+    agy = Hive::AgentProfiles.lookup(:agy)
+
+    # Routed finalize / babysitter config: model carries -high, effort requests medium.
+    finalize_resolution = Hive::ModelRouting.resolve(
+      models: {
+        "finalize" => { "model" => "gemini-4-neon-high", "effort" => "medium" },
+        "babysitter" => { "model" => "gemini-4-neon-high", "effort" => "medium" }
+      },
+      stage: "finalize", provider: "agy"
+    )
+    finalize_args = agy.routing_arguments(finalize_resolution)
+    assert_equal "gemini-4-neon-high", finalize_args.model
+    assert_equal "medium", finalize_args.effort
+    assert_equal [ "--model", "gemini-4-neon", "--effort", "medium" ],
+                 finalize_args.native_arguments
+    assert_equal finalize_args, agy.validate_routing_arguments!(finalize_args)
+
+    # Coarse model + fine effort override (e.g. execute -> babysitter).
+    inherited_resolution = Hive::ModelRouting.resolve(
+      models: {
+        "execute" => { "model" => "gemini-4-neon-xhigh", "effort" => "xhigh" },
+        "babysitter" => { "effort" => "medium" }
+      },
+      stage: "babysitter", provider: "agy"
+    )
+    assert_equal [ "--model", "gemini-4-neon", "--effort", "medium" ],
+                 agy.routing_arguments(inherited_resolution).native_arguments
+
+    # Sentinel efforts omit --effort so the concrete tiered model stays intact.
+    %w[default inherit].each do |sentinel|
+      resolution = Hive::ModelRouting.resolve(
+        models: { "finalize" => { "model" => "gemini-4-neon-high", "effort" => sentinel } },
+        stage: "finalize", provider: "agy"
+      )
+      assert_equal [ "--model", "gemini-4-neon-high" ],
+                   agy.routing_arguments(resolution).native_arguments
+    end
+
+    # Legacy/stage-local identity_arguments and AgentRuntime.compile preserve
+    # durable model identity while emitting conflict-free CLI flags.
+    launch = agy.identity_arguments(model: "gemini-4-neon-high", effort: "medium")
+    assert_equal "gemini-4-neon-high", launch.model
+    assert_equal "medium", launch.effective_effort
+    assert_equal [ "--model", "gemini-4-neon", "--effort", "medium" ],
+                 launch.native_arguments
+
+    compiled = compile_invocation(model: "gemini-4-neon-high", effort: "medium")
+    assert_equal "gemini-4-neon", compiled.argv[compiled.argv.index("--model") + 1]
+    assert_equal "medium", compiled.argv[compiled.argv.index("--effort") + 1]
+
+    # Overridden profile instances retain conflict-free routing and identity compilation.
+    overridden = agy.with_overrides("bin" => FAKE_BIN)
+    assert_equal [ "--model", "gemini-4-neon", "--effort", "medium" ],
+                 overridden.routing_arguments(finalize_resolution).native_arguments
+    assert_equal [ "--model", "gemini-4-neon", "--effort", "medium" ],
+                 overridden.identity_arguments(model: "gemini-4-neon-xhigh", effort: "medium").native_arguments
+
+    # Non-tiered orchestrators, matching tiers, and effort-free models stay untouched.
+    assert_equal "gemini-pro-orchestrator-neon",
+                 Hive::AgentSupport::Agy.model_for_effort("gemini-pro-orchestrator-neon", "medium")
+    assert_equal "gemini-4-neon-high",
+                 Hive::AgentSupport::Agy.model_for_effort("gemini-4-neon-high", "high")
+    assert_equal "gemini-4-neon-high",
+                 Hive::AgentSupport::Agy.model_for_effort("gemini-4-neon-high", nil)
+    assert_equal "café",
+                 Hive::AgentSupport::Agy.model_for_effort("café-high", "medium")
+    assert_equal "-high",
+                 Hive::AgentSupport::Agy.model_for_effort("-high", "medium")
+
+    # End-to-end model_launch_arguments seam used by finalize, review_triage, and babysitter.
+    cfg = {
+      "models" => {
+        "finalize" => { "model" => "gemini-4-neon-high", "effort" => "medium" },
+        "review_triage" => { "model" => "gemini-4-neon-high", "effort" => "high" },
+        "babysitter" => { "model" => "gemini-4-neon-high", "effort" => "medium" }
+      }
+    }
+    assert_equal [ "--model", "gemini-4-neon", "--effort", "medium" ],
+                 Hive::Stages::Base.model_launch_arguments(cfg, "finalize", agy)
+                   .fetch(:routing_arguments).native_arguments
+    assert_equal [ "--model", "gemini-4-neon-high", "--effort", "high" ],
+                 Hive::Stages::Base.model_launch_arguments(cfg, "review_triage", agy)
+                   .fetch(:routing_arguments).native_arguments
+    assert_equal [ "--model", "gemini-4-neon", "--effort", "medium" ],
+                 Hive::Stages::Base.model_launch_arguments(cfg, "babysitter", agy)
+                   .fetch(:routing_arguments).native_arguments
+  end
+
   def test_skill_verifier_searches_workspace_global_and_enabled_plugin_roots
     with_tmp_dir do |home|
       project = File.join(home, "project")

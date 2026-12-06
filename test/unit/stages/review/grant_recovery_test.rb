@@ -302,16 +302,25 @@ class ReviewGrantRecoveryTest < Minitest::Test
   end
 
   def test_reviewer_budget_custody_refusal_propagates_instead_of_becoming_an_infra_failure
-    adapter = Object.new
-    adapter.define_singleton_method(:output_path) { "/tmp/reviewer.md" }
-    adapter.define_singleton_method(:run!) do
-      raise Hive::ReviewBudget::Refused.new("agent_modified_budget", "restored controller receipts")
+    assert_raises(Hive::ArtifactFirewall::CaptureError) do
+      Hive::Reviewers::Custody.call(nil, outputs: []) { flunk "must not yield without task_folder" }
     end
-    with_replaced_singleton_method(Hive::Reviewers, :dispatch, ->(*) { adapter }) do
-      error = assert_raises(Hive::ReviewBudget::Refused) do
-        Hive::Stages::Review.run_reviewer_spec({}, nil, { "name" => "codex" }, nil)
+    with_tmp_dir do |folder|
+      FileUtils.mkdir_p(File.join(folder, "reviews"))
+      output_path = File.join(folder, "reviews", "codex-01.md")
+      ctx = Hive::Stages::Review::Context.new(worktree_path: folder,
+        task_folder: folder, default_branch: "main", pass: 1)
+      adapter = Object.new
+      adapter.define_singleton_method(:output_path) { output_path }
+      adapter.define_singleton_method(:run!) do
+        raise Hive::ReviewBudget::Refused.new("agent_modified_budget", "restored controller receipts")
       end
-      assert_equal "agent_modified_budget", error.reason
+      with_replaced_singleton_method(Hive::Reviewers, :dispatch, ->(*) { adapter }) do
+        error = assert_raises(Hive::ReviewBudget::Refused) do
+          Hive::Stages::Review.run_reviewer_spec({}, ctx, { "name" => "codex" }, nil)
+        end
+        assert_equal "agent_modified_budget", error.reason
+      end
     end
   end
 

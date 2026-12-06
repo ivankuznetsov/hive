@@ -1,26 +1,30 @@
 ---
 title: 7-artifacts stage
 type: stage
-source: lib/hive/stages/artifacts.rb
+source: lib/hive/stages/artifacts.rb, lib/hive/artifacts/{capture_toolkit,capture_mailbox,capture_proxy,endpoint_bridge,project_command_sandbox}.rb, lib/hive/artifacts/outcome_evidence/{store,current_v1_schema,rework,proof,identity}.rb, lib/hive/verify/{contract,custody,container_custody,opt_out,runner}.rb
 created: 2026-05-22
-updated: 2026-11-20
-tags: [stage, artifacts, evidence, review]
+updated: 2026-12-05
+tags: [stage, artifacts, evidence, review, verify]
 ---
 
-**TLDR**: `7-artifacts` attempts automatic outcome evidence on a best-effort
-basis. Capture, provider, capability, or evidence-validation failures complete
-the stage with `evidence_status=unavailable`, preserving the original reason
-and diagnostic instead of parking otherwise reviewed implementation work.
-This does not publish accepted evidence: packages still require strict,
-identity-bound validation. Source-integrity failures and findings requiring
-implementation rework still block. A fresh read-only inference agent maps
-the task, plan, and exact committed diff into user-meaningful claims; a separate
-producer makes the required proof; and a third fresh read-only reviewer accepts,
-targets evidence for recapture, returns repository defects for implementation
-rework, or blocks every claim and supported exclusion. Legacy
-built-in synthetic screenshots and recordings remain visible diagnostics but never establish
-accepted-evidence authority. A best-effort completion is idempotent on resume;
-the existing notes, captures, and rejected packages remain available.
+**TLDR**: `7-artifacts` enforces project-owned runtime verification through
+`.hive/verify/` (`Hive::Verify::Runner`) under `verify.mode: auto` (default for
+runtime claims) and `verify.mode: required` (all coding tasks), failing closed
+with versioned controller-emitted `rework` (`hive-outcome-evidence-current.v2.json`)
+when a required adapter or surface is missing or an adapter/session check fails.
+Unavailable best-effort completion (`COMPLETE evidence_status=unavailable` /
+`evidence_best_effort`) is reserved strictly for `verify.mode: disabled` or
+valid operator-authored `verify_opt_out` in `idea.md`/`plan.md` (policy is
+rechecked before reusing any existing unavailable completion marker). Host and
+provider collection limitations (`outcome_evidence_capability_blocked`,
+`limits_reached`, `outcome_evidence_recaptures_exhausted`,
+`outcome_evidence_review_blocked`) remain distinct non-rework blocks that
+preserve `MAX_REWORKS`. A fresh read-only inference agent maps the task, plan,
+and exact committed diff into user-meaningful claims; a separate producer
+drives the launched runtime and captures proof; and a third fresh read-only
+reviewer inspects retained evidence only after cleanup and proof-survival
+verification complete. Legacy built-in synthetic screenshots and recordings
+remain diagnostic-only.
 
 Codex capture resolves its filesystem runtime root through the shared managed
 executable provenance probe, not by scanning PATH for native-looking binaries.
@@ -281,6 +285,80 @@ internal claim only when the claim is bounded to the behavior they exercise.
 The independent reviewer must reject those substitutes and request a targeted
 recapture of the real product surface or transition.
 
+## Project verification contract and fail-closed enforcement
+
+`Hive::Stages::Artifacts.run!` resolves effective verification policy
+(`Hive::Verify::Policy.resolve`) before honoring any existing
+`COMPLETE evidence_status=unavailable` marker. Enforcement applies on the next
+`7-artifacts` run by current effective policy, inferred claims, adapter
+coverage, and operator opt-out (no rollout-cohort grandfathering):
+
+- **Policy and opt-out:** `verify.mode: auto` (default) enforces `.hive/verify/`
+  for runtime claims (`screenshot`, `video`, `terminal`) while allowing
+  `document`-only claims without an adapter; `verify.mode: required` enforces
+  `.hive/verify/` for every coding task; `verify.mode: disabled` or a valid
+  non-empty operator-authored `verify_opt_out` YAML frontmatter string in
+  `idea.md` or `plan.md` (never `task.md`; protected across every stage and
+  review spawn per [[modules/protected_files]]) preserves legacy capture and
+  best-effort completion. `OutcomeEvidence::Store` binds `policy.binding` into
+  the generation digest so changing `verify.mode` or removing an opt-out
+  invalidates stale same-HEAD acceptances without deleting prior generations.
+- **Interrupted-runtime and pre-readiness custody:** Before purging orphaned
+  retained directories, `Stages::Artifacts` calls
+  `Hive::Verify::Runner.reconcile_interrupted_runtimes!`. Every host-side
+  adapter launch persists a controller-issued `HIVE_VERIFY_RUN_ID` and runtime
+  endpoint before `launch`, runs under Linux `PR_SET_CHILD_SUBREAPER` custody
+  (`Hive::Verify::Custody`) with positive listener-ownership verification
+  before exposing `127.0.0.1:<allocated_port>` to `CaptureProxy` or
+  `EndpointBridge`, and reconciles external containers labelled
+  `hive.verify.run_id=<run_id>` (`Hive::Verify::ContainerCustody`) even when no
+  readiness receipt arrived.
+- **Host-side runner, terminal bridge, and managed restart:** Generic
+  `Hive::Verify::Runner` replaces the retired Hive-Web-only `ManagedWebServer`
+  auto-detection while preserving legacy `artifacts.capture.provider` capture
+  and provenance checks (including provider-plus-adapter setups; a legacy
+  provider alone does not waive missing-adapter rework under enforced
+  `auto`/`required` policy). `hive evidence terminal` runs strictly inside
+  bubblewrap `--unshare-all` (never `--share-net`), bridging only the issued
+  loopback port through controller-owned `EndpointBridge` and mounting only
+  validated `writable_paths` subdirectories inside `--data-dir` disjoint from
+  reserved `<data_dir>/control/`. Producers receive `hive evidence restart`
+  (and Pi `evidence_restart`; `evidence_server` is omitted/rejected when an
+  adapter is active) with aligned `launch_timeout_sec + doctor_timeout_sec + 15`
+  deadlines. `CaptureProxy` quiesces new browser traffic and settles active
+  requests across managed `restart` so background reconnects (such as
+  `status_stream_source.js`) do not cause spurious 502s, while fatal same-origin
+  HTTP 5xx or browser `pageerror` still fail session health (offline third-party
+  CDN failures remain non-fatal). `CaptureMailbox#drain!` closes admission,
+  settles all complete admitted FIFO requests in order, and joins the handler
+  thread before reading latched `@restart_error`, retaining proof, or starting
+  cleanup.
+- **Cleanup-before-review and frozen-source rechecks:** `Stages::Artifacts`
+  re-resolves frozen `OutcomeEvidence::Identity` after every host-side verb
+  (including failures and cleanup) so worktree mutations preserve
+  `outcome_evidence_integrity_invalid` with verb diagnostics rather than issuing
+  rework against a stale identity. `CaptureToolkit#close` completes `cleanup`,
+  descendant/port/container teardown verification, and retained proof SHA-256
+  survival checks BEFORE `candidate.json` is published and BEFORE the
+  independent reviewer is invoked.
+- **Versioned v2 pointers and controller rework:** `OutcomeEvidence::Store`
+  writes `schemas/hive-outcome-evidence-current.v2.json` (`schema_version: 2`,
+  closed `additionalProperties: false`, required `rework_source: "reviewer" | "controller" | null`,
+  v2 recovery digest) while retaining `CurrentV1Schema` and the original v1
+  recovery digest to read historical pointers. Pre-inference adapter inspection
+  classifies `:absent`, `:valid`, `:adapter_defect`, or `:capability_blocked`:
+  `:capability_blocked` publishes `blocked` (`reason: "capability_blocked"`)
+  without touching `MAX_REWORKS`; missing adapters, uncovered surfaces, and
+  adapter/session defects emit controller rework (`rework_source: "controller"`)
+  preserving the complete existing attempt history (empty `[]` when zero
+  attempts ran, or all prior `revise` attempts on recapture) and routing back
+  to `4-execute` via `hive evidence rework` up to `MAX_REWORKS = 2`.
+- **Downgrade / rollback limits:** Pre-upgrade binaries cannot validate
+  `hive-outcome-evidence-current.v2.json` pointers or top-level `verify:`
+  config keys. Keep tasks carrying v2 pointers with a v2-capable binary through
+  completion (or parked intact for that binary to resume) instead of rewriting
+  `current.json`.
+
 ## Ledger and recovery
 
 The append-only requirement and attempts live under
@@ -337,10 +415,17 @@ and reviewer capability. Legacy media follows in a visibly labelled
 
 - A valid accepted pointer is projected as `COMPLETE` and surfaces
   `ready_to_finalize`.
-- A capture/evidence failure is also `COMPLETE`, but explicitly carries
-  `reason=evidence_best_effort evidence_status=unavailable`, the original
-  `warning_reason`, and diagnostic attributes. It surfaces `ready_to_finalize`
-  without claiming an accepted package, and is idempotent on resume.
+- A capture/evidence failure completes with
+  `reason=evidence_best_effort evidence_status=unavailable` ONLY when the task
+  is non-enforced (`verify.mode: disabled` or valid operator-authored
+  `verify_opt_out` in `idea.md`/`plan.md`), preserving the original
+  `warning_reason` and diagnostic attributes. Under enforced
+  `verify.mode: auto|required`, collection failures never downgrade to
+  unavailable completion: host/provider blocks retain their typed reasons
+  (`outcome_evidence_capability_blocked`, `limits_reached`,
+  `outcome_evidence_recaptures_exhausted`, `outcome_evidence_review_blocked`)
+  without burning `MAX_REWORKS`, while missing/invalid adapters and runtime
+  session defects emit controller `rework` (`rework_source: "controller"`).
 - An implementation-rework pointer is a semantic `ERROR` that surfaces the
   exact digest-bound `hive evidence rework` command. The daemon dispatches it
   automatically without provider-route admission, returning the task to
@@ -394,5 +479,5 @@ and reviewer capability. Legacy media follows in a visibly labelled
 ## Backlinks
 
 - [[stages/review]] · [[stages/finalize]]
-- [[state-model]] · [[commands/evidence]] · [[commands/web]]
-- [[modules/config]] · [[modules/workflows]]
+- [[state-model]] · [[commands/verify]] · [[commands/evidence]] · [[commands/web]]
+- [[modules/config]] · [[modules/protected_files]] · [[modules/workflows]]

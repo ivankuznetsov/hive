@@ -3,8 +3,8 @@ title: Hive::Config
 type: module
 source: lib/hive/config.rb
 created: 2026-04-25
-updated: 2026-11-20
-tags: [config, yaml, validation, plan-review, opencode, daily-digest]
+updated: 2026-12-05
+tags: [config, yaml, validation, plan-review, opencode, daily-digest, verify]
 ---
 
 **TLDR**: Two YAML configs — global at `~/.config/hive/config.yml` (registered projects plus daemon, bot, daily digest, update, web, and Screenote base-url settings, including voice-transcription defaults; `HIVE_HOME/config.yml` when overridden) and per-project at `<project>/.hive-state/config.yml` (default branch, default workflow, worktree root, budgets, timeouts, **stage agents**, project-owned `models`, project/top-level and per-stage `permissions`, project-global `claude.permission_mode` plus `claude.model`/`claude.effort` pins, an optional project-owned artifact capture provider, review-stage roles, daemon enrollment, experimental babysitter enrollment, ordinary patrol, and scheduled architecture patrol). Project config root keys are strict: `Config.load(project_root)` rejects unsupported keys before merging defaults, while registered workflow stage names remain the sanctioned dynamic extension for stage overrides. Architecture-patrol discovery, issue review output, and automatic mutation remain separate settings. Fresh init enables issue output with discovery as the default review surface; config that omits `issue_filing.enabled` remains effect-free. `Config.load(project_root)` captures frozen raw field provenance for implementation-owning `agent`/`model`/`effort` keys before it **recursively** deep-merges project values onto `Config::DEFAULTS`, then runs `validate!`. Arrays are replaced wholesale, never per-element merged. Screenote OAuth tokens live outside YAML in `screenote.json`, created by `hive connect screenote`.
@@ -98,6 +98,39 @@ Named launch bindings are compared by effective identity. Credential-directory
 bindings are expanded and canonicalized, including symlink resolution when the
 target exists, so two symbolic aliases cannot silently share one billing
 context while claiming separate account concurrency and fallback.
+
+## Project verification (`verify:`)
+
+`verify:` is a validated top-level project config mapping (included in
+`Config::DEFAULTS` and `templates/project_config.yml.erb`):
+
+```yaml
+verify:
+  mode: auto              # auto | required | disabled (default: auto)
+  path: .hive/verify/run  # traversal-free project-relative path
+  launch_timeout_sec: 120 # integer 10..600 (default: 120)
+```
+
+- `mode: auto` (default) enforces `.hive/verify/` in `7-artifacts` whenever
+  inference emits runtime claims (`screenshot`, `video`, `terminal`) while
+  allowing `document`-only tasks without an adapter.
+- `mode: required` enforces `.hive/verify/` for every coding task.
+- `mode: disabled` skips adapter enforcement and preserves legacy capture and
+  best-effort `7-artifacts` completion.
+- Rollout applicability: current effective policy applies on the next
+  `7-artifacts` run with no rollout-cohort grandfathering. Individual tasks can
+  opt out only via operator-authored `verify_opt_out: "<non-empty reason>"`
+  YAML frontmatter in `idea.md` or `plan.md`.
+- `artifacts.evidence.producer.agent` stays defaulted to capture-capable
+  `codex`. `artifacts.capture.provider` remains supported as a legacy/superseded
+  media-capture mechanism (including alongside a valid verification adapter),
+  but does not waive missing-adapter enforcement under `auto`/`required`.
+- `review.browser_test` is soft-deprecated (defaults to `enabled: false`; when
+  enabled, `hive doctor` emits a non-failing deprecation warning).
+- **Downgrade limit:** Pre-upgrade Hive binaries enforce
+  `validate_project_top_level_keys!` and reject top-level `verify:` in
+  `.hive-state/config.yml` (and reject `hive-outcome-evidence-current.v2.json`
+  pointers). See [[commands/verify]] for the rollback/downgrade procedure.
 
 ## Outcome-evidence roles and project capture provider
 
@@ -427,6 +460,8 @@ reference.
  "execute" => {"agent" => "claude"},
  "conditions" => {"authority" => "markers", "stages" => {}},
  "open_pr" => {},
+ "verify" =>
+  {"mode" => "auto", "path" => ".hive/verify/run", "launch_timeout_sec" => 120},
  "artifacts" =>
   {"agent" => "claude",
    "evidence" =>
@@ -547,7 +582,9 @@ reference.
            "composer.json",
            "mix.exs"],
          "denied_paths" =>
-          [".git/**",
+          [".hive/verify/**",
+           ".hive/verify/**/*",
+           ".git/**",
            ".git/**/*",
            "bin/**",
            "bin/**/*",
@@ -655,7 +692,31 @@ reference.
    "dry_run" => false,
    "auto_rebase" => true,
    "budget_minutes" => 30,
-   "budget_usd" => 50},
+   "budget_usd" => 50,
+   "sweep" =>
+    {"enabled" => false,
+     "interval" => "6h",
+     "dry_run" => true,
+     "max_prs_per_sweep" => 10,
+     "max_llm_evals_per_sweep" => 3,
+     "llm_eval" => false,
+     "agent" => nil,
+     "budget_minutes" => 5,
+     "budget_usd" => 2,
+     "post_comments" => true,
+     "post_ready_cards" => false,
+     "stale_days" => 14,
+     "draft_stale_days" => 21,
+     "max_changed_lines" => 5000,
+     "sensitive_paths" =>
+      [".github/workflows/release*.yml", ".github/actions/**", "packaging/**"],
+     "auto_close" =>
+      {"enabled" => false,
+       "allowed_verdicts" => ["SUPERSEDED"],
+       "human_cooldown_hours" => 72,
+       "proposal_wait_hours" => 24,
+       "never_close_authors" => [],
+       "require_deterministic_proof" => true}}},
  "patrol" =>
   {"mode" => "medium",
    "enabled" => false,
@@ -970,7 +1031,7 @@ include:
 5. **Retired `claude.mode`** — no longer validated: the `claude:` hash is only shape-checked, so a leftover `claude.mode` (any value) loads and is ignored; `Config.load` records its presence for `hive doctor`'s `claude/config` warning.
 6. **`validate_claude_permission_mode!`** — `claude.permission_mode` must be one of `acceptEdits`, `auto`, `bypassPermissions`, `default`, `dontAsk`, or `plan`. The headless `-p` path resolves this value to the same Claude Code flags via `AgentProfile#permission_flags`: `bypassPermissions` → `--dangerously-skip-permissions`, any other mode → `--permission-mode <mode>`. Fresh init suggests `bypassPermissions` so dogfood runs do not pause on file-operation approval prompts, while `auto` keeps Claude Code auto-mode rules.
 7. **`validate_permissions!`** — top-level, stage-level, review-role, and reviewer-entry `permissions:` specs are parsed by `Hive::PermissionScope` and must be `yolo`, `read-only`, or a valid `scoped` map. Shape errors, unknown presets/keys, malformed `Tool(specifier)` rules, unresolvable file-rule paths, unsupported file-tool path rules (use `Read(path)` / `Edit(path)`), and `bash:` plus `tools:` fail during config load; runner capability is checked later when the stage profile is known. Scoped rules run in Claude `dontAsk` mode. Task-relative `Read(path)` / `Edit(path)` rules are resolved to absolute permission patterns at spawn time, including Claude's POSIX drive form on Windows. Qualified `Edit` covers every built-in file-edit tool, so all file-edit denies are removed to prevent a bare deny from overriding the path grant. Claude merges these CLI rules with loaded managed/user/project/local permission settings, so the descriptor expresses the requested Hive scope rather than overriding trusted operator policy from those sources.
-8. **`validate_babysitter!`** — `babysitter.enabled` and `babysitter.dry_run` must be booleans; `interval` must be integer seconds or a `\d+[smh]` string; `max_concurrent_prs`, `budget_minutes`, and `budget_usd` must be integers >= 1; `labels_ignore` must be an array of strings.
+8. **`validate_babysitter!`** — `babysitter.enabled`, `babysitter.dry_run`, and `babysitter.auto_rebase` must be booleans; `interval` must be integer seconds or a `\d+[smhd]` string; `max_concurrent_prs`, `budget_minutes`, and `budget_usd` must be integers >= 1; `labels_ignore` must be an array of strings. The nested `babysitter.sweep` mapping is closed (`enabled`, `interval`, `dry_run`, `max_prs_per_sweep`, `max_llm_evals_per_sweep`, `llm_eval`, `agent`, `budget_minutes`, `budget_usd`, `post_comments`, `post_ready_cards`, `stale_days`, `draft_stale_days`, `max_changed_lines`, `sensitive_paths`, `auto_close`) with safe defaults (`enabled: false`, `dry_run: true`, `llm_eval: false`, `post_ready_cards: false`, `interval: "6h"`): booleans, positive/non-negative integer bounds, `\d+[smhd]` interval, optional registered `agent`, and non-empty string arrays are validated strictly. When `llm_eval: true`, `SweepLlmEvaluator` unconditionally enforces a hermetic read-only boundary (`DryRunEnv` + `ArtifactFirewall` + `user_supplied_tag` + closed JSON schema) even when `sweep.dry_run: false`. Its closed `auto_close` sub-hash (`enabled: false`, `allowed_verdicts`, `human_cooldown_hours`, `proposal_wait_hours`, `never_close_authors`, `require_deterministic_proof: true`) restricts `allowed_verdicts` to `SUPERSEDED`, `STALE_WAIT`, and `NEEDS_REDESIGN` (never `UNSAFE_DEP`, `READY_TO_MERGE`, or `NEEDS_POLISH`), and `SweepCloseGuard` re-verifies all 9 mandatory auto-close gates live before `GhOps.close_pr` (which never passes `--delete-branch`).
 9. **`validate_patrol!`** — `patrol.mode` must be one of `ultrapatrol`, `high`, `medium`, `low`, or `off`; `patrol.enabled`, `patrol.draft_prs`, and `patrol.review_prs` must be booleans when present; `trigger` must be one of the patrol trigger enum values; confidence, 0–100 alpha, per-feature/run counts, interval, `scheduled_discovery_launches_per_engine_per_day >= 2`, and command shape are validated before the scheduler or `hive patrol` command can run. The selected mode always projects the closed 2/4/8/16 table; the projected key is not an independent override. `patrol.review.reviewers` uses the same reviewer-entry validation as `review.reviewers`, but it is a separate list used only by synthetic `Patrol: ...` review tasks.
 10. **`validate_refactor_patrol!`** — validates discovery/auto-fix/issue booleans and nested shapes, agent names, confidence/run counts, the whole-run review deadline, include/exclude paths, all six commands including `docs` and `public_contract`, and semantic scope plus contract/dependency policy booleans. File count and diff size are publication evidence, not config or mutation gates; runtime mutation remains protected by root/path confinement, `.hive-state` and protected-path checks, secret scanning, dependency and public-contract guards, and applicable validation commands. Invalid side-effect policy fails at config load, not in a background action.
 11. **`validate_daemon!`** — daemon numeric bounds, booleans, and nested hashes are checked before the daemon starts. The nested `daemon.auto_retry` block must be a hash, and `daemon.auto_retry.enabled` must be boolean when present. `daemon.attempt_memory_max` (default `"6G"`) and `daemon.attempt_memory_swap_max` (default `"0"`) must be `false` (disabled), a byte Integer, or a systemd size (`"512M"`, `"6G"`, `"50%"`, `"infinity"`); the memory cap must be non-zero. They are host-level launch controls read from the global daemon block (like `child_kill_grace_sec`) and applied to each durable attempt's systemd user scope — see [[modules/attempts]] "Attempt memory cap".

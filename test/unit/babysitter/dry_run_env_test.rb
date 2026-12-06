@@ -992,6 +992,11 @@ class BabysitterDryRunEnvTest < Minitest::Test
 
       assert_stubbed env, "gh", "-R", "owner/repo", "pr", "ready", "42"
       assert_stubbed env, "gh", "--repo=owner/repo", "pr", "close", "42"
+      assert_stubbed env, "gh", "pr", "close", "42", "--delete-branch"
+      assert_stubbed env, "gh", "pr", "close", "42", "-d"
+      assert_stubbed env, "gh", "pr", "comment", "42", "--body", "hi"
+      assert_stubbed env, "gh", "api", "-X", "PATCH", "repos/owner/repo/issues/comments/1", "-F", "body=@card.md"
+      assert_stubbed env, "gh", "api", "-X", "DELETE", "repos/owner/repo/issues/42/labels/babysitter%2Fneeds-human"
       assert_stubbed env, "gh", "--repo=owner/repo", "pr", "reopen", "42"
       assert_stubbed env, "gh", "--repo=owner/repo", "pr", "merge", "42"
       assert_stubbed env, "gh", "--repo=owner/repo", "pr", "lock", "42"

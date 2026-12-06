@@ -3,6 +3,9 @@ require "rbconfig"
 require "tmpdir"
 require "hive"
 require "hive/invoked_binary"
+require "hive/artifacts/endpoint_bridge"
+require "hive/verify/contract"
+require "hive/web/project_capture_provider"
 require "hive/workflow_package/runtime_policy"
 
 module Hive
@@ -21,13 +24,27 @@ module Hive
 
       def initialize(source_root:, environment: ENV, sandbox_binary: nil,
                      share_network: false, extra_environment: {},
-                     runtime_overlay_root: nil)
+                     runtime_overlay_root: nil, loopback_endpoint_port: nil,
+                     extra_writable_mounts: [], data_dir: nil)
         @source_root = File.realpath(source_root)
         @environment = environment.to_h
         @sandbox_binary = sandbox_binary || Hive::InvokedBinary.which("bwrap")
         @share_network = share_network == true
         @extra_environment = extra_environment.to_h.transform_keys(&:to_s)
         @runtime_overlay_root = runtime_overlay_root && File.realpath(runtime_overlay_root)
+        @data_dir = data_dir && File.expand_path(data_dir)
+        unless extra_writable_mounts.is_a?(Array)
+          raise SandboxError, "verification writable mounts must be a list"
+        end
+        @extra_writable_mounts = extra_writable_mounts.dup.freeze
+        @endpoint_port = loopback_endpoint_port
+        if !@endpoint_port.nil? && (!@endpoint_port.is_a?(Integer) || !(1..65_535).cover?(@endpoint_port))
+          raise SandboxError, "terminal endpoint port must be between 1 and 65535"
+        end
+        if @share_network && (@endpoint_port || @data_dir || @extra_writable_mounts.any?)
+          raise SandboxError, "a verification terminal requires a private network namespace"
+        end
+        verified_mounts
         validate_extra_environment!
         validate_overlay_root! if @runtime_overlay_root
       rescue Errno::ENOENT, Errno::EACCES, ArgumentError, TypeError => e
@@ -36,10 +53,29 @@ module Hive
 
       def command_argv(command)
         prepare_runtime!
-        [ *command_prefix, *Array(command).map(&:to_s) ]
+        @bridge ||= EndpointBridge.new(@endpoint_port) if @endpoint_port
+        argv = Array(command).map(&:to_s)
+        [ *command_prefix, *(@bridge ? @bridge.wrap(ruby_executable, argv) : argv) ]
+      end
+
+      # Validate namespace setup and binding the private listener before a
+      # producer can record a bubblewrap startup error as product output.
+      def preflight!
+        result = Hive::Web::ProjectCaptureProvider.capture_command_with_custody(
+          argv: command_argv([ ruby_executable, "--disable-gems", "-e", 'puts "terminal-ready"' ]),
+          source_root: @source_root, environment: {}, deadline: Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
+        )
+        return true if result.dig("status", "success") && result["stdout"] == "terminal-ready\n" &&
+                       %w[internal_error timed_out cleanup_failed stdout_overflow stderr_overflow leftover_processes].none? { |key| result[key] }
+
+        diagnostic = Hive::SecretPatterns.redact(result["internal_error"] || result["stderr"]).byteslice(0, 512)
+        raise SandboxError, "terminal sandbox preflight failed: #{diagnostic}"
+      rescue Hive::Web::ProjectCaptureProvider::ProviderError, SystemCallError => e
+        raise SandboxError, "terminal sandbox preflight failed: #{Hive::SecretPatterns.redact(e.message)}"
       end
 
       def close
+        @bridge&.close
         return true unless @runtime_root
 
         stat = File.lstat(@runtime_root)
@@ -52,6 +88,7 @@ module Hive
       rescue Errno::ENOENT
         true
       ensure
+        @bridge = nil
         @runtime_root = nil
         @writable_source_bindings = nil
       end
@@ -60,9 +97,25 @@ module Hive
 
       def validate_extra_environment!
         invalid = @extra_environment.any? do |key, value|
-          !key.match?(/\A[A-Z][A-Z0-9_]*\z/) || value.to_s.include?("\0")
+          !key.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/) || value.to_s.include?("\0")
         end
         raise SandboxError, "project evidence sandbox environment is invalid" if invalid
+      end
+
+      def verified_mounts
+        return [] unless @data_dir || @extra_writable_mounts.any?
+
+        mounted_roots = [ @source_root, "/usr", "/etc", *runtime_mounts ]
+        if !@data_dir || !File.directory?(@data_dir) || File.realpath(@data_dir) != @data_dir ||
+           File.stat(@data_dir).uid != Process.uid || @data_dir == "/" || @data_dir == Dir.home ||
+           mounted_roots.any? { |root| root == @data_dir || @data_dir.start_with?(root + "/") || root.start_with?(@data_dir + "/") }
+          raise SandboxError, "verification data directory must be an isolated, owner-matched directory"
+        end
+        @extra_writable_mounts.map do |path|
+          Hive::Verify::Contract.writable_directory!(@data_dir, path)
+        end
+      rescue Hive::Verify::AdapterDefectError, SystemCallError => error
+        raise SandboxError, "invalid verification writable mount: #{error.message}"
       end
 
       def validate_overlay_root!
@@ -86,13 +139,14 @@ module Hive
       end
 
       def command_prefix
-        bindings = writable_source_bindings
+        mounts = verified_mounts
+        bindings = @data_dir ? [] : writable_source_bindings
         parent_dirs = Hive::WorkflowPackage::RuntimePolicy.sandbox_parent_dirs(
-          [ @source_root, @runtime_root, *runtime_mounts, *bindings.flatten ]
+          [ @source_root, @runtime_root, *runtime_mounts, *bindings.flatten, *mounts ]
         )
         argv = [
           @sandbox_binary,
-          "--die-with-parent", "--new-session", "--unshare-all"
+          "--die-with-parent", "--new-session", "--unshare-all", "--clearenv"
         ]
         argv << "--share-net" if @share_network
         argv.concat([
@@ -110,6 +164,8 @@ module Hive
         runtime_mounts.each { |path| argv.concat([ "--ro-bind", path, path ]) }
         argv.concat([ "--ro-bind", @source_root, @source_root ])
         bindings.each { |overlay, target| argv.concat([ "--bind", overlay, target ]) }
+        mounts.each { |path| argv.concat([ "--bind", path, path ]) }
+        argv.concat(@bridge.mount_arguments) if @bridge
         argv.concat([ "--bind", @runtime_root, @runtime_root ])
         sandbox_environment.each do |key, value|
           argv.concat([ "--setenv", key, value ])

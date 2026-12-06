@@ -501,19 +501,23 @@ class HiveCliTest < Minitest::Test
     end
   end
 
-  def test_doctor_loads_project_config_and_exits_with_command_status
-    loaded = []
-    with_replaced_singleton_method(Hive::Config, :load, lambda { |path|
-      loaded << path
-      { "ok" => true }
-    }) do
-      with_command_new_stub(Hive::Commands::Doctor, return_value: 65) do |calls|
-        _out, _err, status = with_captured_exit { Hive::CLI.start([ "doctor", "--json" ]) }
+  def test_doctor_passes_the_directory_for_trusted_project_resolution_and_exits_with_command_status
+    with_command_new_stub(Hive::Commands::Doctor, return_value: 65) do |calls|
+      _out, _err, status = with_captured_exit { Hive::CLI.start([ "doctor", "--json" ]) }
+      assert_equal 65, status
+      assert_equal({ project_root: Dir.pwd, json: true }, calls.first.fetch(:kwargs))
+    end
+  end
 
-        assert_equal 65, status
-        assert_equal [ Dir.pwd ], loaded
-        assert_equal({ config: { "ok" => true }, project_root: Dir.pwd, json: true }, calls.first.fetch(:kwargs))
+  def test_verify_routes_subcommand_path_and_setup_options
+    require "hive/commands/verify"
+    with_command_new_stub(Hive::Commands::Verify, return_value: 65) do |calls|
+      _, _, status = with_captured_exit do
+        Hive::CLI.start(%w[verify init project --agent codex --force --commit --json])
       end
+      assert_equal 65, status
+      assert_equal [ "init", "project" ], calls.first.fetch(:args)
+      assert_equal({ agent: "codex", force: true, commit: true, json: true }, calls.first.fetch(:kwargs))
     end
   end
 
@@ -1671,6 +1675,13 @@ class HiveCliTest < Minitest::Test
       Hive::CLI.start(%w[babysit demo --once --dry-run])
       assert_equal [ nil, "demo" ], calls.first.fetch(:args)
       assert_equal true, calls.first.fetch(:kwargs).fetch(:once)
+    end
+    with_command_new_stub(Hive::Commands::Babysit, return_value: {}) do |calls|
+      Hive::CLI.start(%w[babysit sweep demo --dry-run --json])
+      assert_equal [ "sweep", "demo" ], calls.first.fetch(:args)
+      assert_equal true, calls.first.fetch(:kwargs).fetch(:dry_run)
+      assert_equal true, calls.first.fetch(:kwargs).fetch(:json)
+      assert_equal false, calls.first.fetch(:kwargs).fetch(:once)
     end
     with_command_new_stub(Hive::Commands::Daemon, return_value: result) do |calls|
       Hive::CLI.start(%w[daemon demo --once --dry-run])

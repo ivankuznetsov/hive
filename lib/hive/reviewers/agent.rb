@@ -1,4 +1,5 @@
 require "hive/reviewers/base"
+require "hive/reviewers/custody"
 require "hive/stages/review/convergence"
 require "hive/reviewers/plan_context"
 require "hive/agent_limit"
@@ -17,6 +18,8 @@ module Hive
     # success is detected via the profile's :output_file_exists mode (file
     # exists + non-empty + exit 0).
     class Agent < Base
+      include Hive::Reviewers::Custody::PerAttempt
+
       # Per-reviewer wall-clock cap. A deep code review legitimately runs
       # 1-2h, so default to 2h; the previous 1h cap killed thorough
       # reviewers mid-run. Override per reviewer via `spec["timeout_sec"]`.
@@ -27,7 +30,7 @@ module Hive
         @cfg = cfg
       end
 
-      def run!(deadline: nil)
+      private def run_guarded_attempts(deadline:)
         run_with_spawn(deadline: deadline) do |profile, prompt, configured_timeout, spawn_timeout, attempts|
           scope = Hive::Stages::Base.stage_permission_scope(
             @cfg || {}, "review.reviewers", synthetic_task, profile,
@@ -137,7 +140,9 @@ module Hive
             break
           end
 
-          result = yield(profile, prompt, configured_timeout, spawn_timeout, attempts)
+          result = Custody.call(ctx, outputs: [ output_path, staged_output_path ]) do
+            yield(profile, prompt, configured_timeout, spawn_timeout, attempts)
+          end
           break if result[:status] == :ok
           break if attempts >= max_attempts
           # A provider usage/credit wall does not clear in seconds: an inline

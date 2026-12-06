@@ -34,6 +34,26 @@ class PlanReviewPlannerRevisionTest < Minitest::Test
     end
   end
 
+  def test_candidate_must_preserve_the_literal_operator_waiver
+    with_tmp_git_repo do |root|
+      task = Task.new(folder: root, project_root: root)
+      declared = "---\nverify_opt_out: 'operator reason'\n---\n"
+      respelled = declared.tr("'", '"')
+      [ [ "", declared ], [ declared, "" ], [ declared, respelled ], [ declared, declared ] ].each do |before, after|
+        runner = lambda do |output_path:, **|
+          File.write(output_path, "#{after}# Revised plan\n<!-- COMPLETE -->\n")
+          { "status" => "success" }
+        end
+        result = Hive::PlanReview::PlannerRevision.new(task: task, cfg: {}, runner: runner).call(
+          review_id: "pr-#{'a' * 64}", plan_bytes: "#{before}# Old plan\n<!-- COMPLETE -->\n",
+          findings: [], planner_identity:, timeout_sec: 60
+        )
+        assert_equal before == after, result.success?
+        assert_includes result.diagnostic, "verify_opt_out" unless result.success?
+      end
+    end
+  end
+
   def test_seeds_a_non_terminal_candidate_for_in_place_revision
     Dir.mktmpdir("hive-plan-revision-checkpoint") do |root|
       initialize_repository(root)
@@ -406,10 +426,10 @@ class PlanReviewPlannerRevisionTest < Minitest::Test
 
     workspace = Dir.mktmpdir("hive-plan-revision-paths")
     assert_raises(Hive::PlanReview::InvalidRecord) do
-      service.send(:read_candidate!, File.join(File.dirname(workspace), "escape.md"), workspace)
+      service.send(:read_candidate!, File.join(File.dirname(workspace), "escape.md"), workspace, nil)
     end
     error = assert_raises(Hive::PlanReview::InvalidRecord) do
-      service.send(:read_candidate!, File.join(workspace, "missing.md"), workspace)
+      service.send(:read_candidate!, File.join(workspace, "missing.md"), workspace, nil)
     end
     assert_includes error.message, "did not publish"
   ensure

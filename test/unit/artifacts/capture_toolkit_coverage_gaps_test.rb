@@ -108,40 +108,95 @@ class ArtifactsCaptureToolkitCoverageGapsTest < Minitest::Test
     assert socket_closed
   end
 
-  def test_managed_web_server_default_and_error_paths
-    Dir.mktmpdir("hive-capture-toolkit-server") do |root|
-      source = hive_web_source(root)
-      fake = Object.new
-      fake.define_singleton_method(:start!) { { "app_port" => 1234 } }
-      captured = nil
-      toolkit = Toolkit.new
-      result = with_replaced_singleton_method(
-        Hive::Artifacts::ManagedWebServer, :new, ->(**attributes) {
-          captured = attributes
-          fake
-        }
-      ) do
-        toolkit.send(
-          :start_managed_web_server, source_root: source, source_sha: "a" * 40,
-          writable_root: File.join(root, "work")
-        )
-      end
-      assert_equal 1234, result.fetch("app_port")
-      assert_equal source, captured.fetch(:source_root)
+  def test_restart_failure_survives_gateway_reply_and_teardown
+    events = []
+    runner = Object.new
+    runner.define_singleton_method(:restart!) { raise Hive::Verify::AdapterDefectError, "replacement is unhealthy" }
+    runner.define_singleton_method(:cleanup!) { |**| events << :cleanup }
+    proxy = Object.new
+    proxy.define_singleton_method(:quiesce_for_restart!) { events << :quiesce }
+    proxy.define_singleton_method(:resume_after_restart!) { events << :resume }
+    proxy.define_singleton_method(:close) { events << :proxy_close }
+    toolkit = Toolkit.new
+    toolkit.instance_variable_set(:@verify_runner, runner)
+    toolkit.instance_variable_set(:@capture_proxy, proxy)
+    reply = toolkit.send(:handle_capture_request, "operation" => "restart")
+    refute reply.fetch("ok")
+    assert_match(/unhealthy/, reply.fetch("error"))
+    assert_raises(Hive::Verify::AdapterDefectError) { toolkit.verify_session_health!([]) }
+    assert_raises(Hive::Verify::AdapterDefectError) { toolkit.close }
+    assert_equal [ :quiesce, :proxy_close, :cleanup ], events
+    assert toolkit.close
+  end
 
-      failing = Object.new
-      failing.define_singleton_method(:start!) do
-        raise Hive::Artifacts::ManagedWebServer::ServerError, "not ready"
+  def test_queued_restart_is_drained_before_earlier_evidence_can_pass
+    [ nil, Hive::Verify::AdapterDefectError.new("replacement doctor failed") ].each do |failure|
+      events = []
+      runner = Object.new
+      runner.define_singleton_method(:restart!) { events << :restart; raise failure if failure }
+      runner.define_singleton_method(:info) { {} }
+      runner.define_singleton_method(:receipt) { {} }
+      runner.define_singleton_method(:cleanup!) { |**| events << :cleanup }
+      toolkit = Toolkit.new
+      toolkit.instance_variable_set(:@verify_runner, runner)
+      started, release = Queue.new, Queue.new
+      mailbox = Hive::Artifacts::CaptureMailbox.new(handler: ->(request) {
+        if request.fetch("operation") == "terminal"
+          started << true
+          release.pop
+          { "ok" => true }
+        else
+          toolkit.send(:handle_capture_request, request)
+        end
+      }).start!
+      toolkit.instance_variable_set(:@capture_mailbox, mailbox)
+      reply = "reply-#{'a' * 24}.fifo"
+      File.mkfifo(File.join(mailbox.root, reply))
+      request_path = File.join(mailbox.root, "requests.fifo")
+      File.open(request_path, "w") do |writer|
+        writer.puts(JSON.generate("operation" => "terminal", "reply" => reply))
+        writer.flush
+        Timeout.timeout(2) { started.pop }
+        writer.puts(JSON.generate("operation" => "restart", "reply" => reply))
       end
-      toolkit = Toolkit.new(web_server_factory: ->(**) { failing })
-      error = assert_raises(Hive::ConfigError) do
-        toolkit.send(
-          :start_managed_web_server, source_root: source, source_sha: "a" * 40,
-          writable_root: File.join(root, "work")
-        )
+      release_thread = Thread.new do
+        Timeout.timeout(2) { sleep 0.001 while File.exist?(request_path) }
+      ensure
+        release << true
       end
-      assert_match(/not ready/, error.message)
+      if failure
+        assert_same failure, assert_raises(Hive::Verify::AdapterDefectError) { toolkit.verify_session_health!([]) }
+        assert_same failure, assert_raises(Hive::Verify::AdapterDefectError) { toolkit.close }
+      else
+        assert toolkit.verify_session_health!([])
+        assert toolkit.close
+      end
+      release_thread.value
+      assert_equal [ :restart, :cleanup ], events
+    ensure
+      release << true if release
+      mailbox&.close
     end
+  end
+
+  def test_health_accepts_offline_cdn_and_rejects_page_errors_or_same_origin_failures
+    errors = []
+    statuses = []
+    proxy = Object.new
+    proxy.define_singleton_method(:quiesce_for_restart!) { }
+    proxy.define_singleton_method(:same_origin_errors) { statuses }
+    proxy.define_singleton_method(:blocked_third_party_requests) { [ "fonts.example" ] }
+    gateway = Object.new
+    gateway.define_singleton_method(:collect_page_errors!) { errors }
+    toolkit = Toolkit.new
+    toolkit.instance_variable_set(:@verify_runner, Object.new)
+    toolkit.instance_variable_set(:@capture_proxy, proxy)
+    toolkit.instance_variable_set(:@browser_gateway, gateway)
+    assert toolkit.verify_session_health!([])
+    errors << "Uncaught TypeError in workflow"
+    assert_match(/pageerror/, assert_raises(Hive::Verify::AdapterDefectError) { toolkit.verify_session_health!([]) }.message)
+    statuses << 500
+    assert_match(/HTTP 500/, assert_raises(Hive::Verify::AdapterDefectError) { toolkit.verify_session_health!([]) }.message)
   end
 
   def test_browser_bundle_callable_and_bootstrap_error_are_normalized
@@ -443,6 +498,9 @@ class ArtifactsCaptureToolkitCoverageGapsTest < Minitest::Test
       Hive::Artifacts::OutcomeEvidence::Proof, :admit!, replacement
     ) do
       assert toolkit.verify_captures!([ project_provider ])
+      toolkit.instance_variable_set(:@verify_runner, Object.new)
+      assert toolkit.verify_captures!([ project_provider ])
+      toolkit.instance_variable_set(:@verify_runner, nil)
 
       invalid = Marshal.load(Marshal.dump(project_provider))
       invalid.fetch("representations").first["path"] = "work/proof.png"
@@ -632,6 +690,28 @@ class ArtifactsCaptureToolkitCoverageGapsTest < Minitest::Test
     assert_nil toolkit.instance_variable_get(:@project_runtime_root)
   end
 
+  def test_proxy_errors_and_terminal_sandbox_preflight_failures_are_normalized
+    proxy = Object.new
+    proxy.define_singleton_method(:quiesce_for_restart!) { raise Hive::Artifacts::CaptureProxy::ProxyError, "proxy wedged" }
+    toolkit = Toolkit.new
+    toolkit.instance_variable_set(:@verify_runner, Object.new)
+    toolkit.instance_variable_set(:@browser_gateway, Object.new)
+    toolkit.instance_variable_set(:@capture_proxy, proxy)
+    assert_match(/proxy wedged/, assert_raises(Hive::Verify::AdapterDefectError) { toolkit.verify_session_health!([]) }.message)
+
+    reply = toolkit.send(:handle_capture_request, "operation" => "restart")
+    refute reply.fetch("ok")
+    assert_match(/proxy wedged/, reply.fetch("error"))
+
+    sandbox = Object.new
+    sandbox.define_singleton_method(:preflight!) { raise Hive::Artifacts::ProjectCommandSandbox::SandboxError, "no bwrap" }
+    sandbox.define_singleton_method(:close) { nil }
+    term_toolkit = Toolkit.new(project_sandbox_factory: ->(**) { sandbox })
+    assert_match(/terminal capture sandbox is unavailable: no bwrap/, assert_raises(Hive::ConfigError) {
+      term_toolkit.send(:preflight_terminal!)
+    }.message)
+  end
+
 
   private
 
@@ -660,15 +740,6 @@ class ArtifactsCaptureToolkitCoverageGapsTest < Minitest::Test
       kinds: [ "screenshot" ], task_root: root, source_root: root,
       source_sha: "a" * 40, writable_root: File.join(root, "work")
     )
-  end
-
-  def hive_web_source(root)
-    source = File.join(root, "source")
-    %w[bin web web/bin].each { |path| FileUtils.mkdir_p(File.join(source, path)) }
-    %w[bin/hive web/Gemfile web/bin/rails].each do |path|
-      File.write(File.join(source, path), "fixture")
-    end
-    source
   end
 
   def fake_profile(bin)

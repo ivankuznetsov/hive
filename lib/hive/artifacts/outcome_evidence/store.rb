@@ -11,6 +11,7 @@ require "hive/artifacts/outcome_evidence/contract"
 require "hive/artifacts/outcome_evidence/identity"
 require "hive/artifacts/outcome_evidence/proof"
 require "hive/artifacts/outcome_evidence/recovery"
+require "hive/artifacts/outcome_evidence/current_v1_schema"
 
 module Hive
   module Artifacts
@@ -35,11 +36,12 @@ module Hive
         }.freeze
 
         def initialize(task:, project:, clock: -> { Time.now.utc }, controller_binding: nil,
-                       attempt_store: nil)
+                       attempt_store: nil, policy_binding: nil)
           @task = task
           @project = project.to_s
           @clock = clock
           @attempt_store = attempt_store
+          @policy_binding = policy_binding
           @controller_binding = controller_binding
         end
 
@@ -232,6 +234,20 @@ module Hive
           )
         end
 
+        def purge_unfinalized_candidates!(generation:)
+          generation = validate_digest!(generation, "generation")
+          ensure_generation_directories!(generation)
+          retained = File.join(generation_root(generation), "retained")
+          ensure_private_directory!(retained, "retained evidence")
+          Dir.children(retained).each do |id|
+            validate_id!(id, "attempt ID")
+            directory = File.join(retained, id)
+            reject_symlink!(directory, "retained attempt")
+            next if File.exist?(candidate_path(generation, id)) || File.exist?(attempt_path(generation, id))
+            FileUtils.remove_entry_secure(directory)
+          end
+        end
+
         def pending_candidate(generation:)
           generation = validate_digest!(generation, "generation")
           recorded = attempts(generation: generation).map { |attempt| attempt.fetch("attempt_id") }
@@ -295,7 +311,8 @@ module Hive
 
           document = {
             "schema" => SCHEMAS.fetch(:current),
-            "schema_version" => 1,
+            "schema_version" => 2,
+            "rework_source" => nil,
             "task" => @task.slug.to_s,
             "project" => @project,
             "status" => "accepted",
@@ -320,7 +337,7 @@ module Hive
         end
 
         def publish_blocked!(generation:, reason:, failed_targets:, reviewer_reasons:,
-                             attempt_ids:)
+                             attempt_ids:, source: :reviewer)
           reason = reason.to_s
           unless BLOCK_REASONS.include?(reason)
             raise StoreError, "outcome-evidence blocked reason is invalid"
@@ -328,15 +345,15 @@ module Hive
           publish_unaccepted!(
             generation: generation, status: "blocked", reason: reason,
             failed_targets: failed_targets, reviewer_reasons: reviewer_reasons,
-            attempt_ids: attempt_ids
+            attempt_ids: attempt_ids, source: source
           )
         end
 
-        def publish_rework!(generation:, failed_targets:, reviewer_reasons:, attempt_ids:)
+        def publish_rework!(generation:, failed_targets:, reviewer_reasons:, attempt_ids:, source: :reviewer)
           publish_unaccepted!(
             generation: generation, status: "rework", reason: REWORK_REASON,
             failed_targets: failed_targets, reviewer_reasons: reviewer_reasons,
-            attempt_ids: attempt_ids
+            attempt_ids: attempt_ids, source: source
           )
         end
 
@@ -507,7 +524,7 @@ module Hive
         private
 
         def publish_unaccepted!(generation:, status:, reason:, failed_targets:,
-                                reviewer_reasons:, attempt_ids:)
+                                reviewer_reasons:, attempt_ids:, source:)
           generation = validate_digest!(generation, "generation")
           requirement_file = requirement_path(generation)
           requirement = read_document(
@@ -517,6 +534,14 @@ module Hive
           ids = Array(attempt_ids).map { |value| validate_id!(value, "attempt ID") }
           if ids.uniq != ids || ids.length > 3
             raise StoreError, "unaccepted outcome evidence has invalid attempt history"
+          end
+          is_rework = [ REWORK_REASON, "reworks_exhausted" ].include?(reason)
+          unless %i[controller reviewer].include?(source) && (source != :controller || is_rework)
+            raise StoreError, "invalid outcome-evidence rework source"
+          end
+          rework_source = source.to_s if is_rework
+          if source == :controller && ids != attempts(generation: generation).map { |item| item.fetch("attempt_id") }
+            raise StoreError, "controller rework must bind the complete attempt history"
           end
           attempt_documents = ids.map do |attempt_id|
             path = attempt_path(generation, attempt_id)
@@ -530,7 +555,7 @@ module Hive
             end
             attempt
           end
-          if status == "rework" && attempt_documents.last&.fetch("status") != "rework"
+          if source == :reviewer && is_rework && attempt_documents.last&.fetch("status") != "rework"
             raise StoreError, "outcome-evidence rework pointer must name a latest rework attempt"
           end
           attempts = ids.map do |attempt_id|
@@ -541,7 +566,7 @@ module Hive
               )
             }
           end
-          if reason != "capability_blocked" && attempts.empty?
+          if reason != "capability_blocked" && source != :controller && attempts.empty?
             raise StoreError, "semantic review blocker requires an admitted attempt"
           end
           targets = Array(failed_targets).map do |target_id|
@@ -559,12 +584,13 @@ module Hive
           end
           digest = recovery_digest(
             generation: generation, reason: reason, attempts: attempts,
-            failed_targets: targets, reviewer_reasons: rationales
+            failed_targets: targets, reviewer_reasons: rationales, rework_source: rework_source
           )
           last = attempts.last
           publish_pointer!(
             "schema" => SCHEMAS.fetch(:current),
-            "schema_version" => 1,
+            "schema_version" => 2,
+            "rework_source" => rework_source,
             "task" => @task.slug.to_s,
             "project" => @project,
             "status" => status,
@@ -623,6 +649,12 @@ module Hive
               validate_retained_metadata!(requirement_document, attempt)
             end
           end
+          if pointer["schema_version"] == 2
+            rework_reason = [ REWORK_REASON, "reworks_exhausted" ].include?(pointer["reason"])
+            unless rework_reason == !pointer["rework_source"].nil?
+              raise StoreError, "rework package binding is invalid"
+            end
+          end
           case pointer.fetch("status")
           when "accepted"
             published_attempt = pointer.fetch("attempts").find do |item|
@@ -644,7 +676,8 @@ module Hive
               generation: generation, reason: pointer.fetch("reason"),
               attempts: pointer.fetch("attempts"),
               failed_targets: pointer.fetch("failed_targets"),
-              reviewer_reasons: pointer.fetch("reviewer_reasons")
+              reviewer_reasons: pointer.fetch("reviewer_reasons"),
+              version: pointer.fetch("schema_version"), rework_source: pointer["rework_source"]
             )
             unless pointer.fetch("recovery_digest") == expected &&
                    attempt_documents.none? { |attempt| attempt.fetch("status") == "accepted" }
@@ -654,9 +687,13 @@ module Hive
                !BLOCK_REASONS.include?(pointer.fetch("reason"))
               raise StoreError, "blocked package reason is invalid"
             end
+            if pointer["reason"] == "reworks_exhausted" && pointer["rework_source"] == "reviewer" &&
+               attempt_documents.last&.fetch("status") != "rework"
+              raise StoreError, "reviewer exhaustion requires a latest rework attempt"
+            end
             if pointer.fetch("status") == "rework" &&
                (pointer.fetch("reason") != REWORK_REASON ||
-                attempt_documents.last&.fetch("status") != "rework")
+                (pointer["rework_source"] != "controller" && attempt_documents.last&.fetch("status") != "rework"))
               raise StoreError, "rework package binding is invalid"
             end
           else
@@ -721,10 +758,11 @@ module Hive
         end
 
         def recovery_digest(generation:, reason:, attempts:, failed_targets:,
-                            reviewer_reasons:)
+                            reviewer_reasons:, rework_source: nil, version: 2)
           Digest::SHA256.hexdigest(
             [
-              "hive-outcome-evidence-recovery-v1", @project, @task.slug.to_s,
+              "hive-outcome-evidence-recovery-v#{version}", @project, @task.slug.to_s,
+              *(version == 2 ? [ rework_source ] : []),
               generation, reason,
               attempts.flat_map { |item| item.values_at("attempt_id", "attempt_sha256") },
               failed_targets, reviewer_reasons
@@ -851,7 +889,7 @@ module Hive
               "hive-outcome-evidence-generation-v1", @project, @task.slug.to_s,
               task_generation, recovery_epoch.to_s,
               identity.fetch("implementation_base"), identity.fetch("implementation_head"),
-              identity.fetch("changed_paths_digest")
+              identity.fetch("changed_paths_digest"), *@policy_binding
             ].join("\0")
           )
         end
@@ -950,10 +988,10 @@ module Hive
           read_document(
             current_path, schema: SCHEMAS.fetch(:current),
             label: "outcome-evidence current pointer"
-          )
+          ) { |value| JSONSchemer.schema(CURRENT_V1_SCHEMA) if value["schema_version"] == 1 }
         end
 
-        def read_document(path, schema:, label:)
+        def read_document(path, schema:, label:, &schema_override)
           source = File.open(path, File::RDONLY | File::NOFOLLOW) do |file|
             raise StoreError, "#{label} must be a regular file" unless file.stat.file?
 
@@ -962,7 +1000,7 @@ module Hive
 
             value
           end
-          Document.parse(source, schema: schema, label: label)
+          Document.parse(source, schema: schema, label: label, &schema_override)
         rescue Errno::ENOENT
           raise StoreError, "#{label} is missing"
         rescue Errno::ELOOP

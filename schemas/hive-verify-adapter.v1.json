@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "hive-verify-adapter.v1.json",
+  "title": "Project verification adapter capabilities",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "schema_version", "surfaces", "capabilities"],
+  "properties": {
+    "schema": { "const": "hive-verify-adapter" },
+    "schema_version": { "const": 1 },
+    "surfaces": {
+      "type": "array", "minItems": 1, "uniqueItems": true,
+      "items": { "enum": ["web", "cli", "api", "worker"] }
+    },
+    "capabilities": {
+      "type": "array", "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
+      "allOf": [
+        { "contains": { "const": "launch" } },
+        { "contains": { "const": "doctor" } },
+        { "contains": { "const": "cleanup" } }
+      ]
+    }
+  }
+}

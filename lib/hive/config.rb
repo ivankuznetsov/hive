@@ -199,6 +199,11 @@ module Hive
         "stages" => {}
       },
       "open_pr" => {},
+      "verify" => {
+        "mode" => "auto",
+        "path" => ".hive/verify/run",
+        "launch_timeout_sec" => 120
+      },
       "artifacts" => {
         "agent" => "claude",
         "evidence" => {
@@ -215,6 +220,7 @@ module Hive
             }
           }
         },
+        # Legacy providers can supply media for a verified runtime.
         "capture" => { "provider" => nil }
       },
       "finalize" => { "agent" => "claude" },
@@ -393,6 +399,8 @@ module Hive
                 "mix.exs"
               ],
               "denied_paths" => [
+                ".hive/verify/**",
+                ".hive/verify/**/*",
                 ".git/**",
                 ".git/**/*",
                 "bin/**",
@@ -452,6 +460,8 @@ module Hive
             }
           }
         },
+        # Deprecated. New projects drive browser journeys with the verify adapter.
+        # Deprecated. Project verification journeys now run in 7-artifacts.
         "browser_test" => {
           "enabled" => false,
           "agent" => "claude",
@@ -600,7 +610,39 @@ module Hive
         # Conflicting rebases are left for a human. Set to false to disable.
         "auto_rebase" => true,
         "budget_minutes" => 30,
-        "budget_usd" => 50
+        "budget_usd" => 50,
+        # Conservative periodic PR sweep mode. Safe by default: opt-in,
+        # dry-run only (writes local reports/events without GitHub mutations),
+        # deterministic-only (zero LLM spend), and auto-close disabled.
+        "sweep" => {
+          "enabled" => false,
+          "interval" => "6h",
+          "dry_run" => true,
+          "max_prs_per_sweep" => 10,
+          "max_llm_evals_per_sweep" => 3,
+          "llm_eval" => false,
+          "agent" => nil,
+          "budget_minutes" => 5,
+          "budget_usd" => 2,
+          "post_comments" => true,
+          "post_ready_cards" => false,
+          "stale_days" => 14,
+          "draft_stale_days" => 21,
+          "max_changed_lines" => 5000,
+          "sensitive_paths" => [
+            ".github/workflows/release*.yml",
+            ".github/actions/**",
+            "packaging/**"
+          ],
+          "auto_close" => {
+            "enabled" => false,
+            "allowed_verdicts" => [ "SUPERSEDED" ],
+            "human_cooldown_hours" => 72,
+            "proposal_wait_hours" => 24,
+            "never_close_authors" => [],
+            "require_deterministic_proof" => true
+          }
+        }
       },
       # Repository patrol is opt-in per managed project. When enabled,
       # the daemon schedules `hive patrol PROJECT` scans that map
@@ -2286,6 +2328,7 @@ module Hive
       validate_proposals!(cfg, source_path)
       validate_conditions!(cfg, source_path)
       validate_artifact_capture!(cfg, source_path)
+      validate_verify!(cfg, source_path)
       validate_daemon!(cfg, source_path)
       validate_web_config!(cfg, source_path)
       validate_screenote!(cfg, source_path)
@@ -2318,6 +2361,7 @@ module Hive
       execute
       conditions
       open_pr
+      verify
       artifacts
       finalize
       implementation
@@ -2927,6 +2971,26 @@ module Hive
         rescue Hive::Conditions::InvalidMigrationMode => e
           raise ConfigError, "conditions.stages.#{stage} in #{describe_source(source_path)}: #{e.message}"
         end
+      end
+    end
+
+    def validate_verify!(cfg, source_path)
+      verify = cfg.fetch("verify")
+      validate_closed_mapping!(verify, DEFAULTS.fetch("verify").keys, "verify", source_path)
+      unless %w[auto required disabled].include?(verify["mode"])
+        raise ConfigError, "verify.mode in #{describe_source(source_path)} must be auto, required, or disabled"
+      end
+
+      path = verify["path"]
+      unless path.is_a?(String) && !path.empty? && path.bytesize <= 4096 &&
+             !path.match?(/[[:cntrl:]\\]|\A[A-Za-z]:/) &&
+             path.split("/", -1).none? { |part| [ "", ".", ".." ].include?(part) }
+        raise ConfigError, "verify.path in #{describe_source(source_path)} must be a project-relative executable path without traversal"
+      end
+
+      timeout = verify["launch_timeout_sec"]
+      unless timeout.is_a?(Integer) && timeout.between?(10, 600)
+        raise ConfigError, "verify.launch_timeout_sec in #{describe_source(source_path)} must be an integer between 10 and 600"
       end
     end
 
@@ -4222,6 +4286,113 @@ module Hive
         raise ConfigError,
               "babysitter.labels_ignore in #{describe_source(source_path)} must be an Array of Strings; " \
               "got #{labels.inspect} (#{labels.class})"
+      end
+
+      validate_babysitter_sweep!(babysitter["sweep"], source_path) if babysitter.key?("sweep")
+    end
+
+    BABYSITTER_SWEEP_KEYS = %w[
+      enabled interval dry_run max_prs_per_sweep max_llm_evals_per_sweep
+      llm_eval agent budget_minutes budget_usd post_comments post_ready_cards
+      stale_days draft_stale_days max_changed_lines sensitive_paths auto_close
+    ].freeze
+    BABYSITTER_SWEEP_AUTO_CLOSE_KEYS = %w[
+      enabled allowed_verdicts human_cooldown_hours proposal_wait_hours
+      never_close_authors require_deterministic_proof
+    ].freeze
+    BABYSITTER_SWEEP_CLOSEABLE_VERDICTS = %w[SUPERSEDED STALE_WAIT NEEDS_REDESIGN].freeze
+
+    def validate_babysitter_sweep!(sweep, source_path)
+      unless sweep.is_a?(Hash)
+        raise ConfigError,
+              "babysitter.sweep in #{describe_source(source_path)} must be a mapping (Hash); " \
+              "got #{sweep.inspect} (#{sweep.class})"
+      end
+
+      validate_closed_mapping!(sweep, BABYSITTER_SWEEP_KEYS, "babysitter.sweep", source_path)
+
+      %w[enabled dry_run llm_eval post_comments post_ready_cards].each do |key|
+        value = sweep[key]
+        next if value == true || value == false
+
+        raise ConfigError,
+              "babysitter.sweep.#{key} in #{describe_source(source_path)} must be a boolean " \
+              "(true / false); got #{value.inspect} (#{value.class})"
+      end
+
+      begin
+        Hive::Babysitter::Interval.parse(sweep["interval"], label: "babysitter.sweep.interval")
+      rescue ConfigError => e
+        raise ConfigError, "#{e.message} (in #{describe_source(source_path)})"
+      end
+
+      %w[max_prs_per_sweep budget_minutes budget_usd stale_days draft_stale_days max_changed_lines].each do |key|
+        value = sweep[key]
+        next if value.is_a?(Integer) && value >= 1
+
+        raise ConfigError,
+              "babysitter.sweep.#{key} in #{describe_source(source_path)} must be an integer >= 1; " \
+              "got #{value.inspect} (#{value.class})"
+      end
+
+      max_llm = sweep["max_llm_evals_per_sweep"]
+      unless max_llm.is_a?(Integer) && max_llm >= 0
+        raise ConfigError,
+              "babysitter.sweep.max_llm_evals_per_sweep in #{describe_source(source_path)} must be " \
+              "an integer >= 0; got #{max_llm.inspect} (#{max_llm.class})"
+      end
+
+      validate_agent_name!(sweep["agent"], "babysitter.sweep.agent", source_path)
+
+      sensitive_paths = sweep["sensitive_paths"]
+      unless sensitive_paths.is_a?(Array) && sensitive_paths.all? { |entry| entry.is_a?(String) && !entry.strip.empty? }
+        raise ConfigError,
+              "babysitter.sweep.sensitive_paths in #{describe_source(source_path)} must be an Array " \
+              "of non-empty Strings; got #{sensitive_paths.inspect} (#{sensitive_paths.class})"
+      end
+
+      validate_babysitter_sweep_auto_close!(sweep["auto_close"], source_path)
+    end
+
+    def validate_babysitter_sweep_auto_close!(auto_close, source_path)
+      unless auto_close.is_a?(Hash)
+        raise ConfigError,
+              "babysitter.sweep.auto_close in #{describe_source(source_path)} must be a mapping (Hash); " \
+              "got #{auto_close.inspect} (#{auto_close.class})"
+      end
+
+      validate_closed_mapping!(auto_close, BABYSITTER_SWEEP_AUTO_CLOSE_KEYS, "babysitter.sweep.auto_close", source_path)
+
+      %w[enabled require_deterministic_proof].each do |key|
+        value = auto_close[key]
+        next if value == true || value == false
+
+        raise ConfigError,
+              "babysitter.sweep.auto_close.#{key} in #{describe_source(source_path)} must be a boolean " \
+              "(true / false); got #{value.inspect} (#{value.class})"
+      end
+
+      %w[human_cooldown_hours proposal_wait_hours].each do |key|
+        value = auto_close[key]
+        next if value.is_a?(Integer) && value >= 1
+
+        raise ConfigError,
+              "babysitter.sweep.auto_close.#{key} in #{describe_source(source_path)} must be an integer >= 1; " \
+              "got #{value.inspect} (#{value.class})"
+      end
+
+      verdicts = auto_close["allowed_verdicts"]
+      unless verdicts.is_a?(Array) && verdicts.all? { |entry| entry.is_a?(String) && BABYSITTER_SWEEP_CLOSEABLE_VERDICTS.include?(entry) }
+        raise ConfigError,
+              "babysitter.sweep.auto_close.allowed_verdicts in #{describe_source(source_path)} must be " \
+              "an Array of #{BABYSITTER_SWEEP_CLOSEABLE_VERDICTS.inspect}; got #{verdicts.inspect} (#{verdicts.class})"
+      end
+
+      authors = auto_close["never_close_authors"]
+      unless authors.is_a?(Array) && authors.all? { |entry| entry.is_a?(String) && !entry.strip.empty? }
+        raise ConfigError,
+              "babysitter.sweep.auto_close.never_close_authors in #{describe_source(source_path)} must be " \
+              "an Array of non-empty Strings; got #{authors.inspect} (#{authors.class})"
       end
     end
 

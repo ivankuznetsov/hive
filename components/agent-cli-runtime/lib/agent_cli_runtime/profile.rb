@@ -140,7 +140,10 @@ module AgentCliRuntime
           raise UnsupportedCapability,
                 "agent profile #{@name.inspect} cannot pin a model"
         end
-        native_arguments.concat(@model_argument_builder.call(normalized_model))
+        effective_model_effort = @effort_argument_builder ? normalized_effort : nil
+        native_arguments.concat(
+          build_model_arguments(normalized_model, effective_model_effort)
+        )
       end
 
       effective_effort = nil
@@ -410,6 +413,20 @@ module AgentCliRuntime
     def validate_arguments(arguments)
       Array(arguments).map do |argument|
         nonempty_value(argument, "native argument")
+      end
+    end
+
+    def build_model_arguments(model, effort)
+      if accepts_effort_keyword?(@model_argument_builder)
+        @model_argument_builder.call(model, effort: effort)
+      else
+        @model_argument_builder.call(model)
+      end
+    end
+
+    def accepts_effort_keyword?(builder)
+      builder.respond_to?(:parameters) && builder.parameters.any? do |kind, name|
+        (%i[key keyreq].include?(kind) && name == :effort) || kind == :keyrest
       end
     end
 

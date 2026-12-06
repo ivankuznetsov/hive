@@ -63,6 +63,43 @@ class BabysitterEventsTest < Minitest::Test
     end
   end
 
+  def test_emit_accepts_label_remove_action_and_unchanged_outcome
+    with_tmp_dir do |dir|
+      project = project_entry(dir)
+      removed = Hive::Babysitter::Events.emit(
+        project: project,
+        pr: 42,
+        action: "label-remove",
+        outcome: "success"
+      )
+      unchanged = Hive::Babysitter::Events.emit(
+        project: project,
+        pr: 42,
+        action: "pr-comment",
+        outcome: "unchanged"
+      )
+      assert_equal "label-remove", removed.fetch("action")
+      assert_equal "success", removed.fetch("outcome")
+      assert_equal "pr-comment", unchanged.fetch("action")
+      assert_equal "unchanged", unchanged.fetch("outcome")
+    end
+  end
+
+  def test_emit_accepts_sweep_actions_and_outcomes
+    with_tmp_dir do |dir|
+      project = project_entry(dir)
+      %w[sweep-eval sweep-llm sweep-card sweep-close-propose sweep-close].each do |action|
+        record = Hive::Babysitter::Events.emit(project: project, pr: 42, action: action, outcome: "success")
+        assert_equal action, record.fetch("action")
+      end
+
+      %w[ready_to_merge needs_polish superseded needs_redesign unsafe_dep stale_wait close_blocked].each do |outcome|
+        record = Hive::Babysitter::Events.emit(project: project, pr: 42, action: "sweep-eval", outcome: outcome)
+        assert_equal outcome, record.fetch("outcome")
+      end
+    end
+  end
+
   def test_emit_raises_on_unknown_action_and_outcome
     with_tmp_dir do |dir|
       project = project_entry(dir)

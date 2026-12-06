@@ -381,6 +381,16 @@ class WebCaptureRuntimeTest < Minitest::Test
       end
       assert_match(/consumer ceiling/, error.message)
       refute File.exist?(File.join(root, "media", "capture-manifest.json"))
+
+      # Valid manifest publishes atomically; verify_owner! validates matching and mismatched tokens.
+      runtime.publish_manifest!(task_folder: root, manifest: { "status" => "captured" })
+      assert_equal({ "status" => "captured" }, JSON.parse(File.read(File.join(root, "media", "capture-manifest.json"))))
+
+      owner_path = File.join(root, Hive::Web::CaptureRuntime::OWNER_FILE)
+      File.write(owner_path, JSON.generate("schema" => "hive-web-capture-owner", "schema_version" => 1, "token" => "token-123"))
+      assert_nil runtime.verify_owner!
+      File.write(owner_path, JSON.generate("schema" => "hive-web-capture-owner", "schema_version" => 1, "token" => "other"))
+      assert_match(/different lifecycle token/, assert_raises(Hive::Web::CaptureRuntime::OwnershipError) { runtime.verify_owner! }.message)
     end
   end
 end

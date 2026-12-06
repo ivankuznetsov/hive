@@ -464,6 +464,26 @@ class CommandsEvidenceTest < Minitest::Test
     end
   end
 
+  def test_restart_uses_the_controller_mailbox_and_bounded_launch_budget
+    handler = ->(request) do
+      assert_equal({ "operation" => "restart" }, request)
+      { "ok" => true, "payload" => { "status" => "ready", "instance_id" => "second" } }
+    end
+    with_capture_mailbox(handler) do |environment|
+      command = Hive::Commands::Evidence.new(
+        "restart", nil, json: true, environment: environment.merge("HIVE_EVIDENCE_RESTART_TIMEOUT_SEC" => "645")
+      )
+      assert_equal 645, command.send(:gateway_timeout)
+      out, = capture_io { command.call }
+      assert_equal "second", JSON.parse(out).fetch("instance_id")
+    end
+    assert_equal 165, Hive::Commands::Evidence.new("restart", nil, environment: {}).send(:gateway_timeout)
+    assert_raises(Hive::UsageError) { Hive::Commands::Evidence.new("restart", "unexpected").call }
+    assert_raises(Hive::UsageError) do
+      Hive::Commands::Evidence.new("restart", nil, environment: { "HIVE_EVIDENCE_RESTART_TIMEOUT_SEC" => "-1" }).send(:gateway_timeout)
+    end
+  end
+
   def test_project_server_is_controller_scoped_and_returns_readiness
     requests = []
     response = {

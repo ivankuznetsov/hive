@@ -10,6 +10,7 @@ require "hive/worktree"
 require "hive/babysitter/events"
 require "hive/babysitter/status_writer"
 require "hive/babysitter/pr_fixer"
+require "hive/babysitter/sweep_pass"
 
 module Hive
   module Babysitter
@@ -20,7 +21,7 @@ module Hive
       OUTCOME_CLASSES = {
         eligible: :runnable, capacity_deferred: :runnable,
         give_up: :operator, fork_pr: :operator, rebase_conflict: :operator, ci_blocked: :operator,
-        model_unsupported: :operator,
+        model_unsupported: :operator, unsafe_dep: :operator,
         failure: :retry, timeout: :retry, budget_exhausted: :retry,
         limits_reached: :retry, provider_error: :retry,
         pipeline_owned: :pipeline_owned, inflight: :inflight,
@@ -94,6 +95,8 @@ module Hive
           return report(summary, detailed)
         end
         interrupted = false
+        viewer_cache = {}
+        status_by_pr = {}
         selected.each do |pr|
           unless admission_open?(admission_open)
             interrupted = true
@@ -111,6 +114,7 @@ module Hive
                 logger: logger,
                 inflight: inflight,
                 admission_open: admission_open,
+                viewer_cache: viewer_cache,
                 detail_sink: ->(value) { status = value }
               )
             rescue Hive::GhError => e
@@ -139,13 +143,14 @@ module Hive
             break
           end
 
+          status_by_pr[pr["number"].to_i] = status if status && !%i[success rebased].include?(outcome)
           summary[:total] += 1
           summary[:prs] << pr_result(pr, outcome, status: status)
           case outcome
           when :success, :rebased then summary[:fixed] += 1
           when :already_green, :noop, :dry_run then summary[:untouched] += 1
           when :give_up, :failure, :timeout, :budget_exhausted, :fork_pr, :rebase_conflict, :ci_blocked,
-               :model_unsupported then summary[:needs_human] += 1
+               :model_unsupported, :unsafe_dep then summary[:needs_human] += 1
           end
         end
         summary[:interrupted] = interrupted
@@ -158,6 +163,23 @@ module Hive
             untouched: summary[:untouched],
             needs_human: summary[:needs_human]
           )
+        end
+
+        if !interrupted && cfg.dig("babysitter", "sweep", "enabled") == true &&
+           admission_open?(admission_open)
+          sweep_summary = Hive::Babysitter::SweepPass.run(
+            project_entry,
+            cfg,
+            dry_run: dry_run,
+            logger: logger,
+            open_prs: prs,
+            viewer_cache: viewer_cache,
+            status_by_pr: status_by_pr,
+            admission_open: admission_open,
+            observe_only: false
+          )
+          summary[:sweep] = sweep_summary
+          summary[:interrupted] = true if sweep_summary[:interrupted]
         end
         report(summary, detailed)
       rescue Hive::GhError => e
@@ -291,7 +313,7 @@ module Hive
       # Every action PrFixer takes on a selected PR counts as a turn, including
       # an already-green noop: otherwise green PRs always look never-attempted
       # and take every slot with instant noops, starving red PRs again.
-      ATTEMPT_ACTIONS = %w[agent-fix rebase force-push noop give-up pr-comment label-apply].freeze
+      ATTEMPT_ACTIONS = %w[agent-fix rebase force-push noop give-up pr-comment label-apply label-remove].freeze
       ATTEMPT_LOG_TAIL_BYTES = 512 * 1024
 
       # Last fix attempt per PR, from the tail of this project's babysitter

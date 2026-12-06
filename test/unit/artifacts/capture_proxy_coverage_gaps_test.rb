@@ -93,8 +93,62 @@ class ArtifactsCaptureProxyCoverageGapsTest < Minitest::Test
       "GET #{proxy.origin}/missing HTTP/1.1\r\nHost: ignored\r\n\r\n"
     )
     assert_includes unavailable, "502 Bad Gateway"
+    assert_equal [ 502 ], proxy.same_origin_errors
+    assert_includes raw_request(proxy, "GET http://cdn.invalid/font HTTP/1.1\r\n\r\n"), "403 Forbidden"
+    assert_includes proxy.blocked_third_party_requests, "cdn.invalid"
+    assert_equal [ 502 ], proxy.same_origin_errors
   ensure
     proxy&.close
+  end
+
+  def test_requests_park_during_restart_and_record_real_errors_after_readiness
+    proxy = Proxy.new
+    proxy.quiesce_for_restart!
+    client = TCPSocket.new("127.0.0.1", URI(proxy.proxy_url).port)
+    client.write("GET #{proxy.origin}/status HTTP/1.1\r\n\r\n")
+    assert_nil IO.select([ client ], nil, nil, 0.1)
+    assert_empty proxy.same_origin_errors
+
+    replacement = TCPServer.new("127.0.0.1", proxy.app_port)
+    proxy.resume_after_restart!
+    Timeout.timeout(2) do
+      peer = replacement.accept
+      peer.readpartial(4096)
+      peer.write("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+      peer.close
+      assert_includes client.read, "500 Internal Server Error"
+    end
+    assert_equal [ 500 ], proxy.same_origin_errors
+  ensure
+    client&.close
+    proxy&.close
+    replacement&.close
+  end
+
+  def test_quiescing_closes_an_upgraded_background_connection
+    app = TCPServer.new("127.0.0.1", 0)
+    proxy = Proxy.new(app_port: app.local_address.ip_port)
+    client = TCPSocket.new("127.0.0.1", URI(proxy.proxy_url).port)
+    Timeout.timeout(7) do
+      client.write("GET #{proxy.origin}/cable HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+      connection = app.accept
+      begin
+        connection.readpartial(4096)
+        connection.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n")
+        assert_includes client.readpartial(4096), "101 Switching Protocols"
+        # Let relay settle inside IO.select so quiesce must wake it explicitly.
+        sleep 0.05
+        proxy.quiesce_for_restart!
+        assert_nil client.gets
+      ensure
+        connection.close
+      end
+    end
+    assert_empty proxy.same_origin_errors
+  ensure
+    client&.close
+    proxy&.close
+    app&.close
   end
 
   def test_header_reader_rejects_timeout_oversize_and_incomplete_requests

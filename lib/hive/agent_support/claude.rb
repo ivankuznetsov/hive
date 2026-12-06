@@ -13,6 +13,8 @@ module Hive::AgentSupport::Claude
   def operator_tool_denials = [ "Bash(*review-grant*)" ]
 
   def credential_path(home: nil) = File.join(home || Dir.home, ".claude", ".credentials.json")
+  def verify_author_credential(profile) = [ File.join(profile.configuration_directory, ".credentials.json"), ".claude/.credentials.json" ]
+  def verify_author_isolation_flags = [ "--safe-mode" ]
   def execution_identity(model) = [ "anthropic", model.to_s.empty? ? nil : model.to_s ]
   def legacy_control(cfg, name) = cfg.dig("claude", name.to_s)
   def legacy_wiki_plan_alias? = true

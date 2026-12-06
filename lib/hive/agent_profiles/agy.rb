@@ -9,8 +9,12 @@ module Hive
       billing_semantics: :subscription_backed,
       skill_verifier: Hive::AgentSupport.skill_verifier(:agy),
       default_model_resolver: Hive::AgentSupport.model_resolver(:agy),
-      routed_model_argument_builder: ->(model) {
-        %w[default inherit].include?(model) ? [] : [ "--model", model ]
+      routed_model_argument_builder: ->(model, effort: nil) {
+        if %w[default inherit].include?(model)
+          []
+        else
+          [ "--model", Hive::AgentSupport.for(:agy).model_for_effort(model, effort) ]
+        end
       },
       routed_effort_argument_builder: ->(effort) {
         %w[default inherit].include?(effort) ? [] : [ "--effort", effort ]

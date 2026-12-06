@@ -410,6 +410,84 @@ class ImplementationIdentityResolverTest < Minitest::Test
                  flat.native_arguments
   end
 
+  def test_agy_downstream_stages_and_persisted_identities_avoid_model_effort_conflicts
+    # Production regression: agy executes on a tier-suffixed model (explicitly or
+    # via settings.json "Gemini 4 Neon (XHigh)"), while downstream review.ci /
+    # review.fix inherit that model with DOWNSTREAM_EFFORT = "high". Emitting
+    # `--model gemini-4-neon-xhigh --effort high` causes agy to fail immediately.
+    with_tmp_dir do |home|
+      settings = File.join(home, ".gemini", "antigravity-cli", "settings.json")
+      FileUtils.mkdir_p(File.dirname(settings))
+      File.write(settings, JSON.generate("model" => "Gemini 4 Neon (XHigh)"))
+
+      with_replaced_singleton_method(Dir, :home, -> { home }) do
+        cfg = config(execute: { "agent" => "agy" }, project_root: home)
+        subject = resolver(cfg)
+        execute = subject.resolve_execute(generation: 1, attempt_id: "exec-agy")
+
+        assert_equal "gemini-4-neon-xhigh", execute.model
+        assert_equal [ "--model", "gemini-4-neon-xhigh" ], execute.native_arguments
+
+        ci = subject.resolve_stage("review.ci", execute_identity: execute, attempt_id: "ci-agy")
+        fix = subject.resolve_stage("review.fix", execute_identity: execute, attempt_id: "fix-agy")
+        open_pr = subject.resolve_stage("open_pr", execute_identity: execute, attempt_id: "pr-agy")
+
+        [ ci, fix ].each do |selection|
+          assert_equal "gemini-4-neon-xhigh", selection.model
+          assert_equal "high", selection.requested_effort
+          assert_equal "high", selection.effective_effort
+          assert_equal [ "--model", "gemini-4-neon", "--effort", "high" ],
+                       selection.native_arguments
+        end
+        refute open_pr.model_pinned
+        assert_equal [ "--effort", "medium" ], open_pr.native_arguments
+
+        # Limit fallback to agy on review.ci also pairs settings.json default
+        # with DOWNSTREAM_EFFORT = "high" and must emit non-conflicting flags.
+        fallback = subject.resolve_limit_fallback(
+          "review.ci", provider: "agy", execute_identity: execute,
+          generation: 1, attempt_id: "fallback-agy"
+        )
+        assert_equal [ "--model", "gemini-4-neon", "--effort", "high" ],
+                     fallback.native_arguments
+      end
+    end
+
+    # Existing journaled review.ci identities heal automatically on materialization.
+    persisted_ci = {
+      "stage" => "review.ci", "provider" => "agy", "model" => "gemini-4-neon-xhigh",
+      "profile_name" => "agy", "launcher_identity" => "antigravity-cli/v1",
+      "source" => "persisted_execute", "generation" => 1,
+      "originating_attempt" => "ci-persisted", "requested_effort" => "high",
+      "effective_effort" => "high", "effort_supported" => true,
+      "model_pinned" => true
+    }.freeze
+    materialized = resolver(config(execute: { "agent" => "agy", "model" => "gemini-4-neon-xhigh" }))
+      .materialize_persisted(persisted_ci)
+
+    assert_equal "gemini-4-neon-xhigh", materialized.model
+    assert_equal [ "--model", "gemini-4-neon", "--effort", "high" ],
+                 materialized.native_arguments
+
+    # Routed execute + downstream review.ci keeps frozen routing model equality
+    # while rendering conflict-free routing_arguments.
+    routed_cfg = config(
+      execute: { "agent" => "agy" },
+      models: {
+        "execute" => { "model" => "gemini-4-neon-xhigh", "effort" => "xhigh" },
+        "review_ci" => { "model" => "gemini-4-neon-xhigh", "effort" => "high" }
+      }
+    )
+    routed_subject = resolver(routed_cfg)
+    routed_exec = routed_subject.resolve_execute(generation: 2, attempt_id: "exec-routed")
+    routed_ci = routed_subject.resolve_stage("review.ci", execute_identity: routed_exec)
+    agy_profile = Hive::AgentProfiles.lookup(:agy)
+
+    assert_equal "gemini-4-neon-xhigh", routed_ci.model
+    assert_equal [ "--model", "gemini-4-neon", "--effort", "high" ],
+                 routed_ci.routing_arguments(agy_profile).native_arguments
+  end
+
   private
 
   def resolver(cfg)

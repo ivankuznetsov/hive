@@ -16,6 +16,16 @@ The `runtime/sqlite-storage` row uses the existing dependency/warning vocabulary
 and has direct schema coverage. Aligning the integrity row with its consumers
 remains open.
 
+## Bench judge supervision on native macOS (2026-11-28)
+
+Native macOS validation is **pending owner-run**. Run both bench unit files
+and the bench workflow install integration test on a stock host. Check both
+fake CLIs on a PATH without GNU `timeout`, a hung judge with partial JSON,
+blocked stdin and inherited output, TERM-resistant descendants, refusal to
+signal unverified identities, and two simultaneous bench runs with an
+unrelated sentinel. The existing launchd job exercises service management.
+Linux coverage for judge supervision is in `test/unit/workflows/bench_judge_process_test.rb`.
+
 ## E2E binary fixture concurrency (2026-11-26)
 
 Binary tests temporarily edit the shared coverage catalog and scenario tree.

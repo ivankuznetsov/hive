@@ -303,6 +303,10 @@ resolutions and every locked native `sqlite3` platform.
 
 ## Web app bundle
 
+Action Cable pulls in `websocket-driver`, locked at 0.9.2 to address
+GHSA-pf93-24xc-xgxc. The driver requires `websocket-extensions` 0.2.0 or
+later, which the web lockfile resolves to 0.3.0.
+
 The web lock resolves Loofah 2.25.3, Nokogiri 1.19.7 across its eight native
 platforms, and rails-html-sanitizer 1.7.2. These compatible patches clear the
 November 2026 sanitizer/parser advisories reported by the separate web-lock

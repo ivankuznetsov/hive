@@ -3,7 +3,7 @@ title: Dependencies
 type: dependencies
 source: Gemfile, hive.gemspec, Gemfile.lock, web/Gemfile, web/Gemfile.lock, .github/workflows, install.sh, components/agent-cli-runtime/mirror, .llm-wiki/post-commit-refresh.sh
 created: 2026-04-25
-updated: 2026-11-15
+updated: 2026-12-02
 tags: [dependencies, gems, runtime, sequel, sqlite]
 ---
 
@@ -321,6 +321,9 @@ markdown renderer: agent-written `.md` artifacts render with GFM
 tables/fenced code/autolinks, while raw HTML is escaped before rendering
 and the result is sanitized by Rails with an explicit allowlist. See
 [[commands/web]].
+
+Action Cable uses `websocket-driver` 0.9.2 with `websocket-extensions` 0.3.0
+in the web lockfile. GHSA-pf93-24xc-xgxc affects driver versions below 0.9.0.
 
 Direct web development/test dependencies include `debug`,
 `bundler-audit`, `brakeman`, `rubocop-rails-omakase`, `web-console`,

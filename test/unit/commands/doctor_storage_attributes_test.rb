@@ -29,7 +29,7 @@ class DoctorStorageAttributesTest < Minitest::Test
     before = contents
     code, rows, = doctor
     assert_equal 0, code
-    assert_equal "ok", rows.find { |r| r[:label] == "runtime/sqlite" }[:status]
+    assert_equal "present", rows.find { |r| r[:label] == "runtime/sqlite" }[:status]
     assert_equal before, contents
   end
 
@@ -92,7 +92,7 @@ class DoctorStorageAttributesTest < Minitest::Test
       with_replaced_singleton_method(type, :new, factory) do
         code, rows, = doctor
         assert_equal 0, code
-        assert_equal "ok", rows.find { |r| r[:label] == "runtime/sqlite" }[:status]
+        assert_equal "present", rows.find { |r| r[:label] == "runtime/sqlite" }[:status]
       end
     end
   end
@@ -181,7 +181,7 @@ class DoctorStorageAttributesTest < Minitest::Test
     with_replaced_singleton_method(Dir, :tmpdir, -> { raise ArgumentError, "no temporary directory" }) do
       code, rows, = doctor
       assert_equal 0, code
-      assert_equal "ok", rows.find { |r| r[:label] == "runtime/sqlite" }[:status]
+      assert_equal "present", rows.find { |r| r[:label] == "runtime/sqlite" }[:status]
       with_replaced_singleton_method(Dir, :mktmpdir, ->(*) { raise Errno::ENOSPC }) do
         code, rows, = doctor
         assert_equal Hive::Commands::Doctor::EXIT_MISSING_SKILL, code

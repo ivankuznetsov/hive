@@ -158,6 +158,33 @@ module AgentCliRuntime
       File.join(agy_state_directory(home:, env:), "antigravity-oauth-token")
     end
 
+    AGY_EFFORT_TIERS = %w[low medium high xhigh max].freeze
+    AGY_MODEL_EFFORT_SUFFIX = /-(#{AGY_EFFORT_TIERS.join('|')})\z/i
+    private_constant :AGY_MODEL_EFFORT_SUFFIX
+
+    # Antigravity CLI (`agy`) lists tier-suffixed model IDs such as
+    # `gemini-4-neon-high` and `gemini-4-neon-xhigh`, and rejects `--model`
+    # when that trailing tier disagrees with an explicit `--effort`. Strip a
+    # conflicting tier suffix so `agy` resolves the base model at the requested
+    # effort, while keeping matching tiers, effort-free launches, and
+    # non-tiered models (such as orchestrators) untouched.
+    def agy_model_for_effort(model, effort)
+      normalized_model = model.to_s
+      normalized_effort = effort.to_s.strip.downcase
+      return normalized_model if normalized_effort.empty?
+
+      match = normalized_model.match(AGY_MODEL_EFFORT_SUFFIX)
+      return normalized_model unless match
+      return normalized_model if match[1].downcase == normalized_effort
+
+      base = match.pre_match
+      base.empty? ? normalized_model : base
+    end
+
+    def agy_model_arguments(model, effort: nil)
+      [ "--model", agy_model_for_effort(model, effort) ]
+    end
+
     def opencode_auth_path(home:, env:)
       data_home = env["XDG_DATA_HOME"]
       if !data_home.to_s.empty?
@@ -476,7 +503,9 @@ module AgentCliRuntime
       output_format_flags: [ "--output-format", "stream-json" ],
       version_flag: "--version",
       min_version: "1.5.17",
-      model_argument_builder: ->(model) { [ "--model", model ] },
+      model_argument_builder: ->(model, effort: nil) {
+        agy_model_arguments(model, effort: effort)
+      },
       effort_argument_builder: ->(effort) { [ "--effort", effort ] },
       launcher_identity: "antigravity-cli/v1",
       usage_extractor: UsageExtractors::AGY,

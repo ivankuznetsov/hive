@@ -33,6 +33,42 @@ class AgentCliRuntimeAgyProfileTest < Minitest::Test
     assert_equal "antigravity-cli/v1", invocation.launcher_identity
   end
 
+  def test_compile_strips_conflicting_tier_suffix_from_model_when_effort_differs
+    {
+      [ "gemini-4-neon-high", "medium" ] => [ "--model", "gemini-4-neon", "--effort", "medium" ],
+      [ "gemini-4-neon-xhigh", "high" ] => [ "--model", "gemini-4-neon", "--effort", "high" ],
+      [ "claude-opus-5-5-high", "medium" ] => [ "--model", "claude-opus-5-5", "--effort", "medium" ],
+      [ "gemini-4-neon-high", "high" ] => [ "--model", "gemini-4-neon-high", "--effort", "high" ],
+      [ "gemini-4-neon-high", nil ] => [ "--model", "gemini-4-neon-high" ],
+      [ "gemini-4-neon", "medium" ] => [ "--model", "gemini-4-neon", "--effort", "medium" ],
+      [ "gemini-pro-orchestrator-neon", "medium" ] => [ "--model", "gemini-pro-orchestrator-neon", "--effort", "medium" ],
+      [ "café-high", "medium" ] => [ "--model", "café", "--effort", "medium" ],
+      [ "-high", "medium" ] => [ "--model", "-high", "--effort", "medium" ]
+    }.each do |(model, effort), expected_flags|
+      identity = agy.identity_arguments(model: model, effort: effort)
+      assert_equal model, identity.model, "model identity should stay unchanged for #{model}/#{effort}"
+      assert_equal expected_flags, identity.native_arguments, "for #{model}/#{effort}"
+
+      invocation = AgentCliRuntime.compile(
+        AgentCliRuntime::Request.new(
+          profile: :agy, prompt: "run", model: model, effort: effort
+        )
+      )
+      assert_equal(
+        [
+          "agy", "--input-format=text", "--dangerously-skip-permissions",
+          *expected_flags,
+          "--output-format", "stream-json"
+        ],
+        invocation.argv,
+        "for #{model}/#{effort}"
+      )
+    end
+
+    assert_equal [ "--model", "gemini-4-neon-high" ],
+                 agy.model_argument_builder.call("gemini-4-neon-high")
+  end
+
   def test_compile_rejects_unsupported_sandbox_permission_modes
     %w[workspace-write read-only].each do |mode|
       error = assert_raises(AgentCliRuntime::UnsupportedCapability) do

@@ -5,7 +5,7 @@ ruby "~> 3.4"
 # Runtime deps live in hive.gemspec. `gemspec` pulls them into the Gemfile
 # automatically and keeps the two manifests in sync.
 #
-# bubbletea is pinned exactly to 0.1.4: `Hive::Tui::PasteAwareRunner`
+# bubbletea is pinned exactly to 0.1.5: `Hive::Tui::PasteAwareRunner`
 # overrides `run_loop` / `process_input` and reads private superclass
 # instance variables (`@program`, `@running`, `@options`, `@model`). Any
 # minor bump may rename or remove those, silently breaking paste handling.

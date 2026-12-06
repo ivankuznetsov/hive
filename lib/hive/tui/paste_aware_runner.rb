@@ -7,13 +7,13 @@ module Hive
     # through Hive::Tui::InputDecoder. The stock runner's poll_event
     # bridge drops unconsumed bytes after the first parsed event.
     #
-    # Pinned to bubbletea 0.1.4 — the run_loop / process_input override
+    # Pinned to bubbletea 0.1.5 — the run_loop / process_input override
     # touches private superclass internals (`@program`, `@running`,
     # `@options`) that have no semver guarantee. The boot-time assertion
     # below trips loudly on any silent gem bump so the override doesn't
     # silently degrade.
     class PasteAwareRunner < Bubbletea::Runner
-      SUPPORTED_BUBBLETEA_VERSION = "0.1.4".freeze
+      SUPPORTED_BUBBLETEA_VERSION = "0.1.5".freeze
 
       if defined?(Bubbletea::VERSION) && Bubbletea::VERSION != SUPPORTED_BUBBLETEA_VERSION
         raise "PasteAwareRunner is bound to bubbletea #{SUPPORTED_BUBBLETEA_VERSION}, " \

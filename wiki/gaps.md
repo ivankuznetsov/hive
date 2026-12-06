@@ -3,9 +3,19 @@ title: Gaps
 type: gaps
 source: wiki/* vs lib/, templates/, test/, bin/
 created: 2026-04-25
-updated: 2026-11-27
+updated: 2026-11-28
 tags: [gap, todo, release-proof, agent-skills, plan-review, opencode, runtime-database, json]
 ---
+
+## Remaining untrusted-prompt boundary migrations (2026-11-28)
+
+The standalone `Hive::Reviewers::PlanContext` load repair ported only the three-file dependency closure (`lib/hive/prompts/untrusted.rb`, `PlanContext.present`, and `Hive::Stages::Base.user_supplied_tag` delegation) from predecessor branch `hive/patrol-fix/make-one-internal-prompt-rendering-boundary-auth-9ff6fbe7e493/g1` at `24dc69d`. The broader prompt-boundary migrations tracked on that predecessor revision remain follow-up work on `main`:
+
+- Raw `original_text` interpolation in `templates/display_name_prompt.md.erb`.
+- The Patrol Fix inline finding-manifest boundary in `lib/hive/stages/patrol_fix/fix.rb`.
+- The ERB template migration and the predecessor's `RAW_TAG_PENDING_MIGRATION` inventory and drift guard in `test/unit/prompts/untrusted_boundary_templates_test.rb`.
+
+See the predecessor's migration notes in `24dc69d:wiki/gaps.md` and its migration log fragments (`24dc69d:wiki/log.d/20260825T142000Z-untrusted-boundary-template-migration.md` and `24dc69d:wiki/log.d/20260826T113000Z-untrusted-boundary-live-path-and-load-order.md`) for the full migration inventory and history. Those implementations and the inventory test are deferred to follow-up work.
 
 ## E2E binary fixture concurrency (2026-11-26)
 

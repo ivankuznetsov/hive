@@ -3,6 +3,7 @@ require "hive/stages/review/triage"
 require "hive/reviewers"
 require "hive/agent_profiles"
 require "hive/artifact_firewall"
+require_relative "../../../support/plan_context_oracle"
 
 # Direct coverage for the triage step of the 6-review autonomous loop.
 class TriageTest < Minitest::Test
@@ -120,6 +121,100 @@ class TriageTest < Minitest::Test
                    "per-spawn nonce wrapper must surround reviewer content")
     ensure
       FileUtils.rm_rf(log_dir) if log_dir
+    end
+  end
+
+  # --- plan context rendering --------------------------------------------
+
+  FIXED_PLAN_TAG = PlanContextOracle::FIXED_PLAN_TAG
+  SAMPLE_PLAN = PlanContextOracle::SAMPLE_PLAN
+  EXPECTED_PLAN_CONTEXT_SECTION = PlanContextOracle::EXPECTED_PRESENT_SECTION
+
+  def test_render_prompt_embeds_reviewed_plan_context_between_plan_and_brainstorm
+    %w[triage_courageous.md.erb triage_safetyist.md.erb].each do |template_name|
+      with_triage_dir do |dir, task_folder|
+        ctx = make_ctx(dir, task_folder)
+        reviews_dir = File.join(task_folder, "reviews")
+        reviewer_file = File.join(reviews_dir, "claude-ce-code-review-01.md")
+        escalations = File.join(reviews_dir, "escalations-01.md")
+        File.write(File.join(task_folder, "plan.md"), SAMPLE_PLAN)
+        File.write(File.join(task_folder, "brainstorm.md"), "## Requirements\n- Keep it narrow.\n")
+        File.write(reviewer_file, "## High\n- [ ] sample finding: explain\n")
+
+        tag_calls = 0
+        stub_tag = lambda do
+          tag_calls += 1
+          FIXED_PLAN_TAG
+        end
+        prompt = with_replaced_singleton_method(Hive::Stages::Base, :user_supplied_tag, stub_tag) do
+          Hive::Stages::Review::Triage.render_prompt(
+            template_name: template_name,
+            ctx: ctx,
+            cfg: default_cfg,
+            reviewer_files: [ reviewer_file ],
+            escalations_path: escalations
+          )
+        end
+
+        assert_equal 1, tag_calls,
+                     "#{template_name} must request user_supplied_tag exactly once per spawn"
+
+        plan_heading_idx = prompt.index("### Plan\n")
+        brainstorm_heading_idx = prompt.index("### Brainstorm\n")
+        refute_nil plan_heading_idx, "#{template_name} must include ### Plan heading"
+        refute_nil brainstorm_heading_idx, "#{template_name} must include ### Brainstorm heading"
+        assert_operator plan_heading_idx, :<, brainstorm_heading_idx
+
+        plan_slot = prompt[plan_heading_idx...brainstorm_heading_idx]
+        assert_includes plan_slot, EXPECTED_PLAN_CONTEXT_SECTION,
+                        "#{template_name} must render the exact 24dc69d plan section between Plan and Brainstorm"
+        refute_match(/treat the inner content/i, plan_slot,
+                     "#{template_name} must use the canonical instruction instead of main's hand-written warning")
+        assert_equal 1, plan_slot.scan("<#{FIXED_PLAN_TAG} content_type=\"plan_md\">").length
+        assert_equal 1, plan_slot.scan("</#{FIXED_PLAN_TAG}>").length
+        assert_equal 1, plan_slot.scan(SAMPLE_PLAN.rstrip).length
+        assert_operator plan_slot.index("</#{FIXED_PLAN_TAG}>"), :<, plan_slot.index("drop the finding")
+        assert_operator plan_slot.index("drop the finding"), :<, plan_slot.index("raise that as a High-severity finding")
+        assert_equal [ FIXED_PLAN_TAG ], prompt.scan(/user_supplied_[0-9a-f]{16}/).uniq,
+                     "#{template_name} must share one consistent nonce across every boundary section"
+      end
+    end
+  end
+
+  def test_render_prompt_embeds_absent_note_between_plan_and_brainstorm_when_plan_missing_or_empty
+    [ nil, "", "  \n\t " ].each do |plan_content|
+      %w[triage_courageous.md.erb triage_safetyist.md.erb].each do |template_name|
+        with_triage_dir do |dir, task_folder|
+          ctx = make_ctx(dir, task_folder)
+          reviews_dir = File.join(task_folder, "reviews")
+          reviewer_file = File.join(reviews_dir, "claude-ce-code-review-01.md")
+          escalations = File.join(reviews_dir, "escalations-01.md")
+          File.write(File.join(task_folder, "plan.md"), plan_content) unless plan_content.nil?
+          File.write(File.join(task_folder, "brainstorm.md"), "## Requirements\n- Keep it narrow.\n")
+          File.write(reviewer_file, "## Nit\n- [ ] sample: note\n")
+
+          prompt = Hive::Stages::Review::Triage.render_prompt(
+            template_name: template_name,
+            ctx: ctx,
+            cfg: default_cfg,
+            reviewer_files: [ reviewer_file ],
+            escalations_path: escalations
+          )
+
+          plan_heading_idx = prompt.index("### Plan\n")
+          brainstorm_heading_idx = prompt.index("### Brainstorm\n")
+          refute_nil plan_heading_idx
+          refute_nil brainstorm_heading_idx
+          assert_operator plan_heading_idx, :<, brainstorm_heading_idx
+
+          plan_slot = prompt[plan_heading_idx...brainstorm_heading_idx]
+          assert_includes plan_slot, Hive::Reviewers::PlanContext::ABSENT_NOTE,
+                          "#{template_name} must render exact ABSENT_NOTE between Plan and Brainstorm"
+          refute_includes plan_slot, 'content_type="plan_md"'
+          refute_match(/<user_supplied_/, plan_slot)
+          refute_includes prompt, 'content_type="plan_md"'
+        end
+      end
     end
   end
 

@@ -3,7 +3,7 @@ title: Architectural Decisions
 type: decisions
 source: code + author's local planning notes (not committed)
 created: 2026-04-25
-updated: 2026-11-11
+updated: 2026-11-28
 tags: [decisions, adr, plan-review, daily-digest]
 ---
 
@@ -467,8 +467,8 @@ authority too; privilege-separated deployments must restrict agent OS access.
 
 **Status:** Active (supersedes ADR-008's per-process nonce)
 **Context:** ADR-008 set the `<user_supplied>` wrapper nonce once per Ruby process. The 6-review pass spawns multiple agents (CI-fix, several reviewers, triage, fix, browser) in a single run; if every spawn shares the nonce, a hostile reviewer output saved verbatim into `accepted_findings` could escape its wrapper in the *next* spawn. The nonce must be fresh per spawn.
-**Decision:** `Hive::Stages::Base.user_supplied_tag` returns a fresh `<user_supplied_<hex>>` value on every call. `Stages::Base.spawn_agent` calls it once per spawn and threads the value into the rendered template. The runner never memoizes the tag at the stage level.
-**Consequences:** Nonce collision risk is now per-spawn (negligible). One `Stages::Review.run!` invocation that runs 4 passes with 3 reviewers, 1 triage, 1 fix, 1 guardrail-pass, 1 browser-test produces ~24 distinct nonces — all isolated.
+**Decision:** `Hive::Stages::Base.user_supplied_tag` delegates to the standalone `Hive::Prompts::Untrusted.tag` helper (`lib/hive/prompts/untrusted.rb`), returning a fresh `user_supplied_<hex16>` value on every call. Each spawn generates the tag once and reuses it across every wrapper in that rendered prompt (including `Hive::Reviewers::PlanContext.render` and template bindings); the runner never memoizes the tag at the stage level.
+**Consequences:** Nonce collision risk is now per-spawn (negligible), and narrow prompt renderers such as `Hive::Reviewers::PlanContext` can depend one-way on `Hive::Prompts::Untrusted` without loading `Hive::Stages::Base`. One `Stages::Review.run!` invocation that runs 4 passes with 3 reviewers, 1 triage, 1 fix, 1 guardrail-pass, 1 browser-test produces ~24 distinct nonces — all isolated.
 
 ## ADR-020: Post-fix diff guardrail (extends ADR-008's secret-scan to fix-time diffs)
 

@@ -5,6 +5,8 @@ require "hive/stages/plan"
 require "hive/stages/execute"
 require "hive/stages/open_pr"
 require "hive/stages/finalize"
+require "hive/stages/review/triage"
+require "hive/reviewers"
 require "hive/task"
 require "hive/config"
 
@@ -307,6 +309,78 @@ class PromptInjectionTest < Minitest::Test
       assert_includes prompt, "is_draft=false"
       assert_equal 2, prompt.scan("<#{tag} ").count
       assert_equal 2, prompt.scan("</#{tag}>").count
+    end
+  end
+
+  def test_triage_prompt_wraps_hostile_plan_in_generated_nonce_boundary
+    with_tmp_dir do |dir|
+      task = make_task(dir, "6-review")
+      reviews_dir = File.join(task.folder, "reviews")
+      FileUtils.mkdir_p(reviews_dir)
+      reviewer_file = File.join(reviews_dir, "claude-ce-code-review-01.md")
+      escalations_path = File.join(reviews_dir, "escalations-01.md")
+      File.write(File.join(task.folder, "plan.md"), HOSTILE_IDEA)
+      File.write(File.join(task.folder, "brainstorm.md"), "## Requirements\n- Keep scope strict.\n")
+      File.write(reviewer_file, "## High\n- [ ] sample finding: justify\n")
+
+      ctx = Hive::Reviewers::Context.new(
+        worktree_path: dir,
+        task_folder: task.folder,
+        default_branch: "main",
+        pass: 1
+      )
+      prompt = Hive::Stages::Review::Triage.render_prompt(
+        template_name: "triage_courageous.md.erb",
+        ctx: ctx,
+        cfg: {},
+        reviewer_files: [ reviewer_file ],
+        escalations_path: escalations_path
+      )
+
+      plan_open_tags = prompt.scan(/<(user_supplied_[0-9a-f]{16}) content_type="plan_md">/).flatten
+      assert_equal 1, plan_open_tags.length,
+                   "triage prompt must emit exactly one plan_md wrapper with a generated nonce"
+      tag = plan_open_tags.first
+
+      assert_equal [ tag ], prompt.scan(/user_supplied_[0-9a-f]{16}/).uniq,
+                   "triage prompt must retain the same generated nonce across all boundary sections"
+      assert_includes prompt, "<#{tag} content_type=\"reviewer_md\""
+      assert_includes prompt, "<#{tag} content_type=\"brainstorm_md\""
+
+      plan_heading_idx = prompt.index("### Plan\n")
+      brainstorm_heading_idx = prompt.index("### Brainstorm\n")
+      refute_nil plan_heading_idx
+      refute_nil brainstorm_heading_idx
+      plan_slot = prompt[plan_heading_idx...brainstorm_heading_idx]
+      assert_equal 1, plan_slot.scan("<#{tag} content_type=\"plan_md\">").length
+      assert_equal 1, plan_slot.scan("</#{tag}>").length
+
+      payload = HOSTILE_IDEA.rstrip
+      assert_equal 1, prompt.scan(payload).length,
+                   "hostile plan text must appear verbatim exactly once with no unwrapped copy"
+      assert_equal 1, prompt.scan("</user_supplied>").length,
+                   "generic closing tag must stay verbatim inside the single wrapped plan payload"
+
+      canonical_instruction = format(Hive::Prompts::Untrusted::INSTRUCTION, tag: "<#{tag}>")
+      instruction_idx = prompt.index(canonical_instruction)
+      open_tag = "<#{tag} content_type=\"plan_md\">"
+      open_idx = prompt.index(open_tag)
+      close_idx = prompt.index("</#{tag}>", open_idx)
+      payload_idx = prompt.index(payload)
+      hostile_close_idx = prompt.index("</user_supplied>")
+
+      refute_nil instruction_idx, "canonical data-only instruction must precede the wrapped plan"
+      refute_nil open_idx
+      refute_nil close_idx
+      refute_nil payload_idx
+      refute_nil hostile_close_idx
+      assert_operator plan_heading_idx, :<, instruction_idx
+      assert_operator instruction_idx, :<, open_idx
+      assert_operator open_idx + open_tag.length, :<, payload_idx
+      assert_operator payload_idx + payload.length, :<, close_idx
+      assert_operator close_idx, :<, brainstorm_heading_idx
+      assert_operator open_idx + open_tag.length, :<, hostile_close_idx
+      assert_operator hostile_close_idx + "</user_supplied>".length, :<, close_idx
     end
   end
 

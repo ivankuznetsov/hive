@@ -1,9 +1,9 @@
 ---
 title: Hive::Reviewers
 type: module
-source: lib/hive/reviewers.rb, lib/hive/reviewers/{base,agent,runtime,synthetic_task,plan_context}.rb, lib/hive/agent_support/codex/reviewer.rb
+source: lib/hive/reviewers.rb, lib/hive/reviewers/{base,agent,runtime,synthetic_task,plan_context}.rb, lib/hive/prompts/untrusted.rb, lib/hive/agent_support/codex/reviewer.rb
 created: 2026-04-26
-updated: 2026-08-30
+updated: 2026-11-28
 tags: [reviewer, dispatch, agent, codex, patrol, architecture]
 ---
 
@@ -17,6 +17,7 @@ Hive::Reviewers.backoff_seconds_for(n)         # → capped retry delay in secon
 Hive::Reviewers::Context.new(worktree_path:, task_folder:, default_branch:, pass:)
 Hive::Reviewers::Result.new(name:, output_path:, status:, error_message:)
 Hive::Reviewers.synthetic_task_for(ctx)        # → SyntheticTask facade
+Hive::Reviewers::PlanContext.render(task_folder, user_supplied_tag)
 # adapter.failure_output_path                  # → failure-only cleanup target
 ```
 
@@ -86,6 +87,14 @@ local to the selected provider.
 
 **Usage**: the review transcript has no per-token usage line, and `codex exec review --json` reports all-zero usage on `turn.completed` (codex-cli 0.162.1), so the adapter intentionally does NOT record `UsageDb` usage — fabricating zeros would pollute the ledger.
 
+## `Reviewers::PlanContext`
+
+`Hive::Reviewers::PlanContext` (`lib/hive/reviewers/plan_context.rb`) renders a task's `plan.md` into the authoritative-on-scope section embedded into agent review (`Reviewers::Agent`), native Codex review (`AgentSupport::Codex::Reviewer`), and review triage (`Stages::Review::Triage`) prompts.
+
+- **Standalone load contract:** `lib/hive/reviewers/plan_context.rb` requires `hive/prompts/untrusted` directly at the top of the file before defining `Hive::Reviewers::PlanContext`. A clean Ruby process that requires only `hive/reviewers/plan_context` (without top-level `hive` or `Hive::Stages::Base`) can render through `Hive::Prompts::Untrusted` without `NameError`. If that nested dependency load fails with `LoadError`, loading aborts before module definition so no partial callable renderer is left behind and a subsequent `require` retry succeeds once the dependency is available.
+- **Locally loaded helper and caller-supplied tag:** `PlanContext.render(task_folder, user_supplied_tag)` reads `<task_folder>/plan.md`, scrubs invalid UTF-8 bytes to U+FFFD, strips trailing whitespace, and delegates to `PlanContext.present(plan_content, user_supplied_tag)`. `present` wraps the plan body with `Hive::Prompts::Untrusted.wrap(plan_content.rstrip, tag: user_supplied_tag, content_type: "plan_md")` so the canonical untrusted-data instruction and matched `<user_supplied_<hex16> content_type="plan_md">` wrapper carry the caller's single per-spawn nonce, while the scope-authority framing (deferred-finding and High-severity missing-plan rules) stays outside the wrapper.
+- **Absent-note and failure fallback:** When `plan.md` is missing, zero-byte, whitespace-only, or raises `SystemCallError` (at either the plan-read or `Untrusted.wrap` seam), `PlanContext.render` returns `PlanContext::ABSENT_NOTE` verbatim with no `plan_md` wrapper and no raw plan bytes. Non-`SystemCallError` boundary failures propagate fail-closed rather than returning partial prompt state.
+
 ## `Reviewers::SyntheticTask`
 
 `Stages::Base.spawn_agent` expects a task-shaped object (`folder`, `state_file`, `log_dir`, `stage_name`). For sub-spawns inside the review stage there is no real task object per spawn — every reviewer / triage / ci-fix / browser-test invocation needs its own task-like facade so `Hive::Agent` can write per-spawn logs and locks without colliding with the orchestrator's outer task.
@@ -128,8 +137,10 @@ The DEFAULTS `patrol.review.reviewers` is the single `codex-native-review` entry
 - `test/unit/reviewers/agent_test.rb` — adapter render + spawn integration, retry-loop behavior, atomic publication, and prior-result preservation through the adapter seam.
 - `test/unit/reviewers/codex_review_test.rb` — `codex exec review` argv (one `--ignore-user-config`, read-only sandbox, stdin `/dev/null`, routed model wins over carried model, no `--base`), replays of the real `test/fixtures/codex_exec_review` capture (findings, clean, usage limit) and a twice-printed GFM final message, cwd, stdout→findings, atomic publication and prior-result preservation, banner trim, template-echo rejection, session-transcript drop with and without a trailing codex reply, native `[Pn]`-format normalization (P1→High/P2→Medium checkboxes, indented-justification folding, duplicate de-dup), malformed/empty/non-zero → error + no file, timeout kill, version gate, retry/deadline, dispatch, prompt render. Fakes the codex subprocess via `test/fixtures/fake-codex` + `HIVE_CODEX_BIN`.
 - `test/unit/reviewers/synthetic_task_test.rb` — facade shape.
+- `test/unit/reviewers/plan_context_test.rb` — standalone clean-process loading, exact `24dc69d` fixed-tag output characterization, repeated present/absent/zero-byte/whitespace-only rendering, one-shot nested `LoadError` fail-closed retry, idempotent double-require, `SystemCallError` vs non-`SystemCallError` boundary failures with restored retries, and invalid UTF-8 scrubbing.
+- `test/unit/prompts/untrusted_test.rb` — standalone `Hive::Prompts::Untrusted` nonce generation, canonical data-only wrapping, and `Hive::Stages::Base.user_supplied_tag` delegation.
 
 ## Backlinks
 
-- [[stages/review]] · [[modules/agent_profile]] · [[modules/config]]
-- [[decisions]] (ADR-014 / ADR-015)
+- [[stages/review]] · [[modules/agent_profile]] · [[modules/config]] · [[templates]]
+- [[decisions]] (ADR-008 / ADR-014 / ADR-015 / ADR-019)

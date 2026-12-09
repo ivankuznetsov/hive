@@ -198,11 +198,11 @@ their existing missing-file, hidden-file, and retention policies; Hive does
 not enable v7's single-file direct-upload mode. Upload jobs run only on
 GitHub-hosted runners, satisfying the Node 24 runner floor introduced in v6.
 
-The live-agent validation workflow pins `actions/setup-node` v7.0.0 to
-`820762786026740c76f36085b0efc47a31fe5020`. It continues to install Node.js
-22 without enabling dependency caching or consuming cache-key outputs, so the
-v7 ESM migration does not change Hive's workflow contract. The job runs on a
-GitHub-hosted runner.
+The live-agent validation and `agent-cli-runtime` release workflows pin
+`actions/setup-node` v7.2.0 to `8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce`. They
+continue to install Node.js 22 without enabling dependency caching or consuming
+cache-key outputs, so the v7 ESM migration does not change Hive's workflow
+contract. The jobs run on GitHub-hosted runners.
 
 The `actions/download-artifact` workflow calls pin v8.0.2 to
 `9000827ccba6bdab643e8b6fd33ac0654aef8333`. Existing artifact names,

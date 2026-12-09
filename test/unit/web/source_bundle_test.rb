@@ -389,6 +389,21 @@ class WebSourceBundleTest < Minitest::Test
         }
         File.write(manifest, JSON.generate("source_sha" => repo.head, "verify_path" => "bin/run", "files" => custom_files))
         assert_equal repo.head, validate.call
+
+        # Standalone .verify/ directory is dedicated just like .hive/verify/.
+        FileUtils.rm_rf(File.join(source, "bin"))
+        FileUtils.mkdir_p(File.join(source, ".verify"))
+        standalone_run = File.join(source, ".verify/run")
+        standalone_helper = File.join(source, ".verify/helper.sh")
+        File.write(standalone_run, "standalone")
+        File.chmod(0o755, standalone_run)
+        File.write(standalone_helper, "helper")
+        standalone_files = {
+          ".verify/run" => { "mode" => 0o755, "sha256" => Digest::SHA256.file(standalone_run).hexdigest },
+          ".verify/helper.sh" => { "mode" => 0o644, "sha256" => Digest::SHA256.file(standalone_helper).hexdigest }
+        }
+        File.write(manifest, JSON.generate("source_sha" => repo.head, "verify_path" => ".verify/run", "files" => standalone_files))
+        assert_equal repo.head, validate.call
       end
     end
   end

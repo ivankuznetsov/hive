@@ -85,16 +85,34 @@ module Hive
       private_class_method :invalid
     end
 
-    Policy = Data.define(:mode, :path, :opt_out) do
-      def self.resolve(config:, task_folder:)
+    Policy = Data.define(:mode, :path, :opt_out, :ambiguous, :error) do
+      def self.resolve(config:, task_folder:, source_root: nil)
         verify = Hive::Config::DEFAULTS.fetch("verify").merge(config.fetch("verify", {}))
-        new(mode: verify.fetch("mode"), path: verify.fetch("path"), opt_out: OptOut.read(task_folder))
+        mode = verify.fetch("mode")
+        opt_out = OptOut.read(task_folder)
+        if mode != "disabled" && opt_out.nil?
+          resolution = PathResolver.resolve(source_root:, config:)
+          if resolution.ambiguous?
+            return new(mode:, path: PathResolver::AMBIGUOUS_PATH_LABEL, opt_out:, ambiguous: true, error: resolution.error)
+          end
+          return new(mode:, path: resolution.path, opt_out:, ambiguous: false, error: nil)
+        end
+
+        path = Hive::Config.explicit_verify_path(config) || verify.fetch("path")
+        new(mode:, path:, opt_out:, ambiguous: false, error: nil)
       end
 
       def enforced? = mode != "disabled" && opt_out.nil?
+      def ambiguous? = ambiguous == true
+
+      def directory!
+        raise AmbiguousAdapterError, error if enforced? && ambiguous?
+
+        File.dirname(path)
+      end
 
       def binding
-        "verify-v1:#{mode}:#{path}" if enforced?
+        "verify-v1:#{mode}:#{ambiguous? ? 'ambiguous' : path}" if enforced?
       end
     end
   end

@@ -1,4 +1,6 @@
 require "find"
+require "json"
+require "json_schemer"
 require "hive/artifacts/outcome_evidence/document"
 require "hive/verify"
 
@@ -6,9 +8,23 @@ module Hive
   module Verify
     module Contract
       DEFAULT_PATH = ".hive/verify/run"
+      STANDALONE_PATH = ".verify/run"
+      SCHEMA_FAMILIES = {
+        "hive" => {
+          info: "hive-verify-adapter",
+          launch: "hive-verify-launch",
+          doctor: "hive-verify-adapter-doctor"
+        }.freeze,
+        "verify" => {
+          info: "verify-adapter",
+          launch: "verify-launch",
+          doctor: "verify-adapter-doctor"
+        }.freeze
+      }.freeze
       REQUIRED_SURFACES = {
         "screenshot" => %w[web], "video" => %w[web], "terminal" => %w[cli api worker]
       }.freeze
+      SCHEMA_VALIDATORS_LOCK = Mutex.new
 
       module_function
 
@@ -24,12 +40,19 @@ module Hive
         raise AdapterDefectError, "invalid adapter: #{e.message}"
       end
 
-      def info!(raw)
-        parse(raw, "hive-verify-adapter")
+      def schema_family(schema_name)
+        SCHEMA_FAMILIES.each do |family, schemas|
+          return family if schemas.values.include?(schema_name)
+        end
+        nil
       end
 
-      def launch!(raw, source_sha:, allocated_port:, data_dir:, surfaces: nil, custody_root: nil)
-        receipt = parse(raw, "hive-verify-launch").to_h
+      def info!(raw)
+        parse(raw, :info)
+      end
+
+      def launch!(raw, source_sha:, allocated_port:, data_dir:, surfaces: nil, custody_root: nil, schema_family: nil)
+        receipt = parse(raw, :launch, schema_family:).to_h
         raise AdapterDefectError, "launch source_sha differs from HEAD" unless receipt.fetch("source_sha") == source_sha
         if surfaces && receipt.fetch("surfaces").sort != surfaces.sort
           raise AdapterDefectError, "launch surfaces differ from info"
@@ -48,11 +71,13 @@ module Hive
         receipt
       end
 
-      def doctor!(raw, source_sha:, instance_id: nil)
-        receipt = parse(raw, "hive-verify-adapter-doctor")
-        raise AdapterDefectError, "doctor source_sha differs from HEAD" unless receipt.fetch("source_sha") == source_sha
-        if instance_id && receipt["instance_id"] != instance_id
-          raise AdapterDefectError, "doctor instance_id differs from launch"
+      def doctor!(raw, source_sha:, instance_id: nil, schema_family: nil)
+        receipt = parse(raw, :doctor, schema_family:)
+        if receipt.fetch("ok")
+          raise AdapterDefectError, "doctor source_sha differs from HEAD" unless receipt.fetch("source_sha") == source_sha
+          if instance_id && receipt["instance_id"] != instance_id
+            raise AdapterDefectError, "doctor instance_id differs from launch"
+          end
         end
         receipt
       end
@@ -96,7 +121,13 @@ module Hive
 
       def writable_directory!(data_dir, path, custody_root: nil)
         root = File.realpath(data_dir)
-        absolute = checked_path(root, path)
+        raw_root = File.expand_path(data_dir)
+        normalized = if path.is_a?(String) && raw_root != root && path.start_with?(raw_root + "/")
+          root + "/" + path.delete_prefix(raw_root + "/")
+        else
+          path
+        end
+        absolute = checked_path(root, normalized)
         reserved = [ File.join(root, "control"), custody_root ].compact
         if reserved.any? { |other| overlap?(absolute, File.expand_path(other)) }
           raise AdapterDefectError, "writable path overlaps reserved controller state: #{path}"
@@ -140,14 +171,34 @@ module Hive
       end
       private_class_method :checked_path
 
-      def parse(raw, schema)
-        Artifacts::OutcomeEvidence::Document.parse(raw, schema: schema, label: schema)
+      def parse(raw, kind, schema_family: nil)
+        base_schema = SCHEMA_FAMILIES.fetch("hive").fetch(kind)
+        label = schema_family ? SCHEMA_FAMILIES.fetch(schema_family).fetch(kind) : base_schema
+        schemer = schema_validator(kind, schema_family)
+        Artifacts::OutcomeEvidence::Document.parse(raw, schema: base_schema, label: label) { schemer }
       rescue Artifacts::OutcomeEvidence::StoreError => e
         # JSON syntax diagnostics may quote raw receipt values.
-        raise AdapterDefectError, "#{schema} is invalid JSON" if e.cause.is_a?(JSON::ParserError)
+        raise AdapterDefectError, "#{label} is invalid JSON" if e.cause.is_a?(JSON::ParserError)
         raise AdapterDefectError, e.message
       end
       private_class_method :parse
+
+      def schema_validator(kind, schema_family)
+        SCHEMA_VALIDATORS_LOCK.synchronize do
+          @schema_validators ||= {}
+          @schema_validators[[ kind, schema_family ]] ||= begin
+            base_schema = SCHEMA_FAMILIES.fetch("hive").fetch(kind)
+            document = JSON.parse(File.read(Hive::Schemas.schema_path(base_schema)))
+            document["properties"]["schema"] = if schema_family
+              { "const" => SCHEMA_FAMILIES.fetch(schema_family).fetch(kind) }
+            else
+              { "enum" => SCHEMA_FAMILIES.values.map { |entry| entry.fetch(kind) } }
+            end
+            JSONSchemer.schema(document)
+          end
+        end
+      end
+      private_class_method :schema_validator
     end
   end
 end

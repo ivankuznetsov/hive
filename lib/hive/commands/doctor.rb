@@ -115,11 +115,12 @@ module Hive
         doctor = Hive::Verify::Doctor.new(source_root: root, config: config)
         optional_absence = verify.fetch("mode") == "auto" && doctor.unconfigured?
         report = doctor.call
+        row[:skill] = report.fetch("path")
         failures = report.fetch("checks").reject { |check| check.fetch("ok") }
         return row.merge(status: "present", message: "Project verification contract passed") if failures.empty?
         if optional_absence && failures.all? { |check| %w[adapter documents].include?(check.fetch("name")) }
           return row.merge(kind: "warning", status: "warning",
-            message: "No verification adapter at #{verify.fetch('path')}. Run hive verify init to set one up.")
+            message: "No verification adapter at #{report.fetch('path')}. Run hive verify init to set one up.")
         end
 
         row.merge(status: "missing", message: failures.map { |check| "#{check.fetch('name')}: #{check.fetch('message')}" }.join(". "))

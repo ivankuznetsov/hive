@@ -58,7 +58,7 @@ module Hive
 
         def triage_section(cfg, pass)
           lines = [ "## Convergence rules (pass #{pass})", "" ]
-          lines << "[unrun] High findings require ESCALATE. A missing planned .hive/verify/ deliverable is an implementation finding."
+          lines << "[unrun] High findings require ESCALATE. A missing planned .hive/verify/ or .verify/ deliverable is an implementation finding."
           lines << "These rules take precedence over the bias rules below."
           lines << ""
           lines << "- **Release-evidence gates are RESOLVED/NO-FIX.** Findings asking to sign off " \

@@ -1294,14 +1294,17 @@ module Hive
 
       def verification_hint
         require "hive/verify"
-        adapter = File.join(@project_path, Hive::Verify::Contract::DEFAULT_PATH)
-        return if File.exist?(adapter) || File.symlink?(adapter)
+        _, data = Hive::Config.read_project_config(@project_path)
+        verify = data["verify"].is_a?(Hash) ? data["verify"] : {}
+        resolution = Hive::Verify::PathResolver.resolve(source_root: @project_path, config: { "verify" => verify })
+        return resolution.error if resolution.ambiguous?
+        return unless resolution.unconfigured?
 
         surfaces = Hive::Verify::SurfaceDetector.detect(@project_path)
         return if surfaces.empty?
 
         "detected #{surfaces.join(', ')} surfaces. Run `hive verify init` to set up project verification."
-      rescue SystemCallError, IOError => error
+      rescue Hive::ConfigError, SystemCallError, IOError => error
         write_warn("hive: could not detect verification surfaces (#{error.message})")
         nil
       end

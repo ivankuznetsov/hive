@@ -8,6 +8,28 @@ class ConfigVerifyTest < Minitest::Test
                  load_config("verify" => { "mode" => "required", "path" => "bin/run", "launch_timeout_sec" => 600 }))
   end
 
+  def test_explicit_verify_path_provenance_and_default_denied_paths
+    Dir.mktmpdir do |dir|
+      Dir.mkdir(File.join(dir, ".hive-state"))
+      File.write(File.join(dir, ".hive-state/config.yml"), YAML.dump("verify" => { "mode" => "auto" }))
+      omitted = Hive::Config.load(dir)
+      assert_nil Hive::Config.explicit_verify_path(omitted)
+
+      pinned = Hive::Config.with_explicit_verify_path(omitted, ".hive/verify/run")
+      assert_equal ".hive/verify/run", Hive::Config.explicit_verify_path(pinned)
+
+      File.write(File.join(dir, ".hive-state/config.yml"), YAML.dump("verify" => { "path" => ".hive/verify/run" }))
+      explicit_default = Hive::Config.load(dir)
+      assert_equal ".hive/verify/run", Hive::Config.explicit_verify_path(explicit_default)
+
+      denied = omitted.dig("review", "fix", "auto_commit", "scope_check", "denied_paths")
+      assert_includes denied, ".hive/verify/**"
+      assert_includes denied, ".hive/verify/**/*"
+      assert_includes denied, ".verify/**"
+      assert_includes denied, ".verify/**/*"
+    end
+  end
+
   def test_invalid_values_are_rejected_at_load_time
     [ "disabled", nil, { "mode" => "never" }, { "typo" => true },
       { "path" => "../run" }, { "path" => ".git/../run" }, { "path" => "" },

@@ -3,7 +3,7 @@ title: Hive::Config
 type: module
 source: lib/hive/config.rb
 created: 2026-04-25
-updated: 2026-12-05
+updated: 2026-12-09
 tags: [config, yaml, validation, plan-review, opencode, daily-digest, verify]
 ---
 
@@ -107,16 +107,25 @@ context while claiming separate account concurrency and fallback.
 ```yaml
 verify:
   mode: auto              # auto | required | disabled (default: auto)
-  path: .hive/verify/run  # traversal-free project-relative path
+  # path: .hive/verify/run  # optional explicit override; omitted auto-discovers .hive/verify/run or .verify/run
   launch_timeout_sec: 120 # integer 10..600 (default: 120)
 ```
 
-- `mode: auto` (default) enforces `.hive/verify/` in `7-artifacts` whenever
-  inference emits runtime claims (`screenshot`, `video`, `terminal`) while
-  allowing `document`-only tasks without an adapter.
-- `mode: required` enforces `.hive/verify/` for every coding task.
+- `path:` is optional in `.hive-state/config.yml` (`Config::DEFAULTS["verify"]["path"]`
+  remains `.hive/verify/run` for backwards compatibility, while `Config.explicit_verify_path`
+  tracks explicit operator pins). When omitted, `Hive::Verify::PathResolver`
+  auto-discovers `.hive/verify/run` or standalone `agent-verify` `.verify/run`,
+  and fails closed if both exist until `verify.path` is set explicitly.
+- `mode: auto` (default) enforces the resolved verification adapter (`.hive/verify/`
+  or `.verify/`) in `7-artifacts` whenever inference emits runtime claims
+  (`screenshot`, `video`, `terminal`) while allowing `document`-only tasks
+  without an adapter.
+- `mode: required` enforces the resolved verification adapter for every coding task.
 - `mode: disabled` skips adapter enforcement and preserves legacy capture and
   best-effort `7-artifacts` completion.
+- Default `review.fix.auto_commit.scope_check.denied_paths` and `FixGuardrail`
+  (`verify_harness_edit`) protect both `.hive/verify/**` and `.verify/**`
+  (plus any explicit `verify.path` parent directory).
 - Rollout applicability: current effective policy applies on the next
   `7-artifacts` run with no rollout-cohort grandfathering. Individual tasks can
   opt out only via operator-authored `verify_opt_out: "<non-empty reason>"`
@@ -584,6 +593,8 @@ reference.
          "denied_paths" =>
           [".hive/verify/**",
            ".hive/verify/**/*",
+           ".verify/**",
+           ".verify/**/*",
            ".git/**",
            ".git/**/*",
            "bin/**",

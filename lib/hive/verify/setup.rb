@@ -23,8 +23,8 @@ module Hive
         require "hive/verify/setup_proof" unless @proof
 
         state = state_repository!
-        verify = Hive::Config::DEFAULTS.fetch("verify").merge(@config.fetch("verify", {}))
-        reader = SetupManifest.new(@source, state, verify.fetch("path"))
+        resolved_path = resolve_setup_path!(@config)
+        reader = SetupManifest.new(@source, state, resolved_path)
         publication = SetupPublication.new(source: @source, state:, manifest: reader, commit: @commit)
         observed = publication.observe!
         unless @force || @source.git("status", "--porcelain=v1", "--untracked-files=normal").empty?
@@ -32,9 +32,10 @@ module Hive
         end
         config = Hive::Config.load(@source.root)
         Doctor.producer!(config)
-        verify = config.fetch("verify")
+        resolved_after = resolve_setup_path!(config)
+        verify = config.fetch("verify").merge("path" => resolved_after)
         manifest = observed.fetch(:manifest_reader)
-        raise Hive::ConfigError, "verification path changed during setup" unless manifest.adapter == verify.fetch("path")
+        raise Hive::ConfigError, "verification path changed during setup" unless manifest.adapter == resolved_after
         sha = observed.fetch(:head_sha)
         before = observed.fetch(:manifest)
         manifest.bounded!(before)
@@ -72,6 +73,17 @@ module Hive
       end
 
       private
+
+      def resolve_setup_path!(cfg)
+        resolution = PathResolver.resolve!(source_root: @source.root, config: cfg)
+        if resolution.standalone?
+          raise Hive::ConfigError,
+                "standalone verification adapter already exists at #{resolution.path} and is auto-discovered by Hive; " \
+                "run `hive verify doctor` to validate it, or set verify.path explicitly in .hive-state/config.yml " \
+                "to manage it with hive verify init"
+        end
+        resolution.path
+      end
 
       def state_repository!
         @source.head

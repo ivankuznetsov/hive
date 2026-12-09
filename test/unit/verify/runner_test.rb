@@ -293,4 +293,86 @@ class VerificationRunnerTest < Minitest::Test
       refute_path_exists session
     end
   end
+
+  def test_standalone_verify_auto_discovery_dual_run_id_restart_verb_and_family_consistency
+    skip "Linux subreaper required" unless RUBY_PLATFORM.include?("linux")
+    Dir.mktmpdir("verify-standalone-source") do |root|
+      system("git", "init", "-q", root, exception: true)
+      adapter = File.join(root, ".verify/run")
+      FileUtils.mkdir_p(File.dirname(adapter))
+      File.write(adapter, <<~'SCRIPT')
+        #!/usr/bin/env ruby
+        require "json"
+        dir = ARGV[ARGV.index("--data-dir") + 1] if ARGV.include?("--data-dir")
+        sha = IO.popen(%w[git rev-parse HEAD], &:read).strip
+        envelope = {schema_version: 1}
+        case ARGV.first
+        when "info"
+          puts JSON.generate(envelope.merge(schema: "verify-adapter", surfaces: ["cli"], capabilities: %w[launch doctor cleanup restart fuzz]))
+        when "launch"
+          abort "VERIFY_RUN_ID mismatch" unless ENV.fetch("VERIFY_RUN_ID") == ENV.fetch("HIVE_VERIFY_RUN_ID")
+          File.write(File.join(dir, "seed"), "v1")
+          File.write(File.join(dir, "instance"), "inst-1")
+          puts JSON.generate(envelope.merge(schema: "verify-launch", surfaces: ["cli"], source_sha: sha, instance_id: "inst-1"))
+        when "restart"
+          mode = File.exist?(File.join(dir, "restart-mode")) ? File.read(File.join(dir, "restart-mode")).strip : "receipt"
+          if mode == "empty"
+            File.write(File.join(dir, "instance"), "inst-3")
+          elsif mode == "reuse"
+            puts JSON.generate(envelope.merge(schema: "verify-launch", surfaces: ["cli"], source_sha: sha, instance_id: File.read(File.join(dir, "instance")).strip))
+          else
+            File.write(File.join(dir, "instance"), "inst-2")
+            puts JSON.generate(envelope.merge(schema: "verify-launch", surfaces: ["cli"], source_sha: sha, instance_id: "inst-2"))
+          end
+        when "doctor"
+          ok = File.file?(File.join(dir, "seed"))
+          inst = File.exist?(File.join(dir, "instance")) ? File.read(File.join(dir, "instance")).strip : nil
+          payload = envelope.merge(schema: "verify-adapter-doctor", ok: ok, source_sha: sha)
+          payload[:instance_id] = inst if inst
+          puts JSON.generate(payload)
+          exit(ok ? 0 : 1)
+        when "cleanup"
+          File.unlink(File.join(dir, "seed")) if File.exist?(File.join(dir, "seed"))
+        end
+      SCRIPT
+      File.chmod(0o755, adapter)
+      system("git", "-C", root, "add", ".", exception: true)
+      system("git", "-C", root, "-c", "user.name=fixture", "-c", "user.email=fixture@example.test",
+             "commit", "-qm", "standalone fixture", exception: true)
+
+      runner = Hive::Verify::Runner.new(source_root: root, config: {}, custody_root: @custody_root)
+      assert_equal ".verify/run", runner.path
+      assert_equal "verify-adapter", runner.info!.fetch("schema")
+      assert runner.negative_doctor_probe!(surfaces: [ "cli" ])
+      assert_equal "inst-1", runner.launch!.fetch("instance_id")
+      assert runner.doctor!.fetch("ok")
+
+      # restart capability with updated verify-launch receipt
+      assert_equal "inst-2", runner.restart!.fetch("instance_id")
+
+      # restart capability preserving instance_id (standalone agent-verify contract)
+      File.write(File.join(runner.data_dir, "restart-mode"), "reuse")
+      assert_equal "inst-2", runner.restart!.fetch("instance_id")
+
+      # restart capability with empty stdout updates instance_id from doctor
+      File.write(File.join(runner.data_dir, "restart-mode"), "empty")
+      assert_equal "inst-3", runner.restart!.fetch("instance_id")
+      runner.cleanup!
+
+      # Mixed schema family (verify-adapter info + hive-verify-launch) fails closed.
+      File.write(adapter, File.read(adapter).sub('schema: "verify-launch"', 'schema: "hive-verify-launch"'))
+      mixed = Hive::Verify::Runner.new(source_root: root, config: {}, custody_root: @custody_root)
+      assert_raises(Hive::Verify::AdapterDefectError) { mixed.launch! }
+
+      # Ambiguity when both .hive/verify/run and .verify/run exist fails closed.
+      FileUtils.mkdir_p(File.join(root, ".hive/verify"))
+      File.write(File.join(root, ".hive/verify/run"), "#!/bin/sh\nexit 0\n")
+      assert_raises(Hive::Verify::AmbiguousAdapterError) do
+        Hive::Verify::Runner.new(source_root: root, config: {}, custody_root: @custody_root)
+      end
+    ensure
+      runner&.cleanup! if runner&.active?
+      mixed&.cleanup! if mixed&.active?
+    end
+  end
 end

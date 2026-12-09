@@ -62,6 +62,35 @@ class VerifyOptOutTest < Minitest::Test
     end
   end
 
+  def test_policy_resolves_standalone_and_fails_closed_on_ambiguity
+    Dir.mktmpdir do |task_dir|
+      Dir.mktmpdir do |repo|
+        FileUtils.mkdir_p(File.join(repo, ".verify"))
+        File.write(File.join(repo, ".verify/run"), "#!/bin/sh\n")
+
+        standalone = Hive::Verify::Policy.resolve(config: {}, task_folder: task_dir, source_root: repo)
+        assert_equal ".verify/run", standalone.path
+        assert_equal ".verify", standalone.directory!
+        assert_equal "verify-v1:auto:.verify/run", standalone.binding
+        refute standalone.ambiguous?
+
+        FileUtils.mkdir_p(File.join(repo, ".hive/verify"))
+        File.write(File.join(repo, ".hive/verify/run"), "#!/bin/sh\n")
+
+        ambiguous = Hive::Verify::Policy.resolve(config: {}, task_folder: task_dir, source_root: repo)
+        assert ambiguous.ambiguous?
+        assert_equal "verify-v1:auto:ambiguous", ambiguous.binding
+        assert_raises(Hive::Verify::AmbiguousAdapterError) { ambiguous.directory! }
+
+        disabled = Hive::Verify::Policy.resolve(config: { "verify" => { "mode" => "disabled" } },
+                                                task_folder: task_dir, source_root: repo)
+        refute disabled.enforced?
+        refute disabled.ambiguous?
+        assert_equal ".hive/verify", disabled.directory!
+      end
+    end
+  end
+
   private
 
   def frontmatter(yaml)

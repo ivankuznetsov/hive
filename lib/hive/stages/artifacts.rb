@@ -49,7 +49,8 @@ module Hive
       }.freeze
 
       def run!(task, cfg)
-        policy = Hive::Verify::Policy.resolve(config: cfg || {}, task_folder: task.folder)
+        source_root = task.worktree_path || task.project_root
+        policy = Hive::Verify::Policy.resolve(config: cfg || {}, task_folder: task.folder, source_root: source_root)
         marker = Hive::Markers.current(task.state_file)
         return { commit: nil, status: :complete } if
           !policy.enforced? && marker.name == :complete && marker.attrs["evidence_status"] == "unavailable"
@@ -152,9 +153,9 @@ module Hive
           task: task, project: project
         )
         identity = identity_resolver.resolve
-        policy = Hive::Verify::Policy.resolve(config: cfg, task_folder: task.folder)
-        guard = frozen_identity_guard(identity_resolver, identity)
         source_root = task.worktree_path || task.project_root
+        policy = Hive::Verify::Policy.resolve(config: cfg, task_folder: task.folder, source_root: source_root)
+        guard = frozen_identity_guard(identity_resolver, identity)
         custody_root = verification_custody_root(task)
         store ||= Hive::Artifacts::OutcomeEvidence::Store.new(task: task, project: project, policy_binding: policy.binding)
         recovery_error = begin
@@ -216,7 +217,7 @@ module Hive
         kinds = requirement.fetch("claims").map { |claim| claim.fetch("proof_kind") }
         requires_runtime = policy.enforced? && (policy.mode == "required" || kinds.any? { |kind| kind != "document" })
         runner = inspection[:runner] if requires_runtime
-        if requires_runtime || recovery_error
+        if requires_runtime || recovery_error || policy.ambiguous?
           diagnostic = inspection[:error]
           case inspection[:status]
           when :absent
@@ -428,17 +429,17 @@ module Hive
         raise IntegrityError, [ e.message, diagnostic && Hive::SecretPatterns.redact(diagnostic) ].compact.join(". ")
       end
 
-      def inspect_verify_context(task, cfg, policy, identity, guard)
+      def inspect_verify_context(task, cfg, _policy, identity, guard)
         root = task.worktree_path || task.project_root
-        path = File.join(root, policy.path)
-        return { status: :absent, metadata: {} } unless File.exist?(path) || File.symlink?(path)
+        resolution = Hive::Verify::PathResolver.resolve!(source_root: root, config: cfg)
+        return { status: :absent, metadata: {} } if resolution.unconfigured?
 
         runner = Hive::Verify::Runner.new(
           source_root: root, config: cfg, source_sha: identity.fetch("implementation_head"),
           custody_root: verification_custody_root(task), identity_guard: guard
         )
         info = runner.info!
-        docs = Hive::Verify::Contract.read_verify_docs(root, File.dirname(policy.path))
+        docs = Hive::Verify::Contract.read_verify_docs(root, resolution.directory)
         { status: :valid, runner: runner, metadata: { "adapter" => info, "documents" => docs } }
       rescue Hive::Verify::AdapterDefectError, Hive::ConfigError => e
         guard.call(e.message)

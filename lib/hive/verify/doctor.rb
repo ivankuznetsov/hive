@@ -18,19 +18,27 @@ module Hive
       def call
         checks = []
         info = {}
+        report_path = @verify.fetch("path")
         unless @verify.fetch("mode") == "disabled"
-          adapter = check(checks, "adapter") { Contract.adapter!(@source_root, @verify.fetch("path")) }
-          if adapter
-            info = check(checks, "info") { (@runner || Runner.new(source_root: @source_root, config: @config)).info! } || {}
+          resolution = resolve_path
+          if resolution.ambiguous?
+            report_path = PathResolver::AMBIGUOUS_PATH_LABEL
+            checks << { "name" => "adapter", "ok" => false, "message" => resolution.error }
+          else
+            report_path = resolution.path
+            adapter = check(checks, "adapter") { Contract.adapter!(@source_root, report_path) }
+            if adapter
+              info = check(checks, "info") { (@runner || Runner.new(source_root: @source_root, config: @config)).info! } || {}
+            end
+            check(checks, "documents") { Contract.read_verify_docs(@source_root, resolution.directory) }
           end
-          check(checks, "documents") { Contract.read_verify_docs(@source_root, File.dirname(@verify.fetch("path"))) }
           check(checks, "producer") { self.class.producer!(@config) }
         end
 
         {
           "schema" => "hive-verify-doctor", "schema_version" => 1,
           "ok" => checks.all? { |row| row.fetch("ok") },
-          "mode" => @verify.fetch("mode"), "path" => @verify.fetch("path"),
+          "mode" => @verify.fetch("mode"), "path" => report_path,
           "detected_surfaces" => SurfaceDetector.detect(@source_root),
           "surfaces" => info.fetch("surfaces", []), "capabilities" => info.fetch("capabilities", []),
           "checks" => checks
@@ -38,18 +46,9 @@ module Hive
       end
 
       # The general doctor treats an absent adapter in auto mode as an
-      # advisory. A dangling symlink or an invalid ancestor still fails.
+      # advisory. Ambiguous adapters, dangling symlinks, or invalid ancestors still fail.
       def unconfigured?
-        current = @source_root
-        @verify.fetch("path").split("/").each do |component|
-          current = File.join(current, component)
-          return false if File.lstat(current).symlink?
-        end
-        false
-      rescue Errno::ENOENT
-        true
-      rescue SystemCallError
-        false
+        resolve_path.unconfigured?
       end
 
       def self.producer!(config)
@@ -66,6 +65,10 @@ module Hive
       end
 
       private
+
+      def resolve_path
+        PathResolver.resolve(source_root: @source_root, config: @config)
+      end
 
       def check(checks, name)
         value = yield

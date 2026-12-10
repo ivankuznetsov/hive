@@ -3455,7 +3455,7 @@ class ConfigTest < Minitest::Test
   # `discover_reviewer_files`, and (for `output_basename: "errors"`
   # specifically) overwritten by the U2 errors sink.
   def test_load_raises_when_output_basename_collides_with_reserved_prefix
-    %w[errors escalations fix-guardrail fix-success browser ci-blocked].each do |reserved|
+    %w[errors escalations fix-guardrail fix-success browser ci-blocked ci-error].each do |reserved|
       with_tmp_dir do |dir|
         FileUtils.mkdir_p(File.join(dir, ".hive-state"))
         File.write(File.join(dir, ".hive-state", "config.yml"), <<~YAML)

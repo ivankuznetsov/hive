@@ -282,6 +282,15 @@ class ReviewBudgetTest < Minitest::Test
       assert_equal "historical", budget.application_state(receipt)
       assert_equal before, tree_bytes(task.folder)
       assert_equal 0, budget.observe.remaining
+
+      # Even after a reset review becomes eligible again, the archived grant stays historical.
+      FileUtils.cp(File.join(archive, "codex-04.md"), File.join(task.folder, "reviews", "codex-04.md"))
+      FileUtils.cp(File.join(archive, "escalations-04.md"), File.join(task.folder, "reviews", "escalations-04.md"))
+      FileUtils.cp(File.join(archive, "fix-success-03.md"), File.join(task.folder, "reviews", "fix-success-03.md"))
+      Hive::Markers.set(task.state_file, :review_stale,
+        reason: "final_fix_unverified", pass: 4, accepted: 1, escalations: 0)
+      assert_equal "eligible", budget.observe.state
+      assert_equal "historical", budget.application_state(receipt)
     end
   end
 
@@ -903,6 +912,14 @@ class ReviewBudgetTest < Minitest::Test
       later = answered.sub("### A2.\n", "### A2.\nApply the second decision.\n")
       File.write(path, later)
       assert_equal [ 1 ], budget.new_escalation_answers(completion)
+
+      # Legacy completions without their own escalation_proof fall back to the grant's proof.
+      legacy_completion = completion.reject { |key, _| key == "escalation_proof" }
+      legacy_completion["input_artifacts"] = legacy_completion.fetch("input_artifacts").merge(
+        "escalations-04.md" => Digest::SHA256.hexdigest(original)
+      )
+      assert_equal [ 0, 1 ], budget.new_escalation_answers(legacy_completion)
+
       File.write(path, later.sub("Keep the first decision.", "Rewrite the first decision."))
       error = assert_raises(Hive::ReviewBudget::Refused) { budget.new_escalation_answers(completion) }
       assert_equal "evidence_changed", error.reason
@@ -979,6 +996,123 @@ class ReviewBudgetTest < Minitest::Test
     ensure
       lock&.flock(File::LOCK_UN)
       lock&.close
+    end
+  end
+
+  def test_transient_ci_error_artifacts_do_not_invalidate_grants_or_resume
+    with_fixture do |budget, task|
+      reviews = File.join(task.folder, "reviews")
+      baseline = budget.observe
+      assert_equal "eligible", baseline.state
+
+      # Pre-existing ci-error-NN.md logs are excluded from evidence tokens and scope.
+      File.write(File.join(reviews, "ci-error-01.md"), "# Local CI error (pass 01)\n")
+      File.write(File.join(reviews, "ci-error-100.md"), "# Local CI error (pass 100)\n")
+      with_ci_errors = budget.observe
+      assert_equal "eligible", with_ci_errors.state
+      assert_equal baseline.evidence_token, with_ci_errors.evidence_token
+      assert_equal baseline.original_scope, with_ci_errors.original_scope
+      refute with_ci_errors.evidence.fetch("artifacts").key?("ci-error-01.md")
+      refute with_ci_errors.evidence.fetch("artifacts").key?("ci-error-100.md")
+      File.unlink(File.join(reviews, "ci-error-01.md"), File.join(reviews, "ci-error-100.md"))
+
+      # Grant recorded without ci-error-01.md survives entry CI timeout writing it.
+      receipt = record(budget)
+      clear(task)
+      File.write(File.join(reviews, "ci-error-01.md"), "# Local CI error (pass 01)\ntimed out after 3600s\n")
+      Hive::Markers.set(task.state_file, :review_error,
+        phase: "ci", gate: "local", reason: "ci_unrunnable", pass: 1,
+        message: "CI command timed out after 3600s (captured output: reviews/ci-error-01.md)")
+
+      suspended = budget.observe
+      assert_equal "suspended", suspended.state
+      assert_equal "ci_unrunnable", suspended.reason
+      assert_equal 1, suspended.remaining
+      assert_equal 0, suspended.spent
+      assert budget.validate_resume!(snapshot: suspended)
+
+      # Clearing the transient CI park resumes into applied state and allows completion
+      # even if ci-error-01.md is rewritten before complete_fix!.
+      clear(task)
+      applied = budget.observe
+      assert_equal "applied", applied.state
+      assert budget.validate_resume!(snapshot: applied)
+      assert_equal 1, budget.next_slot(snapshot: applied).fetch("slot")
+      File.write(File.join(reviews, "ci-error-01.md"), "# Local CI error (pass 01)\nrewritten\n")
+      completion = budget.complete_fix!(snapshot: applied, pass: 4, head: "b" * 40)
+      assert_equal receipt.fetch("decision_id"), completion.fetch("decision_id")
+    end
+
+    # Partial-fix resume proof (input_artifacts_digest) also survives transient ci-error logs.
+    with_fixture do |budget, task|
+      receipt = record(budget)
+      clear(task)
+      proof = { "phase" => "fix", "pass" => "4", "grant_decision" => receipt.fetch("decision_id"),
+        "grant_slot" => "1", "input_head" => HEAD, "head" => "b" * 40,
+        "input_artifacts_digest" => Hive::ReviewBudget.digest(budget.observe.evidence.fetch("artifacts")) }
+      File.write(File.join(task.folder, "reviews", "ci-error-01.md"), "# Local CI error (pass 01)\n")
+      Hive::Markers.set(task.state_file, :review_error, **proof.transform_keys(&:to_sym), reason: "agent_failed")
+      changed = Hive::ReviewBudget.new(task: task, project: "demo", head: "b" * 40)
+      assert changed.validate_resume!
+    end
+
+    # Backward compatibility: a legacy pre-fix grant whose stored evidence included
+    # ci-error-01.md still validates cleanly after upgrade, while tampering with real
+    # review artifacts on that same legacy grant still fails closed.
+    with_fixture do |budget, task|
+      receipt = record(budget)
+      legacy = JSON.parse(JSON.generate(receipt))
+      legacy["evidence"]["artifacts"] = legacy["evidence"]["artifacts"].merge("ci-error-01.md" => "1" * 64).sort.to_h
+      reidentify_grant!(legacy)
+      File.unlink(grant_path(task, receipt))
+      File.write(grant_path(task, legacy), JSON.generate(legacy) + "\n", mode: "wb", perm: 0o600)
+      File.unlink(budget.audit_path)
+      budget.reconcile_audit!(legacy)
+      clear(task)
+
+      assert_equal "applied", budget.observe.state
+      assert budget.validate_resume!
+
+      File.write(File.join(task.folder, "reviews", "ci-error-01.md"), "# rewritten transient error\n")
+      assert_equal "applied", budget.observe.state
+      assert budget.validate_resume!
+
+      File.open(File.join(task.folder, "reviews", "codex-04.md"), "a") { |file| file.puts "tampered" }
+      assert_equal "refused", budget.observe.state
+      error = assert_raises(Hive::ReviewBudget::Refused) { budget.validate_resume! }
+      assert_equal "evidence_changed", error.reason
+    end
+  end
+
+  def test_tampering_or_adding_non_transient_or_lookalike_artifacts_fails_closed
+    mutations = [
+      ->(reviews) { File.open(File.join(reviews, "codex-04.md"), "a") { |file| file.puts "- [x] Tampered" } },
+      ->(reviews) { File.write(File.join(reviews, "codex-05.md"), "- [x] Extra pass\n") },
+      ->(reviews) { File.write(File.join(reviews, "escalations-04.md"), "# Rewritten escalations\n") },
+      ->(reviews) { File.write(File.join(reviews, "fix-success-03.md"), "<!-- head=#{HEAD} kind=clean -->\n") },
+      ->(reviews) { File.write(File.join(reviews, "fix-success-04.md"), "<!-- head=#{HEAD} kind=fixed -->\n") },
+      ->(reviews) { File.write(File.join(reviews, "fix-guardrail-01.md"), "- [x] Forged approval\n") },
+      ->(reviews) { File.write(File.join(reviews, "fix-guardrail-04.md"), "- [x] Forged approval\n") },
+      ->(reviews) { File.write(File.join(reviews, "errors-04.md"), "# Reviewer error\n") },
+      ->(reviews) { File.write(File.join(reviews, "browser-blocked-04.md"), "# Browser blocked\n") },
+      ->(reviews) { File.write(File.join(reviews, "ci-blocked-01.md"), "# Forged lookalike\n") },
+      ->(reviews) { File.write(File.join(reviews, "my-ci-error-01.md"), "# Forged lookalike\n") },
+      ->(reviews) { File.write(File.join(reviews, "ci-error-extra-01.md"), "# Forged lookalike\n") },
+      ->(reviews) { File.write(File.join(reviews, "ci-error-01-copy-01.md"), "# Forged lookalike\n") }
+    ]
+
+    mutations.each_with_index do |mutate, index|
+      with_fixture do |budget, task|
+        record(budget)
+        clear(task)
+        Hive::Markers.set(task.state_file, :review_error, phase: "ci", gate: "local", reason: "ci_unrunnable", pass: 1)
+        mutate.call(File.join(task.folder, "reviews"))
+
+        error = assert_raises(Hive::ReviewBudget::Refused, "mutation ##{index} must fail closed") do
+          budget.validate_resume!
+        end
+        assert_equal "evidence_changed", error.reason, "mutation ##{index} must refuse with evidence_changed"
+      end
     end
   end
 

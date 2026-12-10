@@ -292,12 +292,11 @@ The root bundle locks transitive Rack at 3.2.8 or newer. The
 3.2.6 for four 2026 Rack advisories; no direct dependency constraint needs to
 change for the compatible patch update.
 
-Both root and packaged-web bundles lock transitive `addressable` at 2.9.2.
-The advisory database flags 2.9.0 for seven 2026 advisories. The 2.9.1
-security floor fixes the November 2026 template regular-expression denial-of-service,
-URI host/path normalization, and misleading display-host advisories reported by
-`bundler-audit`; compatible patch updates preserve the existing dependency
-constraints.
+Both root and packaged-web bundles lock transitive `addressable` at 2.10.0.
+The advisory database flags 2.9.2 for fourteen 2026 advisories
+(CVE-2026-141524 through CVE-2026-141539, requiring `>= 2.10.0`) covering
+template ReDoS, URI host/userinfo/request-URI parsing, and IDNA normalization;
+the compatible minor update preserves the existing dependency constraints.
 CI audits both lockfiles, so security updates must cover both dependency
 resolutions and every locked native `sqlite3` platform.
 

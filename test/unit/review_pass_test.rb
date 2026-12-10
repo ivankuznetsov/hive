@@ -34,6 +34,9 @@ class ReviewPassTest < Minitest::Test
       refute Hive::ReviewPass.budget_receipt?(name)
     end
     refute Hive::Stages::Review.reviewer_file?("fix-success-100.md")
+    refute Hive::Stages::Review.reviewer_file?("ci-error-01.md")
+    refute Hive::Stages::Review.reviewer_file?("ci-error-100.md")
+    assert Hive::Stages::Review.reviewer_file?("my-ci-error-01.md")
     assert Hive::Stages::Review.reviewer_file?("codex-100.md")
   end
 end

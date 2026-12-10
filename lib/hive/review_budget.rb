@@ -22,6 +22,10 @@ module Hive
     GRANT_FILE = /\Areview-grant-([0-9a-f]{64})\.json\z/
     COMPLETION_FILE = /\Areview-completion-([0-9a-f]{64})-(\d{2,})\.json\z/
     PASS_FILE = Hive::ReviewPass::SUFFIX
+    # Hive writes reviews/ci-error-NN.md alongside ci-blocked.md when a CI run
+    # times out or fails unrunnably. Exclude it from grant evidence digests so
+    # a transient CI infrastructure failure never invalidates an active grant.
+    TRANSIENT_ARTIFACT = /\Aci-error-\d{2,}\.md\z/
     MAX_FILES = 4096
     MAX_ARTIFACT_BYTES = 1024 * 1024
     MAX_TOTAL_BYTES = 32 * 1024 * 1024
@@ -463,7 +467,7 @@ module Hive
 
     def artifact_digests
       return {} unless store.directory!(reviews, missing: true)
-      names = Dir.children(reviews).select { |name| name.match?(PASS_FILE) }.sort
+      names = Dir.children(reviews).select { |name| name.match?(PASS_FILE) && !transient_artifact?(name) }.sort
       raise Refused.new("evidence_limit", "too many current review artifacts") if names.length > MAX_FILES
       total = 0
       names.to_h do |name|
@@ -529,6 +533,7 @@ module Hive
 
     def review_stage? = review_stage_string?(task.stage_name.to_s)
     def review_stage_string?(value) = %w[review 6-review].include?(value) # coding-scoped: grants extend the coding review loop only.
+    def transient_artifact?(name) = TRANSIENT_ARTIFACT.match?(name)
     def marker_hash(marker) = self.class.canonical("name" => marker.name.to_s, "attrs" => marker.attrs, "raw" => marker.raw)
     def eligible_marker?(marker) = marker.fetch("name") == "review_stale" && marker.fetch("attrs")["reason"] == "final_fix_unverified"
     def blocking_marker?(marker) = !%w[none review_working].include?(marker.fetch("name"))
@@ -623,6 +628,7 @@ module Hive
         # Evidence at exhausted passes is retained: it is the accepted work
         # the operator authorized, so edits cannot silently rebind a grant.
         receipt.fetch("evidence").fetch("artifacts").each do |name, digest|
+          next if transient_artifact?(name)
           next if name.start_with?("escalations-") && completions.any? { |entry| entry.fetch("decision_id") == receipt.fetch("decision_id") }
           next if permitted_escalation_answers?(receipt, evidence, name)
           unless evidence.fetch("artifacts")[name] == digest
@@ -637,14 +643,23 @@ module Hive
       fields = %w[head artifacts scope task_generation worktree]
       fields << "marker" if marker
       matches = fields.all? do |key|
-        before.fetch(key) == evidence.fetch(key) ||
-          (key == "head" && !marker && partial_fix_head_bound?(receipt, evidence)) ||
-          (key == "artifacts" && before.fetch("artifacts").keys == evidence.fetch("artifacts").keys &&
-            before.fetch("artifacts").all? { |name, digest| evidence.fetch("artifacts")[name] == digest || permitted_escalation_answers?(receipt, evidence, name) })
+        if key == "artifacts"
+          bound_artifacts_match?(receipt, before.fetch("artifacts"), evidence)
+        else
+          before.fetch(key) == evidence.fetch(key) ||
+            (key == "head" && !marker && partial_fix_head_bound?(receipt, evidence))
+        end
       end
       unless matches
         raise Refused.new("evidence_changed", "preserved accepted findings or HEAD changed before the granted fix")
       end
+    end
+
+    def bound_artifacts_match?(receipt, before_artifacts, evidence)
+      expected = before_artifacts.reject { |name, _| transient_artifact?(name) }
+      current = evidence.fetch("artifacts")
+      expected.keys == current.keys &&
+        expected.all? { |name, digest| current[name] == digest || permitted_escalation_answers?(receipt, evidence, name) }
     end
 
     def partial_fix_head_bound?(receipt, evidence)

@@ -22,6 +22,7 @@ module Hive
       ORCHESTRATOR_OWNED_PREFIXES = %w[
         escalations-
         ci-blocked
+        ci-error-
         browser-
         fix-guardrail-
         fix-success-

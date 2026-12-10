@@ -3,7 +3,7 @@ title: hive review-grant
 type: command
 source: lib/hive/commands/review_grant.rb, lib/hive/review_budget.rb, lib/hive/daemon/recovery_coordinator.rb, lib/hive/review_base_merge_adoption.rb, schemas/hive-review-grant.v1.json
 created: 2026-11-02
-updated: 2026-11-24
+updated: 2026-12-10
 tags: [command, review, recovery, operator]
 ---
 
@@ -84,7 +84,10 @@ grant policy cap and no global configuration change.
 Ordinary commits and daemon restarts retain the original scope. Non-final
 parks suspend unused allowance and retain incomplete slots; existing recovery
 rules alone decide whether the task can resume. Changed or ambiguous evidence
-refuses reuse. Completion, a new review/reset or an integer task-input
+refuses reuse. Transient CI error logs (`reviews/ci-error-<pass>.md`) are
+excluded from bound grant evidence (and reserved as orchestrator-owned) so a
+timed-out or unrunnable CI run does not invalidate an active grant. Completion,
+a new review/reset or an integer task-input
 generation change expires the scope. Reset archives receipts with pass
 artifacts while retaining the task-root audit. Adopting a PR branch that was
 fast-forwarded outside Hive is such a reset: the audit records

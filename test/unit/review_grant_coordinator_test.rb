@@ -481,6 +481,37 @@ class ReviewGrantCoordinatorTest < Minitest::Test
     end
   end
 
+  def test_ordinary_recovery_clears_ci_unrunnable_park_when_only_ci_error_log_was_written
+    with_review_grant_task do |task, _cfg|
+      grant(task)
+      File.write(File.join(task.folder, "reviews", "ci-error-01.md"), "# Local CI error (pass 01)\ntimed out\n")
+      Hive::Markers.set(task.state_file, :review_error,
+        pass: 1, phase: "ci", gate: "local", reason: "ci_unrunnable",
+        message: "CI command timed out after 3600s (captured output: reviews/ci-error-01.md)")
+      marker = Hive::Markers.current(task.state_file)
+      row = { project: task.project_name, slug: task.slug, folder: task.folder,
+        state_file: task.state_file, stage: "6-review", workflow: "coding",
+        marker: marker.name.to_s, marker_attrs: marker.attrs,
+        state_file_mtime: Time.now.utc - 3600, live_task_lock: false }
+      generation = Struct.new(:task_generation, :progress_token).new("a" * 64, "b" * 64)
+      coordinator = Hive::Daemon::RecoveryCoordinator.new(task_resolver: ->(**) { task },
+        safety: ->(_) { [ true, "safe" ] }, generation_resolver: ->(*, **) { generation })
+      admitted = coordinator.request(row: row, requestor: "cli")
+      assert_equal "queued", admitted.status, admitted.to_h.inspect
+      queue = coordinator.instance_variable_get(:@request_queue)
+      request = queue.fetch(admitted.request_id)
+
+      result = coordinator.resume(request: request, row: row)
+      assert_equal "queued", result.status, result.to_h.inspect
+      assert_equal "cleared", result.phase, result.to_h.inspect
+      assert_nil result.reason
+      assert_equal :none, Hive::Markers.current(task.state_file).name
+      budget = Hive::ReviewBudget.new(task: task, project: task.project_name)
+      assert_equal "applied", budget.observe.state
+      assert_equal 1, budget.observe.remaining
+    end
+  end
+
   private
 
   def with_partial_fix

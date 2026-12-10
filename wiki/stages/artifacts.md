@@ -1,9 +1,9 @@
 ---
 title: 7-artifacts stage
 type: stage
-source: lib/hive/stages/artifacts.rb, lib/hive/artifacts/{capture_toolkit,capture_mailbox,capture_proxy,endpoint_bridge,project_command_sandbox}.rb, lib/hive/artifacts/outcome_evidence/{store,current_v1_schema,rework,proof,identity}.rb, lib/hive/verify/{contract,custody,container_custody,opt_out,runner}.rb
+source: lib/hive/stages/artifacts.rb, lib/hive/artifacts/{capture_toolkit,capture_mailbox,capture_proxy,endpoint_bridge,project_command_sandbox}.rb, lib/hive/artifacts/outcome_evidence/{store,current_v1_schema,rework,proof,identity}.rb, lib/hive/verify/{contract,custody,container_custody,opt_out,path_resolver,runner}.rb
 created: 2026-05-22
-updated: 2026-12-05
+updated: 2026-12-09
 tags: [stage, artifacts, evidence, review, verify]
 ---
 
@@ -293,26 +293,35 @@ recapture of the real product surface or transition.
 `7-artifacts` run by current effective policy, inferred claims, adapter
 coverage, and operator opt-out (no rollout-cohort grandfathering):
 
-- **Policy and opt-out:** `verify.mode: auto` (default) enforces `.hive/verify/`
-  for runtime claims (`screenshot`, `video`, `terminal`) while allowing
+- **Policy, auto-discovery, and opt-out:** `verify.mode: auto` (default) enforces
+  the resolved verification adapter (`.hive/verify/`, auto-discovered standalone
+  `.verify/`, or explicit `verify.path` via `Hive::Verify::PathResolver`) for
+  runtime claims (`screenshot`, `video`, `terminal`) while allowing
   `document`-only claims without an adapter; `verify.mode: required` enforces
-  `.hive/verify/` for every coding task; `verify.mode: disabled` or a valid
-  non-empty operator-authored `verify_opt_out` YAML frontmatter string in
+  the verification adapter for every coding task; `verify.mode: disabled` or a
+  valid non-empty operator-authored `verify_opt_out` YAML frontmatter string in
   `idea.md` or `plan.md` (never `task.md`; protected across every stage and
   review spawn per [[modules/protected_files]]) preserves legacy capture and
-  best-effort completion. `OutcomeEvidence::Store` binds `policy.binding` into
-  the generation digest so changing `verify.mode` or removing an opt-out
+  best-effort completion. If both `.hive/verify/run` and `.verify/run` exist
+  without an explicit `verify.path`, `7-artifacts` fails closed with
+  `capability_blocked` naming both paths. `Hive::Verify::Contract` accepts both
+  `hive-verify-*` and standalone `verify-*` v1 schemas (enforcing single-family
+  consistency across `info`, `launch`, and `doctor`), and reads `SKILL.md` and
+  `features/*.md` from the resolved directory. `OutcomeEvidence::Store` binds
+  `policy.binding` into the generation digest so changing `verify.mode`,
+  switching between `.hive/verify/run` and `.verify/run`, or removing an opt-out
   invalidates stale same-HEAD acceptances without deleting prior generations.
 - **Interrupted-runtime and pre-readiness custody:** Before purging orphaned
   retained directories, `Stages::Artifacts` calls
   `Hive::Verify::Runner.reconcile_interrupted_runtimes!`. Every host-side
-  adapter launch persists a controller-issued `HIVE_VERIFY_RUN_ID` and runtime
-  endpoint before `launch`, runs under Linux `PR_SET_CHILD_SUBREAPER` custody
+  adapter launch persists a controller-issued `HIVE_VERIFY_RUN_ID` (also
+  exported as `VERIFY_RUN_ID` for standalone adapters) and runtime endpoint
+  before `launch`, runs under Linux `PR_SET_CHILD_SUBREAPER` custody
   (`Hive::Verify::Custody`) with positive listener-ownership verification
   before exposing `127.0.0.1:<allocated_port>` to `CaptureProxy` or
   `EndpointBridge`, and reconciles external containers labelled
-  `hive.verify.run_id=<run_id>` (`Hive::Verify::ContainerCustody`) even when no
-  readiness receipt arrived.
+  `hive.verify.run_id=<run_id>` or `verify.run_id=<run_id>`
+  (`Hive::Verify::ContainerCustody`) even when no readiness receipt arrived.
 - **Host-side runner, terminal bridge, and managed restart:** Generic
   `Hive::Verify::Runner` replaces the retired Hive-Web-only `ManagedWebServer`
   auto-detection while preserving legacy `artifacts.capture.provider` capture

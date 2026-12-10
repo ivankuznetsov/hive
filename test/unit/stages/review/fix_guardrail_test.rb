@@ -46,22 +46,40 @@ class FixGuardrailTest < Minitest::Test
   # --- skipped paths ----------------------------------------------------
 
   def test_auto_fix_cannot_remove_or_rename_verification_added_on_task_branch
-    %w[delete rename].each do |action|
-      with_tmp_git_repo do |dir|
-        run!("git", "-C", dir, "checkout", "-qb", "task")
-        path = ".hive/verify/run"
-        FileUtils.mkdir_p(File.join(dir, File.dirname(path)))
-        File.write(File.join(dir, path), "#!/bin/sh\n")
-        run!("git", "-C", dir, "add", path)
-        run!("git", "-C", dir, "commit", "-qm", "add verification")
-        base = IO.popen([ "git", "-C", dir, "rev-parse", "HEAD" ], &:read).strip
-        args = action == "delete" ? [ "rm", path ] : [ "mv", path, "old-run" ]
-        run!("git", "-C", dir, *args)
-        run!("git", "-C", dir, "commit", "-qm", "remove verification")
-        result = Hive::Stages::Review::FixGuardrail.run!(cfg: cfg, ctx: make_ctx(dir), base_sha: base, head_sha: "HEAD")
-        assert_includes result.matches.map(&:pattern_name), "verify_harness_edit", action
+    %w[.hive/verify/run .verify/run].each do |path|
+      %w[delete rename].each do |action|
+        with_tmp_git_repo do |dir|
+          run!("git", "-C", dir, "checkout", "-qb", "task")
+          FileUtils.mkdir_p(File.join(dir, File.dirname(path)))
+          File.write(File.join(dir, path), "#!/bin/sh\n")
+          run!("git", "-C", dir, "add", path)
+          run!("git", "-C", dir, "commit", "-qm", "add verification")
+          base = IO.popen([ "git", "-C", dir, "rev-parse", "HEAD" ], &:read).strip
+          args = action == "delete" ? [ "rm", path ] : [ "mv", path, "old-run" ]
+          run!("git", "-C", dir, *args)
+          run!("git", "-C", dir, "commit", "-qm", "remove verification")
+          result = Hive::Stages::Review::FixGuardrail.run!(cfg: cfg, ctx: make_ctx(dir), base_sha: base, head_sha: "HEAD")
+          assert_includes result.matches.map(&:pattern_name), "verify_harness_edit", "#{path} #{action}"
+        end
       end
     end
+  end
+
+  def test_auto_fix_guardrail_and_auto_commit_scope_protect_standalone_verify_files
+    %w[.verify/run .verify/SKILL.md .verify/features/demo.md].each do |file|
+      with_two_commits(file: file, content: "# weakened check\n") do |dir, base, head|
+        result = Hive::Stages::Review::FixGuardrail.run!(cfg: cfg, ctx: make_ctx(dir), base_sha: base, head_sha: head)
+        assert_equal :tripped, result.status, file
+        assert_includes result.matches.map(&:pattern_name), "verify_harness_edit", file
+      end
+    end
+
+    require "hive/stages/auto_commit"
+    violations = Hive::Stages::AutoCommit.auto_commit_scope_violations(
+      {}, [ ".verify/run", ".verify/features/demo.md" ]
+    )
+    assert_equal [ ".verify/run", ".verify/features/demo.md" ], violations.map(&:path)
+    assert violations.all? { |v| v.reason.include?("denied path") }
   end
 
   def test_auto_fix_protects_gate_files_comments_and_skips

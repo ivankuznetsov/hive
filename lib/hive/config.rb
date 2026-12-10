@@ -401,6 +401,8 @@ module Hive
               "denied_paths" => [
                 ".hive/verify/**",
                 ".hive/verify/**/*",
+                ".verify/**",
+                ".verify/**/*",
                 ".git/**",
                 ".git/**/*",
                 "bin/**",
@@ -937,6 +939,9 @@ module Hive
     # let an explicit project value beat the global one without mistaking the
     # merged default for a project choice.
     MCP_INHERIT_USER_PROVENANCE_KEY = :__hive_mcp_inherit_user
+    # The project's raw `verify.path` (nil when omitted), so auto-discovery can
+    # distinguish an explicit operator pin from the merged default.
+    VERIFY_PATH_PROVENANCE_KEY = :__hive_verify_path
     IMPLEMENTATION_IDENTITY_PATHS = {
       "execute" => %w[execute],
       "open_pr" => %w[open_pr],
@@ -970,6 +975,26 @@ module Hive
 
     def hive_state_dir(project_root, hive_state_name = ".hive-state")
       File.join(project_root, hive_state_name)
+    end
+
+    def explicit_verify_path(cfg)
+      return nil unless cfg.is_a?(Hash)
+
+      configured = cfg.dig("verify", "path")
+      if cfg.key?(VERIFY_PATH_PROVENANCE_KEY)
+        raw = cfg[VERIFY_PATH_PROVENANCE_KEY]
+        return configured if raw
+        return configured if configured && configured != DEFAULTS.dig("verify", "path")
+
+        return nil
+      end
+
+      configured
+    end
+
+    def with_explicit_verify_path(cfg, path)
+      verify = cfg.fetch("verify", {}).merge("path" => path)
+      cfg.merge("verify" => verify, VERIFY_PATH_PROVENANCE_KEY => path)
     end
 
     def load(project_root)
@@ -1026,6 +1051,8 @@ module Hive
       merged[IMPLEMENTATION_IDENTITY_PROVENANCE_KEY] = implementation_identity_provenance(data)
       merged[MCP_INHERIT_USER_PROVENANCE_KEY] =
         nested_key?(data, "mcp", "inherit_user") ? data["mcp"]["inherit_user"] : nil
+      merged[VERIFY_PATH_PROVENANCE_KEY] =
+        nested_key?(data, "verify", "path") ? data["verify"]["path"] : nil
       if provider_routing_configured?(data)
         merged[Hive::ProviderRouting::PROVIDER_ACCOUNTS_KEY] = load_global_provider_accounts
       end

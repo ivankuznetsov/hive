@@ -17,6 +17,7 @@ require "hive/git_ops"
 require "hive/agent_git_gate"
 require "hive/markers"
 require "hive/plan_frontmatter"
+require "hive/verify/opt_out"
 require "hive/conditions/execute_boundary"
 require "hive/plan_review/execute_blocked"
 require "hive/plan_review/transition_guard"
@@ -727,6 +728,11 @@ module Hive
                                limit_fallback: nil)
         plan_path = File.join(task.folder, "plan.md")
         plan_text = File.read(plan_path)
+        verify_dir = Hive::Verify::Policy.resolve(
+          config: cfg || {},
+          task_folder: task.folder,
+          source_root: worktree_path
+        ).directory!
         prompt = Hive::Stages::Base.render(
           "execute_prompt.md.erb",
           Hive::Stages::Base::TemplateBindings.new(
@@ -736,6 +742,7 @@ module Hive
             plan_text: plan_text,
             rework_feedback_json: rework_feedback && JSON.pretty_generate(rework_feedback),
             completion_trailer: completion_trailer(File.binread(plan_path)),
+            verify_dir: verify_dir,
             user_supplied_tag: Hive::Stages::Base.user_supplied_tag
           )
         )

@@ -110,4 +110,60 @@ class VerifyContractTest < Minitest::Test
     assert static.valid?(Hive::Schemas::ErrorEnvelope.build(schema: "hive-verify-doctor", error: Hive::UsageError.new("invalid args"), error_kind: "usage"))
     refute static.valid?({ "schema" => "hive-verify-adapter-doctor", "schema_version" => 1, "ok" => true, "source_sha" => SHA })
   end
+
+  def test_accepts_standalone_verify_v1_schemas_and_enforces_family_consistency
+    standalone_info = { "schema" => "verify-adapter", "schema_version" => 1,
+                        "surfaces" => %w[web cli], "capabilities" => %w[launch doctor cleanup reset restart fuzz] }
+    assert_equal standalone_info, Contract.info!(JSON.generate(standalone_info))
+    assert_equal "verify", Contract.schema_family("verify-adapter")
+    assert_equal "hive", Contract.schema_family("hive-verify-adapter")
+    assert_nil Contract.schema_family("unknown-schema")
+
+    Dir.mktmpdir do |parent|
+      real_dir = File.join(parent, "real-data")
+      link_dir = File.join(parent, "link-data")
+      workspace = File.join(real_dir, "state")
+      FileUtils.mkdir_p(workspace)
+      File.symlink(real_dir, link_dir)
+
+      standalone_launch = {
+        "schema" => "verify-launch", "schema_version" => 1, "surfaces" => %w[web cli],
+        "source_sha" => SHA, "port" => 5020, "base_url" => "http://127.0.0.1:5020",
+        "instance_id" => "verify-inst-1", "env" => { "APP_DATA_DIR" => real_dir },
+        "writable_paths" => [ File.join(link_dir, "state") ]
+      }
+      parsed = Contract.launch!(
+        JSON.generate(standalone_launch),
+        source_sha: SHA, allocated_port: 5020, data_dir: link_dir,
+        surfaces: %w[cli web], schema_family: "verify"
+      )
+      assert_equal [ File.realpath(workspace) ], parsed.fetch("writable_paths")
+
+      assert_raises(Defect) do
+        Contract.launch!(
+          JSON.generate(standalone_launch),
+          source_sha: SHA, allocated_port: 5020, data_dir: real_dir,
+          surfaces: %w[cli web], schema_family: "hive"
+        )
+      end
+      assert_raises(Defect) do
+        Contract.launch!(
+          JSON.generate(standalone_launch.merge("schema" => "hive-verify-launch")),
+          source_sha: SHA, allocated_port: 5020, data_dir: real_dir,
+          surfaces: %w[cli web], schema_family: "verify"
+        )
+      end
+    end
+
+    standalone_doctor = { "schema" => "verify-adapter-doctor", "schema_version" => 1,
+                          "ok" => true, "source_sha" => SHA, "port" => 5020, "instance_id" => "verify-inst-1" }
+    assert_equal standalone_doctor,
+                 Contract.doctor!(JSON.generate(standalone_doctor), source_sha: SHA, instance_id: "verify-inst-1", schema_family: "verify")
+    assert_raises(Defect) do
+      Contract.doctor!(JSON.generate(standalone_doctor), source_sha: SHA, instance_id: "verify-inst-1", schema_family: "hive")
+    end
+
+    unhealthy = { "schema" => "verify-adapter-doctor", "schema_version" => 1, "ok" => false, "source_sha" => "b" * 40 }
+    assert_equal unhealthy, Contract.doctor!(JSON.generate(unhealthy), source_sha: SHA, schema_family: "verify")
+  end
 end

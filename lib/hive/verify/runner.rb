@@ -5,6 +5,7 @@ require "securerandom"
 require "socket"
 require "tmpdir"
 require "hive/atomic_file"
+require "hive/config"
 require "hive/secret_patterns"
 require "hive/verify"
 require "hive/verify/contract"
@@ -19,12 +20,12 @@ module Hive
       SAFE_AMBIENT_KEYS = %w[PATH LANG LC_ALL LC_CTYPE TZ SSL_CERT_FILE SSL_CERT_DIR].freeze
       DEADLINES = { "info" => 15, "doctor" => 30, "cleanup" => 30 }.freeze
       PRIVATE_DIRS = %w[HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME XDG_RUNTIME_DIR TMPDIR].freeze
-      attr_reader :source_root, :data_dir, :allocated_port, :receipt, :launch_timeout_sec, :info
+      attr_reader :source_root, :path, :data_dir, :allocated_port, :receipt, :launch_timeout_sec, :info
 
       def initialize(source_root:, config:, source_sha: nil, custody_root: nil, custody: Custody,
                      containers: nil, identity_guard: nil, self_proof_manifest: nil, cache_root: nil)
         @source_root = File.realpath(source_root)
-        @path = config.dig("verify", "path") || ".hive/verify/run"
+        @path = PathResolver.resolve!(source_root: @source_root, config: config).path
         @launch_timeout_sec = config.dig("verify", "launch_timeout_sec") || 120
         @source_sha = source_sha || git("rev-parse", "HEAD").strip
         @custody_root = custody_root && File.expand_path(custody_root)
@@ -41,13 +42,15 @@ module Hive
 
       def info!
         @info = Contract.info!(invoke("info", "--json"))
+        @schema_family = Contract.schema_family(@info.fetch("schema"))
+        @info
       end
 
       def negative_doctor_probe!(surfaces:)
         port = available_port if network?(surfaces)
         Dir.mktmpdir("hive-verify-negative-") do |dir|
           raw = invoke("doctor", *runtime_args(dir, port), "--json", expected_exit: 1)
-          document = Contract.doctor!(raw, source_sha: @source_sha)
+          document = Contract.doctor!(raw, source_sha: @source_sha, schema_family: @schema_family)
           raise AdapterDefectError, "doctor accepted an empty data directory" if document.fetch("ok")
         end
         true
@@ -82,9 +85,9 @@ module Hive
         raise
       end
 
-      def doctor!
+      def doctor!(instance_id: @receipt["instance_id"])
         raw = invoke("doctor", *runtime_args(@data_dir, @allocated_port), "--json")
-        document = Contract.doctor!(raw, source_sha: @source_sha, instance_id: @receipt["instance_id"])
+        document = Contract.doctor!(raw, source_sha: @source_sha, instance_id:, schema_family: @schema_family)
         raise AdapterDefectError, "doctor reported an unhealthy runtime" unless document.fetch("ok")
         if document.key?("port") && document["port"] != @allocated_port
           raise AdapterDefectError, "doctor port differs from launch"
@@ -95,12 +98,14 @@ module Hive
 
       def restart!
         raise AdapterDefectError, "verification runtime is inactive" unless active?
-        previous = @receipt["instance_id"]
-        launch_in_session!
-        if previous && previous == @receipt["instance_id"]
-          raise AdapterDefectError, "restart reused the previous instance_id"
+        if @info.fetch("capabilities").include?("restart")
+          restart_via_verb!
+        else
+          previous = @receipt["instance_id"]
+          launch_in_session!
+          ensure_fresh_instance_id!(previous)
+          doctor!
         end
-        doctor!
         @receipt
       end
 
@@ -181,7 +186,7 @@ module Hive
                  record["data_dir"] == File.join(session, "data") && record["adapter_path"].is_a?(String)
             raise Hive::ConfigError, "verification custody record contradicts its directory or source"
           end
-          runner = new(source_root:, config: config.merge("verify" => { "path" => record.fetch("adapter_path") }),
+          runner = new(source_root:, config: Hive::Config.with_explicit_verify_path(config, record.fetch("adapter_path")),
                        custody_root:, custody:, containers: containers || ContainerCustody.new(record.fetch("runtime_endpoint")),
                        identity_guard:)
           runner.send(:recover!, session, record)
@@ -233,12 +238,35 @@ module Hive
 
       def launch_in_session!
         raw = invoke("launch", *runtime_args(@data_dir, @allocated_port))
+        apply_launch_receipt!(raw)
+      end
+
+      def restart_via_verb!
+        raw = invoke("restart", *runtime_args(@data_dir, @allocated_port))
+        if raw.strip.empty?
+          verify_listener!
+          health = doctor!(instance_id: nil)
+          @receipt = @receipt.merge("instance_id" => health["instance_id"]) if health.key?("instance_id")
+        else
+          apply_launch_receipt!(raw)
+          doctor!
+        end
+      end
+
+      def apply_launch_receipt!(raw)
         @receipt = Contract.launch!(raw, source_sha: @source_sha, allocated_port: @allocated_port,
-                                    data_dir: @data_dir, surfaces: @info.fetch("surfaces"))
+                                    data_dir: @data_dir, surfaces: @info.fetch("surfaces"),
+                                    schema_family: @schema_family)
         @record["resources"] |= @receipt.fetch("resources", [])
         persist!
         verify_listener!
         @receipt
+      end
+
+      def ensure_fresh_instance_id!(previous)
+        return unless previous && previous == @receipt["instance_id"]
+
+        raise AdapterDefectError, "restart reused the previous instance_id"
       end
 
       def verify_listener!
@@ -276,7 +304,10 @@ module Hive
           # A private HOME hides user-installed Ruby gems. Supply the resolved
           # installation paths so a Ruby adapter can locate its locked Bundler.
           environment["HIVE_VERIFY_RUBY_GEM_PATH"] = (Gem.path + Gem.loaded_specs.values.map(&:base_dir)).uniq.join(File::PATH_SEPARATOR)
-          environment["HIVE_VERIFY_RUN_ID"] = @run_id if @run_id
+          if @run_id
+            environment["HIVE_VERIFY_RUN_ID"] = @run_id
+            environment["VERIFY_RUN_ID"] = @run_id
+          end
           environment["HIVE_VERIFY_SELF_PROOF_MANIFEST"] = @self_proof_manifest if @self_proof_manifest
           environment["HIVE_VERIFY_BUNDLE_CACHE_ROOT"] = @cache_root if @cache_root
           environment.merge!(@containers.environment) if @containers && @run_id

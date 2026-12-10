@@ -59,6 +59,27 @@ class ExecuteEntryTest < Minitest::Test
     end
   end
 
+  def test_execute_prompt_resolves_standalone_verify_dir_and_fails_closed_on_ambiguity
+    with_execute_worktree do |task, path|
+      FileUtils.mkdir_p(File.join(path, ".verify"))
+      File.write(File.join(path, ".verify/run"), "#!/bin/sh\n")
+      seen_prompt = nil
+      with_replaced_singleton_method(Hive::Stages::Base, :spawn_claude_with_failure_marker!, lambda { |_t, _c, prompt:, **|
+        seen_prompt = prompt
+        { status: :ok }
+      }) do
+        Hive::Stages::Execute.spawn_implementation(task, { "execute" => { "agent" => "claude" } }, path)
+      end
+      assert_includes seen_prompt, "`.verify/` adapter and journey documents (`.verify/SKILL.md` and `.verify/features/*.md`)"
+
+      FileUtils.mkdir_p(File.join(path, ".hive/verify"))
+      File.write(File.join(path, ".hive/verify/run"), "#!/bin/sh\n")
+      assert_raises(Hive::Verify::AmbiguousAdapterError) do
+        Hive::Stages::Execute.spawn_implementation(task, { "execute" => { "agent" => "claude" } }, path)
+      end
+    end
+  end
+
   private
 
   def assert_entry_rejected(task, path, reason)

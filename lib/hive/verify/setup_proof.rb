@@ -13,8 +13,11 @@ module Hive
 
       def initialize(checkout, config, descriptor, manifest_path)
         @checkout, @descriptor, @manifest_path = checkout, descriptor, manifest_path
-        verify = config.fetch("verify", {}).merge("path" => descriptor.fetch("verify_path"), "mode" => "required")
-        @config = config.merge("project_root" => checkout.root, "verify" => verify)
+        @config = Hive::Config.with_explicit_verify_path(
+          config.merge("project_root" => checkout.root,
+                       "verify" => config.fetch("verify", {}).merge("mode" => "required")),
+          descriptor.fetch("verify_path")
+        )
         @sha = descriptor.fetch("source_sha")
       end
 

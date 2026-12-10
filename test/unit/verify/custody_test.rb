@@ -303,6 +303,57 @@ class VerifyContainerCustodyTest < Minitest::Test
     end
   end
 
+  def test_standalone_verify_run_id_container_label_and_conflict_rejection
+    with_engine do |custody, state|
+      resource = { "runtime" => "docker", "kind" => "container", "id" => state.fetch(:id) }
+      state[:override] = lambda do |method, url|
+        if url.start_with?("/containers/json?")
+          filters = URI.decode_www_form(URI.parse(url).query).to_h.fetch("filters")
+          visible = state[:exists] && JSON.parse(filters).fetch("label") == [ "verify.run_id=run1" ]
+          [ 200, visible ? [ { "Id" => state[:id] } ] : [] ]
+        elsif method == "DELETE"
+          state[:deletes] << url
+          state[:exists] = false
+          [ 204, nil ]
+        elsif state[:exists]
+          [ 200, { "Id" => state[:id], "Config" => { "Labels" => { "verify.run_id" => "run1" } },
+                   "State" => { "Running" => true },
+                   "NetworkSettings" => { "Ports" => { "80/tcp" => [ { "HostIp" => "127.0.0.1", "HostPort" => "5900" } ] } } } ]
+        else
+          [ 404, {} ]
+        end
+      end
+      assert custody.owns_listener?(resources: [ resource ], run_id: "run1", port: 5900)
+      assert_match(/left labelled/, assert_raises(Hive::Verify::AdapterDefectError) {
+        custody.cleanup!(resources: [], run_id: "run1")
+      }.message)
+      refute state.fetch(:exists)
+
+      # Conflicting hive.verify.run_id and verify.run_id labels fail closed.
+      state[:exists] = true
+      state[:override] = lambda do |_method, _url|
+        [ 200, { "Id" => state[:id], "Config" => { "Labels" => { "hive.verify.run_id" => "run1", "verify.run_id" => "other" } },
+                 "State" => { "Running" => true },
+                 "NetworkSettings" => { "Ports" => { "80/tcp" => [ { "HostIp" => "127.0.0.1", "HostPort" => "5900" } ] } } } ]
+      end
+      assert_match(/missing its verification run label/, assert_raises(Hive::Verify::AdapterDefectError) {
+        custody.owns_listener?(resources: [ resource ], run_id: "run1", port: 5900)
+      }.message)
+
+      # Exceeding MAX_RESOURCES across combined labels fails closed.
+      state[:override] = lambda do |_method, url|
+        next [ 200, {} ] unless url.start_with?("/containers/json?")
+
+        filters = URI.decode_www_form(URI.parse(url).query).to_h.fetch("filters")
+        label = JSON.parse(filters).fetch("label").first
+        prefix = label.start_with?("hive.") ? "a" : "b"
+        rows = (0...200).map { |idx| { "Id" => format("%s%063x", prefix, idx) } }
+        [ 200, rows ]
+      end
+      assert_match(/could not list/, assert_raises(Hive::ConfigError) { custody.cleanup!(resources: [], run_id: "run1") }.message)
+    end
+  end
+
   def test_unavailable_recorded_endpoint_is_typed_capability_failure
     custody = Hive::Verify::ContainerCustody.new({ "docker" => "/missing/hive-verify/runtime.sock" })
     assert_raises(Hive::ConfigError) { custody.cleanup!(resources: [], run_id: "run1") }

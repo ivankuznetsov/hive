@@ -107,4 +107,38 @@ class VerifyDoctorCommandTest < Minitest::Test
                  Hive::CliUsageContracts.contract(%w[verify doctor --json]))
     assert_nil Hive::CliUsageContracts.contract(%w[verify init --agent codex --json])
   end
+
+  def test_standalone_verify_auto_discovery_and_ambiguity_disambiguation
+    skip "Linux process custody required for info" unless RUBY_PLATFORM.include?("linux")
+    with_tmp_git_repo do |root|
+      dir = File.join(root, ".verify")
+      FileUtils.mkdir_p(File.join(dir, "features"))
+      File.write(File.join(dir, "SKILL.md"), "Drive the standalone CLI.")
+      File.write(File.join(dir, "features/README.md"), "[Demo](demo.md)")
+      File.write(File.join(dir, "features/demo.md"), "Run demo and check output.")
+      info = { schema: "verify-adapter", schema_version: 1, surfaces: [ "cli" ], capabilities: %w[launch doctor cleanup restart] }
+      adapter = File.join(dir, "run")
+      File.write(adapter, "#!/bin/sh\necho '#{JSON.generate(info)}'\n")
+      File.chmod(0o755, adapter)
+
+      code, report = run_doctor(root)
+      assert_equal 0, code, report.inspect
+      assert_equal ".verify/run", report.fetch("path")
+      assert_equal info.fetch(:capabilities), report.fetch("capabilities")
+
+      # Adding .hive/verify/run triggers fail-closed ambiguity until verify.path is explicit.
+      FileUtils.mkdir_p(File.join(root, ".hive/verify"))
+      File.write(File.join(root, ".hive/verify/run"), "#!/bin/sh\nexit 0\n")
+      File.chmod(0o755, File.join(root, ".hive/verify/run"))
+      code, report = run_doctor(root)
+      assert_equal 65, code
+      assert_includes report.fetch("checks").find { |r| r.fetch("name") == "adapter" }.fetch("message"), "verify.path"
+
+      FileUtils.mkdir_p(File.join(root, ".hive-state"))
+      File.write(File.join(root, ".hive-state/config.yml"), "verify:\n  path: .verify/run\n")
+      code, report = run_doctor(root)
+      assert_equal 0, code, report.inspect
+      assert_equal ".verify/run", report.fetch("path")
+    end
+  end
 end

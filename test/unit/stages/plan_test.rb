@@ -434,6 +434,34 @@ class HiveStagesPlanTest < Minitest::Test
     refute_includes render_plan_prompt, "Source checkout:"
   end
 
+  def test_plan_prompt_resolves_standalone_verify_dir_and_fails_closed_on_ambiguity
+    with_tmp_git_repo do |root|
+      folder = File.join(root, ".hive-state/stages/3-plan/demo")
+      FileUtils.mkdir_p(folder)
+      File.write(File.join(folder, "brainstorm.md"), "Add CLI feature.\n")
+      FileUtils.mkdir_p(File.join(root, ".verify"))
+      File.write(File.join(root, ".verify/run"), "#!/bin/sh\n")
+      task = Hive::Task.new(folder)
+      seen_prompt = nil
+      with_replaced_singleton_method(Hive::Stages::Plan, :spawn_plan_agent, lambda { |_t, _c, prompt, _p, **|
+        seen_prompt = prompt
+        File.write(task.state_file, "# Plan\n<!-- WAITING -->\n")
+        {}
+      }) do
+        with_replaced_singleton_method(Hive::Stages::Plan, :start_plan_review, ->(*) { nil }) do
+          Hive::Stages::Plan.run_with_source!(task, { "plan" => { "agent" => "claude" } }, root, observation: nil)
+        end
+      end
+      assert_includes seen_prompt, "`.verify/` (`.verify/SKILL.md` and `.verify/features/*.md`)"
+
+      FileUtils.mkdir_p(File.join(root, ".hive/verify"))
+      File.write(File.join(root, ".hive/verify/run"), "#!/bin/sh\n")
+      assert_raises(Hive::Verify::AmbiguousAdapterError) do
+        Hive::Stages::Plan.run_with_source!(task, { "plan" => { "agent" => "claude" } }, root, observation: nil)
+      end
+    end
+  end
+
   def with_cleared_plan_state(marker:, allowed:, freshness:, load_error: nil)
     record = Object.new
     record.define_singleton_method(:execution_allowed?) { allowed }

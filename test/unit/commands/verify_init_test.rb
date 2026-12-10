@@ -123,4 +123,45 @@ class VerifyInitTest < Minitest::Test
       assert_match(/tracked \.hive-state/, assert_raises(Hive::ConfigError) { setup.call }.message)
     end
   end
+
+  def test_detects_existing_standalone_verify_without_duplicating_and_supports_explicit_verify_path
+    with_project do |root, state|
+      live = Hive::Verify::SetupRepository.new(root)
+      FileUtils.mkdir_p(File.join(root, ".verify/features"))
+      File.write(File.join(root, ".verify/run"), "#!/bin/sh\nexit 0\n")
+      File.chmod(0o755, File.join(root, ".verify/run"))
+      File.write(File.join(root, ".verify/SKILL.md"), "Standalone guide.")
+      File.write(File.join(root, ".verify/features/README.md"), "[Demo](demo.md)")
+      File.write(File.join(root, ".verify/features/demo.md"), "Run demo.")
+      live.git("add", ".verify")
+      live.git("commit", "-qm", "add standalone verify")
+
+      error = assert_raises(Hive::ConfigError) { command(root).call }
+      assert_includes error.message, ".verify/run"
+      assert_includes error.message, "hive verify doctor"
+      assert_includes error.message, "verify.path"
+      refute_path_exists File.join(root, ".hive/verify/run")
+
+      # Explicit verify.path: .verify/run allows hive verify init to manage .verify/ as dedicated.
+      File.write(File.join(state.root, "config.yml"), YAML.dump("verify" => { "path" => ".verify/run" }))
+      state.git("add", "config.yml")
+      state.git("commit", "-qm", "pin standalone verify path")
+      standalone_author = lambda do |output:, **|
+        {
+          ".verify/run" => [ "#!/bin/sh\necho ok\n", 0o755 ],
+          ".verify/SKILL.md" => [ "Updated standalone guide.", 0o644 ],
+          ".verify/features/README.md" => [ "[Demo](demo.md)", 0o644 ],
+          ".verify/features/demo.md" => [ "Updated demo.", 0o644 ],
+          ".verify/helper.sh" => [ "echo helper\n", 0o755 ]
+        }.each do |path, (text, mode)|
+          output.write(path, { "mode" => mode, "bytes" => Base64.strict_encode64(text) })
+        end
+      end
+      result = command(root, author: standalone_author).call
+      assert_equal ".verify/run", result.fetch("path")
+      assert_includes result.fetch("files"), ".verify/helper.sh"
+      refute_path_exists File.join(root, ".hive/verify/run")
+      assert_nil state.image("verify-manifest.json")
+    end
+  end
 end

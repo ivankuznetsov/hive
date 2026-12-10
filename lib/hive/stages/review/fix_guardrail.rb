@@ -2,6 +2,7 @@ require "open3"
 require "digest"
 require "set"
 require "hive/secret_scanner"
+require "hive/verify/path_resolver"
 require "hive/stages/review/fix_guardrail/patterns"
 require "hive/stages/review/guardrail_waivers"
 
@@ -36,7 +37,7 @@ module Hive
           diff = capture_diff(ctx.worktree_path, base_sha, head_sha)
           return Result.new(status: :clean, matches: [], waived_matches: []) if diff.empty?
 
-          patterns = resolve_patterns(cfg)
+          patterns = resolve_patterns(cfg, source_root: ctx.worktree_path)
           waivers = resolve_waivers(cfg)
           found = scope_to_task_changes(ctx.worktree_path, ctx.default_branch, head_sha,
                                         scan_diff(diff, patterns), patterns, base: base_sha)
@@ -147,14 +148,16 @@ module Hive
         # Anything else (true, "false", integer, nil, …) raises
         # `Hive::ConfigError` so a typo at the YAML level fails fast at
         # `hive run` startup instead of silently no-op-ing the override.
-        def resolve_patterns(cfg)
+        def resolve_patterns(cfg, source_root: nil)
           overrides = cfg.dig("review", "fix", "guardrail", "patterns_override") || {}
           patterns = Patterns::DEFAULTS.dup
-          directory = File.dirname(cfg.dig("verify", "path") || ".hive/verify/run")
-          configured = directory == "." ? /./ : %r{\A#{Regexp.escape(directory)}/}
-          patterns[:verify_harness_edit] = patterns.fetch(:verify_harness_edit).merge(
-            regex: Regexp.union(patterns.fetch(:verify_harness_edit).fetch(:regex), configured)
-          )
+          directory = Hive::Verify::PathResolver.resolve(source_root: source_root, config: cfg).directory
+          if directory
+            configured = directory == "." ? /./ : %r{\A#{Regexp.escape(directory)}/}
+            patterns[:verify_harness_edit] = patterns.fetch(:verify_harness_edit).merge(
+              regex: Regexp.union(patterns.fetch(:verify_harness_edit).fetch(:regex), configured)
+            )
+          end
 
           overrides.each do |name, value|
             sym = name.to_sym

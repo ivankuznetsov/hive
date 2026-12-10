@@ -307,7 +307,7 @@ module Hive
       # Only verify init supplies this private file, from outside its disposable
       # checkout. Ordinary evidence collection requires the clean commit above.
       def verify_proposed_source!(root, sha, dirty)
-        require "hive/verify/setup_repository"
+        require "hive/verify/setup_manifest"
         path = File.expand_path(@self_proof_manifest)
         unless File.realpath(path) == path && !path.start_with?(root + "/")
           raise BootstrapError, "self-proof manifest must be outside the source checkout"
@@ -333,7 +333,7 @@ module Hive
         prefix = directory == "." ? "" : directory + "/"
         files.each do |relative, image|
           target = repo.path(relative)
-          allowed = if directory == ".hive/verify"
+          allowed = if Hive::Verify::SetupManifest::DEDICATED_DIRECTORIES.include?(directory)
             relative.start_with?(prefix)
           else
             relative == adapter || relative == prefix + "SKILL.md" ||

@@ -13,6 +13,8 @@ module Hive
     # label are the authority for every removal.
     class ContainerCustody
       LABEL = "hive.verify.run_id"
+      STANDALONE_LABEL = "verify.run_id"
+      LABELS = [ LABEL, STANDALONE_LABEL ].freeze
       KEYS = { "podman" => "CONTAINER_HOST", "docker" => "DOCKER_HOST" }.freeze
       MAX_RESOURCES = 256
       attr_reader :endpoint
@@ -126,7 +128,14 @@ module Hive
       end
 
       def listed(engine, run_id)
-        filters = JSON.generate("label" => [ "#{LABEL}=#{run_id}" ])
+        ids = LABELS.flat_map { |label| listed_for_label(engine, label, run_id) }.uniq
+        raise Hive::ConfigError, "could not list labelled #{engine} containers" if ids.size > MAX_RESOURCES
+
+        ids
+      end
+
+      def listed_for_label(engine, label, run_id)
+        filters = JSON.generate("label" => [ "#{label}=#{run_id}" ])
         query = URI.encode_www_form(all: 1, filters: filters, limit: MAX_RESOURCES + 1)
         code, body = request(engine, "GET", "/containers/json?#{query}")
         rows = code == 200 && JSON.parse(body)
@@ -146,7 +155,9 @@ module Hive
         return if code == 404
         raise Hive::ConfigError, "could not inspect verification container" unless code == 200
         data = JSON.parse(body)
-        unless data.dig("Config", "Labels", LABEL) == run_id
+        labels = data.dig("Config", "Labels")
+        present = labels.is_a?(Hash) ? LABELS.filter_map { |label| labels[label] if labels.key?(label) } : []
+        unless !present.empty? && present.all? { |value| value == run_id }
           raise AdapterDefectError, "declared container is missing its verification run label"
         end
         data

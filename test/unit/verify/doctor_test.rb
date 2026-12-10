@@ -62,6 +62,44 @@ class VerifyDoctorTest < Minitest::Test
     refute doctor.unconfigured?
   end
 
+  def test_auto_discovers_standalone_verify_and_fails_closed_when_both_exist
+    FileUtils.rm_rf(File.join(@root, ".hive"))
+    standalone_dir = File.join(@root, ".verify")
+    FileUtils.mkdir_p(File.join(standalone_dir, "features"))
+    File.write(File.join(standalone_dir, "SKILL.md"), "Drive the standalone CLI.")
+    File.write(File.join(standalone_dir, "features/README.md"), "[Demo](demo.md)")
+    File.write(File.join(standalone_dir, "features/demo.md"), "Run the CLI and read back state.")
+    standalone_info = { "schema" => "verify-adapter", "schema_version" => 1,
+                        "surfaces" => %w[cli], "capabilities" => %w[launch doctor cleanup restart fuzz] }
+    standalone_run = File.join(standalone_dir, "run")
+    File.write(standalone_run, "#!/bin/sh\nprintf '%s\\n' '#{JSON.generate(standalone_info)}'\n")
+    File.chmod(0o755, standalone_run)
+
+    refute doctor.unconfigured?
+    report = doctor.call
+    assert report.fetch("ok"), report.fetch("checks").inspect
+    assert_equal ".verify/run", report.fetch("path")
+    assert_equal %w[cli], report.fetch("surfaces")
+    assert_equal standalone_info.fetch("capabilities"), report.fetch("capabilities")
+
+    # Adding .hive/verify/run without explicit verify.path fails closed on ambiguity.
+    FileUtils.mkdir_p(File.join(@root, ".hive/verify"))
+    File.write(File.join(@root, ".hive/verify/run"), "#!/bin/sh\nexit 0\n")
+    File.chmod(0o755, File.join(@root, ".hive/verify/run"))
+    refute doctor.unconfigured?
+    ambiguous = doctor.call
+    refute ambiguous.fetch("ok")
+    assert_equal ".hive/verify/run, .verify/run", ambiguous.fetch("path")
+    adapter_check = ambiguous.fetch("checks").find { |row| row.fetch("name") == "adapter" }
+    refute adapter_check.fetch("ok")
+    assert_includes adapter_check.fetch("message"), "verify.path"
+
+    # Explicit verify.path disambiguates cleanly.
+    disambiguated = doctor({ "verify" => { "path" => ".verify/run" } }).call
+    assert disambiguated.fetch("ok"), disambiguated.fetch("checks").inspect
+    assert_equal ".verify/run", disambiguated.fetch("path")
+  end
+
   private
 
   def doctor(config = {})

@@ -281,9 +281,33 @@ class StagesArtifactsVerifyTest < Minitest::Test
     end
   end
 
+  def test_standalone_verify_end_to_end_ambiguity_and_explicit_disambiguation
+    with_fixture(adapter: {}, verify_dir: ".verify", schema_family: "verify") do
+      assert_stage(:complete, mode: "required")
+      %w[inference producer].each do |role|
+        assert_match(%r{<(user_supplied_[a-f0-9]+) content_type="project_verification">[^<]*fixture-readback[^<]*</\1>}m, @prompts.fetch(role))
+        refute_includes @prompts.fetch(role), "issued-value-private"
+      end
+    end
+
+    # When both .hive/verify/run and .verify/run exist without explicit verify.path,
+    # 7-artifacts fails closed as capability_blocked (even under auto mode).
+    with_fixture(adapter: {}, verify_dir: ".verify", schema_family: "verify") do
+      write_adapter(@task.worktree_path, {}, verify_dir: ".hive/verify", schema_family: "hive")
+      run!("git", "-C", @task.worktree_path, "add", ".hive/verify")
+      run!("git", "-C", @task.worktree_path, "commit", "-qm", "add second adapter")
+      assert_stage(:error, mode: "auto")
+      assert_equal "outcome_evidence_capability_blocked", marker.attrs["reason"]
+      assert_includes current.fetch("reviewer_reasons").join, "verify.path"
+
+      # Explicit verify.path disambiguates cleanly and completes.
+      assert_stage(:complete, mode: "required", config: { "verify" => { "mode" => "required", "path" => ".verify/run" } })
+    end
+  end
+
   private
 
-  def with_fixture(adapter: nil, inherited_guide_symlink: false)
+  def with_fixture(adapter: nil, inherited_guide_symlink: false, verify_dir: ".hive/verify", schema_family: "hive")
     @kind = "document"
     @queued_restart = false
     @verdict = "accepted"
@@ -307,7 +331,7 @@ class StagesArtifactsVerifyTest < Minitest::Test
           File.write(File.join(folder, "worktree.yml"), { "path" => source, "branch" => SLUG, "base_branch" => "master" }.to_yaml)
           @task = Hive::Task.new(folder)
           File.write(File.join(source, "README.md"), "Read the saved fixture outcome.\n")
-          write_adapter(source, adapter) if adapter
+          write_adapter(source, adapter, verify_dir: verify_dir, schema_family: schema_family) if adapter
           run!("git", "-C", source, "add", ".")
           run!("git", "-C", source, "commit", "-qm", "describe fixture outcome")
           with_stage_dependencies { yield }
@@ -335,8 +359,9 @@ class StagesArtifactsVerifyTest < Minitest::Test
     end
   end
 
-  def write_adapter(source, actions)
-    verify_dir = File.join(source, ".hive/verify")
+  def write_adapter(source, actions, verify_dir: ".hive/verify", schema_family: "hive")
+    schemas = Hive::Verify::Contract::SCHEMA_FAMILIES.fetch(schema_family)
+    verify_dir = File.join(source, verify_dir)
     FileUtils.mkdir_p(File.join(verify_dir, "features"))
     { "SKILL.md" => "fixture-readback", "features/README.md" => "fixture.md",
       "features/fixture.md" => "Observe the saved outcome." }.each do |name, value|
@@ -353,13 +378,13 @@ class StagesArtifactsVerifyTest < Minitest::Test
       case verb
       when "info"
         #{actions["info"]}
-        data.merge!(schema: "hive-verify-adapter", surfaces: ["cli"], capabilities: %w[launch doctor cleanup])
+        data.merge!(schema: #{schemas.fetch(:info).inspect}, surfaces: ["cli"], capabilities: %w[launch doctor cleanup])
       when "launch"
         #{actions["launch"]}
-        data.merge!(schema: "hive-verify-launch", surfaces: ["cli"], source_sha: sha, env: {"FIXTURE_VAR" => "issued-value-private"})
+        data.merge!(schema: #{schemas.fetch(:launch).inspect}, surfaces: ["cli"], source_sha: sha, env: {"FIXTURE_VAR" => "issued-value-private"})
       when "doctor"
         #{actions["doctor"]}
-        data.merge!(schema: "hive-verify-adapter-doctor", ok: true, source_sha: sha)
+        data.merge!(schema: #{schemas.fetch(:doctor).inspect}, ok: true, source_sha: sha)
       when "cleanup"
         #{actions["cleanup"]}
         exit

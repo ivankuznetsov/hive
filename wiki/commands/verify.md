@@ -1,14 +1,15 @@
 ---
 title: hive verify
 type: command
-source: lib/hive/commands/verify.rb, lib/hive/verify.rb, lib/hive/verify/{contract,custody,container_custody,doctor,opt_out,runner,setup,setup_author,setup_manifest,setup_proof,setup_publication,setup_repository,stub_detector,surface_detector}.rb, schemas/hive-verify-{adapter,launch,adapter-doctor,doctor}.v1.json, templates/verify_init_prompt.md.erb
+source: lib/hive/commands/verify.rb, lib/hive/verify.rb, lib/hive/verify/{contract,custody,container_custody,doctor,opt_out,path_resolver,runner,setup,setup_author,setup_manifest,setup_proof,setup_publication,setup_repository,stub_detector,surface_detector}.rb, schemas/hive-verify-{adapter,launch,adapter-doctor,doctor}.v1.json, templates/verify_init_prompt.md.erb
 created: 2026-12-05
-updated: 2026-12-05
+updated: 2026-12-09
 tags: [command, verify, artifacts, sandbox, custody, diagnostics]
 ---
 
 **TLDR**: `hive verify` owns project-level runtime verification setup and static
-contract diagnostics for the `.hive/verify/` v1 adapter contract.
+contract diagnostics for the `.hive/verify/` and standalone `.verify/` v1
+adapter contracts (`hive-verify-*` and `verify-*` schema families).
 `hive verify doctor` validates executable ownership/permissions, read-only
 `info --json` output against a starting-checkout baseline snapshot, required
 cold-agent docs (`SKILL.md`, `features/README.md`), detected surfaces, and a
@@ -37,35 +38,68 @@ hive verify init [PROJECT_PATH] [--agent NAME] [--force] [--commit] [--json]
 
 ## Behavior
 
-### Project verification contract (`.hive/verify/`)
+### Project verification contract (`.hive/verify/` and standalone `.verify/`)
 
 Projects adopt verification by shipping an owner-matched, non-symlink,
-non-world-writable regular executable at `verify.path` (default
-`.hive/verify/run`) alongside regular non-symlink cold-agent documentation
-(`SKILL.md`, `features/README.md`, and `features/<journey>.md`).
+non-world-writable regular executable at `verify.path` (auto-discovering
+`.hive/verify/run` or standalone `agent-verify` `.verify/run` when `verify.path`
+is not explicitly configured) alongside regular non-symlink cold-agent
+documentation (`SKILL.md`, `features/README.md`, and `features/<journey>.md`).
 
-- `info --json` (15s timeout): prints a `hive-verify-adapter` v1 document naming
-  `surfaces` (nonempty unique subset of `web`, `cli`, `api`, `worker`) and
-  `capabilities` (must contain `launch`, `doctor`, `cleanup`; additive
-  lowercase capability strings are accepted under `schema_version: 1`).
+#### Path resolution & auto-discovery (`Hive::Verify::PathResolver`)
+
+Every Hive command and stage (`hive init`, `hive doctor`, `hive verify doctor`,
+`hive verify init`, `3-plan`, `4-execute`, `6-review`, and `7-artifacts`) uses
+the same fail-closed path resolver:
+
+1. If `.hive-state/config.yml` explicitly sets `verify.path`, honor that exact
+   configured path without guessing.
+2. Otherwise, if `.hive/verify/run` exists and `.verify/run` does not, use
+   `.hive/verify/run`.
+3. Otherwise, if `.verify/run` exists and `.hive/verify/run` does not,
+   auto-discover `.verify/run`.
+4. Otherwise, if **both** `.hive/verify/run` and `.verify/run` exist, fail
+   closed with an ambiguity diagnostic directing the operator to set
+   `verify.path` explicitly in `.hive-state/config.yml`.
+5. Otherwise (neither exists), stay cleanly unconfigured (defaulting missing
+   path diagnostics to `.hive/verify/run`).
+
+#### Dual v1 schema acceptance (`hive-verify-*` and `verify-*`)
+
+`Hive::Verify::Contract` accepts both v1 schema families (`schema_version: 1`)
+with identical fields and constraints, while enforcing single-family consistency
+within a session (`info` -> `launch` -> `doctor`):
+
+- `info --json` (15s timeout): prints a `hive-verify-adapter` or
+  `verify-adapter` v1 document naming `surfaces` (nonempty unique subset of
+  `web`, `cli`, `api`, `worker`) and `capabilities` (must contain `launch`,
+  `doctor`, `cleanup`; additive lowercase capability strings such as `reset`,
+  `restart`, and `fuzz` are accepted under `schema_version: 1`).
 - `launch --data-dir <dir> [--port <port>]` (`verify.launch_timeout_sec`,
   default 120s): boots and seeds isolated state into `--data-dir` without
-  mutating the frozen source checkout and prints one `hive-verify-launch` v1
-  readiness receipt bound to exact `HEAD` `source_sha` (plus `port`, optional
-  loopback `base_url`, optional per-launch `instance_id`, optional `env`,
-  optional `writable_paths` strictly inside `--data-dir` and disjoint from the
-  reserved `<data_dir>/control/` namespace, and optional container `resources`).
-  External container workloads must be labelled with `hive.verify.run_id=<HIVE_VERIFY_RUN_ID>`
-  at creation time so pre-readiness teardown and reconciliation can reap them
-  even if `launch` times out before printing a receipt.
+  mutating the frozen source checkout and prints one `hive-verify-launch` or
+  `verify-launch` v1 readiness receipt bound to exact `HEAD` `source_sha` (plus
+  `port`, optional loopback `base_url`, optional per-launch `instance_id`,
+  optional `env`, optional `writable_paths` strictly inside `--data-dir` and
+  disjoint from the reserved `<data_dir>/control/` namespace, and optional
+  container `resources`). Hive sets both `HIVE_VERIFY_RUN_ID` and
+  `VERIFY_RUN_ID` in the adapter environment, and `Hive::Verify::ContainerCustody`
+  verifies and reaps containers labelled with `hive.verify.run_id=<run_id>` or
+  `verify.run_id=<run_id>` (failing closed if both labels are present and
+  disagree).
 - `doctor --data-dir <dir> [--port <port>] --json` (30s timeout): read-only
-  health check that emits `hive-verify-adapter-doctor` v1 JSON on both healthy
-  (`ok: true`, exit `0`) and unhealthy (`ok: false`, exit `1`) runs, proving
-  exact `HEAD` `source_sha`, owned port/instance identity, and seeded
-  preconditions.
+  health check that emits `hive-verify-adapter-doctor` or
+  `verify-adapter-doctor` v1 JSON on both healthy (`ok: true`, exit `0`) and
+  unhealthy (`ok: false`, exit `1`) runs, proving exact `HEAD` `source_sha`,
+  owned port/instance identity, and seeded preconditions when healthy.
 - `cleanup --data-dir <dir>` (30s timeout): stops only `launch`-owned resources
   and removes temp state strictly under `--data-dir` without touching proof
   artifacts outside `--data-dir`.
+- Optional `restart --data-dir <dir> [--port <port>]`: when `info.capabilities`
+  declares `"restart"`, `Hive::Verify::Runner#restart!` invokes the `restart`
+  verb (accepting either an updated launch receipt or empty stdout followed by
+  `doctor --json`); otherwise it re-invokes `launch` against the same
+  `--data-dir`.
 
 ### Same-user host execution boundary
 
@@ -113,13 +147,17 @@ Runs confined setup, isolated self-proof, and recoverable publication via
    unrelated staged files or unmerged entries in the live source index before
    authoring starts.
 2. Computes bounded write authority (`Hive::Verify::SetupManifest`): whole-directory
-   publication applies only to a dedicated verification directory such as
-   `.hive/verify/`. Custom root-level or shared-directory adapters (such as
-   `run` or `bin/run`) never use a shared-directory `features/*.md` glob; they
-   bind strictly to individually identified contract documents (`verify.path`,
-   previously recorded paths in `.hive-state/verify-manifest.json`, and newly
-   claimed contract docs absent from `HEAD`, the live worktree, and the live Git
-   index).
+   publication applies only to dedicated verification directories (`.hive/verify/`
+   and `.verify/`). When `verify.path` is not explicitly configured and a
+   standalone `.verify/run` already exists, `hive verify init` detects it and
+   fails closed with guidance rather than duplicating a second harness into
+   `.hive/verify/run` (set `verify.path: .verify/run` explicitly to manage
+   `.verify/` with `hive verify init`). Custom root-level or shared-directory
+   adapters (such as `run` or `bin/run`) never use a shared-directory
+   `features/*.md` glob; they bind strictly to individually identified contract
+   documents (`verify.path`, previously recorded paths in
+   `.hive-state/verify-manifest.json`, and newly claimed contract docs absent
+   from `HEAD`, the live worktree, and the live Git index).
 3. Authoring (`Hive::Verify::SetupAuthor`) runs the selected agent inside an
    independent-Git exact-commit checkout (zero shared `.git` common dir) with
    pre-launch Linux bubblewrap confinement exposing only read-only `/source`,
@@ -247,7 +285,7 @@ text or a partial JSON payload.
 
 ## Tests
 
-- `test/unit/verify/{contract,custody,doctor,opt_out,runner,setup_author,setup_manifest,setup_proof,setup_publication,surface_detector}_test.rb`
+- `test/unit/verify/{contract,custody,doctor,opt_out,path_resolver,runner,setup_author,setup_manifest,setup_proof,setup_publication,surface_detector}_test.rb`
 - `test/unit/commands/{verify_doctor,verify_init}_test.rb`
 - `test/unit/cli_usage_contracts_test.rb`, `test/unit/remote/command_policy_test.rb`, `test/unit/schema_files_test.rb`
 - `test/integration/hive_verify_vertical_proof_test.rb` (`bundle exec rake test:verify_vertical_proof`)

@@ -61,7 +61,7 @@ module Hive
             },
             verify_harness_edit: {
               detector: :regex, targets: :file_path, severity: :high,
-              regex: %r{\A\.hive/verify/},
+              regex: %r{\A(?:\.hive/verify|\.verify)/},
               description: "Changes the project verification adapter or its contract documents."
             },
             ci_workflow_edit: {

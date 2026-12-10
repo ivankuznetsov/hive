@@ -591,6 +591,31 @@ class HiveCommandsDoctorTest < Minitest::Test
     end
   end
 
+  def test_doctor_auto_discovers_standalone_verify_and_fails_closed_on_ambiguity
+    skip "Linux process custody required for info" unless RUBY_PLATFORM.include?("linux")
+    with_verification_project do |root, _|
+      info = { schema: "verify-adapter", schema_version: 1, surfaces: [ "cli" ], capabilities: %w[launch doctor cleanup] }
+      adapter = File.join(root, ".verify/run")
+      write_file(adapter, "#!/bin/sh\necho '#{JSON.generate(info)}'\n")
+      File.chmod(0o755, adapter)
+      write_file(File.join(root, ".verify/SKILL.md"), "Drive the standalone CLI.")
+      write_file(File.join(root, ".verify/features/README.md"), "[Demo](demo.md)")
+      write_file(File.join(root, ".verify/features/demo.md"), "Check output.")
+
+      code, rows = project_doctor(root)
+      assert_equal 0, code
+      assert_equal "present", rows.fetch("verify/contract").fetch("status")
+      assert_equal ".verify/run", rows.fetch("verify/contract").fetch("skill")
+
+      write_file(File.join(root, ".hive/verify/run"), "#!/bin/sh\nexit 0\n")
+      File.chmod(0o755, File.join(root, ".hive/verify/run"))
+      code, rows = project_doctor(root)
+      assert_equal 65, code
+      assert_equal "missing", rows.fetch("verify/contract").fetch("status")
+      assert_includes rows.fetch("verify/contract").fetch("message"), "verify.path"
+    end
+  end
+
   def qmd_executable(path, body = 'printf "qmd 2.1.0\\n"')
     write_file(path, "#!/bin/sh\n#{body}\n")
     File.chmod(0o755, path)

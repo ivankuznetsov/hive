@@ -8,6 +8,7 @@ module Hive
     # path in a shared tree has only the exact paths in the state manifest.
     class SetupManifest
       STATE_FILE = "verify-manifest.json".freeze
+      DEDICATED_DIRECTORIES = PathResolver::DEDICATED_DIRECTORIES
       attr_reader :adapter, :directory, :source_root, :state_root
 
       def initialize(source, state, adapter)
@@ -17,7 +18,7 @@ module Hive
         @adapter = adapter
         source.path(adapter)
         @directory = File.dirname(adapter)
-        @dedicated = directory == ".hive/verify"
+        @dedicated = DEDICATED_DIRECTORIES.include?(directory)
         @owned = []
         return if @dedicated
 

@@ -1435,6 +1435,32 @@ class InitTest < Minitest::Test
     end
   end
 
+  def test_init_auto_discovers_standalone_verify_and_warns_on_ambiguity
+    with_tmp_global_config do
+      with_tmp_git_repo do |dir|
+        FileUtils.mkdir_p([ File.join(dir, "bin"), File.join(dir, ".verify") ])
+        File.write(File.join(dir, "bin/app"), "#!/bin/sh")
+        File.chmod(0o755, File.join(dir, "bin/app"))
+        File.write(File.join(dir, ".verify/run"), "#!/bin/sh\nexit 0\n")
+        File.chmod(0o755, File.join(dir, ".verify/run"))
+
+        out, = capture_io { Hive::Commands::Init.new(dir).call }
+        refute_includes out, "hive verify init"
+
+        cfg = Hive::Config.load(dir)
+        assert_nil Hive::Config.explicit_verify_path(cfg)
+        assert_equal ".verify/run", Hive::Verify::PathResolver.resolve!(source_root: dir, config: cfg).path
+
+        FileUtils.mkdir_p(File.join(dir, ".hive/verify"))
+        File.write(File.join(dir, ".hive/verify/run"), "#!/bin/sh\nexit 0\n")
+        hint = Hive::Commands::Init.new(dir).send(:verification_hint)
+        assert_includes hint, ".hive/verify/run"
+        assert_includes hint, ".verify/run"
+        assert_includes hint, "verify.path"
+      end
+    end
+  end
+
   def test_init_json_suppresses_workflow_authoring_hints_for_non_coding_default
     with_registered_workflow(content_workflow) do
       with_tmp_global_config do

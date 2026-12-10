@@ -94,4 +94,18 @@ class VerifySetupManifestTest < Minitest::Test
       end
     end
   end
+
+  def test_treats_standalone_verify_directory_as_dedicated
+    with_tmp_git_repo do |root|
+      with_tmp_dir do |tmp|
+        source = Hive::Verify::SetupRepository.new(root)
+        state = source.independent_checkout(File.join(tmp, "state"), source.head)
+        manifest = Hive::Verify::SetupManifest.new(source, state, ".verify/run")
+        assert manifest.dedicated?
+        assert manifest.within?(".verify/run")
+        assert manifest.within?(".verify/helper.sh")
+        refute manifest.within?("README.md")
+      end
+    end
+  end
 end

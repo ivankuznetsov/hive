@@ -98,6 +98,11 @@ module Hive
         brainstorm_text = File.exist?(brainstorm_path) ? File.read(brainstorm_path) : ""
         profile = Hive::Stages::Base.stage_profile(cfg, "plan")
         skill = Hive::Config.stage_skill(cfg, "plan")
+        verify_dir = Hive::Verify::Policy.resolve(
+          config: cfg || {},
+          task_folder: task.folder,
+          source_root: source_checkout || task.project_root
+        ).directory!
         prompt = Hive::Stages::Base.render(
           "plan_prompt.md.erb",
           Hive::Stages::Base::TemplateBindings.new(
@@ -106,6 +111,7 @@ module Hive
             brainstorm_text: brainstorm_text,
             carried_decisions_text: carried_decisions_text(task),
             source_checkout: source_checkout,
+            verify_dir: verify_dir,
             user_supplied_tag: Hive::Stages::Base.user_supplied_tag,
             skill_invocation: Hive::Stages::Base.format_verified_skill_invocation(
               profile, skill, project_root: task.project_root

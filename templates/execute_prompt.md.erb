@@ -5,7 +5,9 @@ Task folder (--add-dir): <%= task_folder %>
 
 You implement the plan in the worktree and commit the changes. When the implementation is complete and committed, exit. The user will then `mv` this task folder into `.hive-state/stages/6-review/` to enter the autonomous review loop (CI-fix → multi-reviewer → auto-triage → fix → browser-test). 4-execute itself does NOT run a review pass.
 
-Create or extend the project-owned `.hive/verify/` adapter and journey in this PR when the plan or evidence rework requires it. Drive the affected user action and check its observable read-back.
+<% resolved_verify_dir = verify_dir.to_s.strip.empty? ? ".hive/verify" : verify_dir -%>
+<% verify_dir_prefix = resolved_verify_dir == "." ? "" : "#{resolved_verify_dir}/" -%>
+Create or extend the project-owned `<%= verify_dir_prefix.empty? ? "." : verify_dir_prefix %>` adapter and journey documents (`<%= verify_dir_prefix %>SKILL.md` and `<%= verify_dir_prefix %>features/*.md`) in this PR when the plan or evidence rework requires it. Drive the affected user action and check its observable read-back.
 
 ## Plan to implement
 

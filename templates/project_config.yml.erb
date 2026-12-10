@@ -230,10 +230,11 @@ proposals:
 #   effort: medium
 open_pr: {}
 # Coding tasks with runtime claims use this project-owned verification adapter.
+# Auto-discovers .hive/verify/run or standalone .verify/run unless path is set explicitly.
 # Use required to verify every coding task, or disabled for legacy capture.
 verify:
   mode: auto
-  path: .hive/verify/run
+  # path: .hive/verify/run
   launch_timeout_sec: 120
 artifacts:
   agent: claude

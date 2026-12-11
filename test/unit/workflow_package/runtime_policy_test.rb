@@ -1630,6 +1630,7 @@ class WorkflowPackageRuntimePolicyTest < Minitest::Test
       assert_includes extension, 'name: "evidence_write"'
       assert_includes extension, 'name: "evidence_terminal"'
       assert_includes extension, 'name: "evidence_browser"'
+      assert_includes extension, "fill-env <selector> <ENV_KEY>"
       assert_includes extension, 'name: "evidence_server"'
       assert_includes extension,
                       '["evidence", "browser", ...params.argv]'

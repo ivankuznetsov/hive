@@ -1,9 +1,9 @@
 ---
 title: 7-artifacts stage
 type: stage
-source: lib/hive/stages/artifacts.rb, lib/hive/artifacts/{capture_toolkit,capture_mailbox,capture_proxy,endpoint_bridge,project_command_sandbox}.rb, lib/hive/artifacts/outcome_evidence/{store,current_v1_schema,rework,proof,identity}.rb, lib/hive/verify/{contract,custody,container_custody,opt_out,path_resolver,runner}.rb
+source: lib/hive/stages/artifacts.rb, lib/hive/artifacts/{browser_gateway,capture_toolkit,capture_mailbox,capture_proxy,endpoint_bridge,project_command_sandbox}.rb, lib/hive/artifacts/outcome_evidence/{store,current_v1_schema,rework,proof,identity}.rb, lib/hive/verify/{contract,custody,container_custody,opt_out,path_resolver,runner}.rb
 created: 2026-05-22
-updated: 2026-12-09
+updated: 2026-12-11
 tags: [stage, artifacts, evidence, review, verify]
 ---
 
@@ -211,7 +211,15 @@ receive the raw daemon socket and do not discover or choose Firefox,
 Playwright, Puppeteer, QML, or ImageMagick. Stable interface state uses a
 screenshot; navigation, ordering, timing, and state transitions use temporal
 video. The gateway accepts only the issued origin, a closed interaction
-vocabulary, and basename PNG/WebM output. It stages media privately and
+vocabulary, `fill-env <selector> <ENV_KEY>` for controller-side secret fill from
+the active verification adapter's `env`, and basename PNG/WebM output. For
+`fill-env`, the controller validates exact arity, selector safety, and env-key
+syntax, resolves the value dynamically from live `verify_runner.env` (never from
+host `ENV`, and staying fresh after managed `restart`), sends
+`[["fill", selector, value]]` over private stdin to `agent-browser batch --bail`
+so leading-`-` or flag-shaped secret values are never parsed as CLI flags or
+exposed in process `argv`, and scrubs resolved secrets from browser stdout,
+stderr, and error messages across the session. It stages media privately and
 publishes it no-follow/exclusive into the writable attempt root.
 The controller stops an active recording after 25 seconds even if provider
 latency delays the producer's next turn, retaining that private result until a

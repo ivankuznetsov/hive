@@ -233,4 +233,271 @@ class ArtifactsBrowserGatewayTest < Minitest::Test
       gateway&.close
     end
   end
+
+  def test_fill_env_resolves_verify_env_via_stdin_batch_without_leaking_secrets
+    Dir.mktmpdir("hive-browser-gateway-fill-env") do |root|
+      calls = []
+      verify_env = {
+        "OWNER_PASSWORD" => +"-AbCdEf1234567890_-xyz",
+        "FLAG_PASSWORD" => "--headed",
+        "QUOTED_PASSWORD" => 'pw"with\\quote',
+        "OTHER_SECRET" => "ambient-secret-token",
+        "FLAG" => "1",
+        "HIVE_VERIFY_PROJECT" => "fixture-repo"
+      }
+      runner = lambda do |_environment, argv, stdin_data: nil|
+        calls << { argv: argv, stdin_data: stdin_data }
+        if argv.last(2) == %w[batch --bail]
+          command = JSON.parse(stdin_data).fetch(0)
+          value = command.fetch(2)
+          [
+            "filled #{value} #{JSON.generate(value)} ambient-secret-token\n",
+            "warn #{value} e1\n",
+            0
+          ]
+        elsif argv.last(3) == %w[get value @e5]
+          [ "-AbCdEf1234567890_-xyz\n", "", 0 ]
+        elsif argv.last(2) == %w[errors --json]
+          [ JSON.generate("success" => true, "data" => { "errors" => [ 'pw"with\\quote' ] }), "", 0 ]
+        else
+          [ "- link \"fixture-repo\" [ref=e1]\n", "", 0 ]
+        end
+      end
+      gateway = Hive::Artifacts::BrowserGateway.new(
+        environment: {}, argv_prefix: %w[agent-browser --session evidence],
+        writable_root: root, origin: "http://capture.invalid",
+        runner: runner, verify_env: verify_env
+      ).start!
+
+      # Mutating the original hash or value must not alter the gateway's snapshot.
+      verify_env["OWNER_PASSWORD"] << "-mutated"
+      verify_env["OWNER_PASSWORD"] = "tampered"
+
+      # Before fill-env, ordinary verify_env fixture metadata stays intact in snapshots.
+      snapshot = gateway.call(%w[snapshot -i])
+      assert snapshot.fetch("ok")
+      assert_includes snapshot.fetch("stdout"), "fixture-repo"
+
+      response = gateway.call(%w[fill-env @e5 OWNER_PASSWORD])
+      assert response.fetch("ok")
+      assert_equal 0, response.fetch("status")
+      assert_equal %w[agent-browser --session evidence batch --bail], calls.last.fetch(:argv)
+      refute_includes calls.last.fetch(:argv).join(" "), "-AbCdEf1234567890_-xyz"
+      assert_equal [ [ "fill", "@e5", "-AbCdEf1234567890_-xyz" ] ],
+                   JSON.parse(calls.last.fetch(:stdin_data))
+      refute_includes response.fetch("stdout"), "-AbCdEf1234567890_-xyz"
+      refute_includes response.fetch("stdout"), "ambient-secret-token"
+      refute_includes response.fetch("stderr"), "-AbCdEf1234567890_-xyz"
+      assert_includes response.fetch("stdout"), "[REDACTED]"
+      assert_includes response.fetch("stderr"), "e1"
+
+      flag_response = gateway.call(%w[fill-env #pw FLAG_PASSWORD])
+      assert flag_response.fetch("ok")
+      assert_equal [ [ "fill", "#pw", "--headed" ] ],
+                   JSON.parse(calls.last.fetch(:stdin_data))
+      refute_includes flag_response.fetch("stdout"), "--headed"
+
+      quoted_response = gateway.call(%w[fill-env #pw QUOTED_PASSWORD])
+      assert quoted_response.fetch("ok")
+      refute_includes quoted_response.fetch("stdout"), 'pw"with\\quote'
+      refute_includes quoted_response.fetch("stdout"), 'pw\"with\\\\quote'
+
+      # Previously filled secrets stay scrubbed on subsequent browser reads too.
+      readback = gateway.call(%w[get value @e5])
+      assert readback.fetch("ok")
+      assert_equal "[REDACTED]\n", readback.fetch("stdout")
+
+      errors = gateway.collect_page_errors!
+      assert_equal [ "[REDACTED]" ], errors
+
+      # GatewayError messages are scrubbed too.
+      failing_gateway = Hive::Artifacts::BrowserGateway.new(
+        environment: {}, argv_prefix: [ "agent-browser" ],
+        writable_root: root, origin: "http://capture.invalid",
+        verify_env: { "SECRET" => "top-secret-error-value" },
+        runner: ->(*, **) { raise Hive::Artifacts::BrowserGateway::GatewayError, "failed with top-secret-error-value" }
+      ).start!
+      failed = failing_gateway.call(%w[fill-env @e5 SECRET])
+      refute failed.fetch("ok")
+      assert_equal 64, failed.fetch("status")
+      refute_includes failed.fetch("stderr"), "top-secret-error-value"
+      assert_includes failed.fetch("stderr"), "[REDACTED]"
+    ensure
+      gateway&.close
+      failing_gateway&.close
+    end
+  end
+
+  def test_fill_env_fails_closed_on_invalid_arity_selector_key_host_env_or_bad_values
+    Dir.mktmpdir("hive-browser-gateway-fill-env-invalid") do |root|
+      calls = []
+      verify_env = {
+        "OWNER_PASSWORD" => "super-secret-value",
+        "EMPTY_KEY" => "",
+        "NUL_KEY" => "bad\0secret",
+        "HUGE_KEY" => "s" * (Hive::Artifacts::BrowserGateway::MAX_ARGUMENT_BYTES + 1)
+      }
+      gateway = Hive::Artifacts::BrowserGateway.new(
+        environment: {}, argv_prefix: [ "agent-browser" ],
+        writable_root: root, origin: "http://capture.invalid",
+        verify_env: verify_env,
+        runner: ->(_environment, argv, stdin_data: nil) {
+          calls << [ argv, stdin_data ]
+          [ "", "", 0 ]
+        }
+      ).start!
+
+      # PATH is present in host ENV but absent from verify_env; fill-env must never read host ENV.
+      refute_empty ENV["PATH"].to_s
+
+      [
+        [ "fill-env" ],
+        [ "fill-env", "@e5" ],
+        [ "fill-env", "@e5", "OWNER_PASSWORD", "extra" ],
+        [ "fill-env", "--headed", "OWNER_PASSWORD" ],
+        [ "fill-env", "-i", "OWNER_PASSWORD" ],
+        [ "fill-env", "@e5", "--json" ],
+        [ "fill-env", "@e5", "-v" ],
+        [ "fill-env", "@e5", "$OWNER_PASSWORD" ],
+        [ "fill-env", "@e5", "1BAD" ],
+        [ "fill-env", "@e5", "OWNER_PASSWORD=1" ],
+        [ "fill-env", "@e5", "PATH" ],
+        [ "fill-env", "@e5", "UNKNOWN_KEY" ],
+        [ "fill-env", "@e5", "EMPTY_KEY" ],
+        [ "fill-env", "@e5", "NUL_KEY" ],
+        [ "fill-env", "@e5", "HUGE_KEY" ]
+      ].each do |argv|
+        response = gateway.call(argv)
+        refute response.fetch("ok"), argv.inspect
+        assert_equal 64, response.fetch("status"), argv.inspect
+        refute_includes response.fetch("stderr"), "super-secret-value"
+        refute_includes response.fetch("stderr"), "bad\0secret"
+        refute_includes response.fetch("stderr"), "ssssss"
+      end
+
+      assert_empty calls
+    ensure
+      gateway&.close
+    end
+  end
+
+  def test_fill_env_reads_fresh_credentials_from_dynamic_verify_env_callable
+    Dir.mktmpdir("hive-browser-gateway-fill-env-dynamic") do |root|
+      current_env = { "PASSWORD" => "initial-secret-1" }
+      filled = []
+      runner = lambda do |_environment, argv, stdin_data: nil|
+        if argv.last(2) == %w[batch --bail]
+          filled << JSON.parse(stdin_data)
+          [ "✓ Done\n", "", 0 ]
+        else
+          [ "leaked initial-secret-1 and -rotated-secret-2\n", "", 0 ]
+        end
+      end
+      gateway = Hive::Artifacts::BrowserGateway.new(
+        environment: {}, argv_prefix: [ "agent-browser" ],
+        writable_root: root, origin: "http://capture.invalid",
+        runner: runner, verify_env: -> { current_env }
+      ).start!
+
+      assert gateway.call(%w[fill-env @e5 PASSWORD]).fetch("ok")
+      current_env = { "PASSWORD" => "-rotated-secret-2" }
+      assert gateway.call(%w[fill-env @e5 PASSWORD]).fetch("ok")
+
+      assert_equal [
+        [ [ "fill", "@e5", "initial-secret-1" ] ],
+        [ [ "fill", "@e5", "-rotated-secret-2" ] ]
+      ], filled
+
+      readback = gateway.call(%w[get value @e5])
+      assert readback.fetch("ok")
+      assert_equal "leaked [REDACTED] and [REDACTED]\n", readback.fetch("stdout")
+    ensure
+      gateway&.close
+    end
+  end
+
+  def test_native_run_command_streams_fill_env_stdin_and_cleans_up_private_file
+    Dir.mktmpdir("hive-browser-gateway-fill-env-native") do |root|
+      capture_path = File.join(root, "captured.json")
+      script = <<~RUBY
+        require "json"
+        payload = { "argv" => ARGV, "stdin" => $stdin.read }
+        File.write(#{capture_path.inspect}, JSON.generate(payload))
+        puts "echoed -native-secret-pw"
+      RUBY
+      gateway = Hive::Artifacts::BrowserGateway.new(
+        environment: {},
+        argv_prefix: [ RbConfig.ruby, "-e", script ],
+        writable_root: root,
+        origin: "http://capture.invalid",
+        verify_env: { "OWNER_PASSWORD" => "-native-secret-pw" }
+      ).start!
+
+      response = gateway.call(%w[fill-env @e5 OWNER_PASSWORD])
+      assert response.fetch("ok")
+      assert_equal "echoed [REDACTED]\n", response.fetch("stdout")
+
+      captured = JSON.parse(File.read(capture_path))
+      assert_equal %w[batch --bail], captured.fetch("argv")
+      assert_equal [ [ "fill", "@e5", "-native-secret-pw" ] ],
+                   JSON.parse(captured.fetch("stdin"))
+
+      private_root = gateway.instance_variable_get(:@private_root)
+      assert_empty Dir.children(private_root)
+    ensure
+      gateway&.close
+    end
+  end
+
+  def test_collect_page_errors_parses_envelope_before_scrubbing_hash_and_string_entries
+    Dir.mktmpdir("hive-browser-gateway-page-errors-scrub") do |root|
+      page_errors = []
+      runner = lambda do |_environment, argv, stdin_data: nil|
+        if argv.last(2) == %w[batch --bail]
+          [ "✓ Done\n", "", 0 ]
+        elsif argv.last(2) == %w[errors --json]
+          [ JSON.generate("success" => true, "data" => { "errors" => page_errors }), "", 0 ]
+        else
+          [ "", "", 0 ]
+        end
+      end
+      gateway = Hive::Artifacts::BrowserGateway.new(
+        environment: {}, argv_prefix: [ "agent-browser" ],
+        writable_root: root, origin: "http://capture.invalid",
+        runner: runner,
+        verify_env: {
+          "BOOL_VAL" => "true",
+          "DATA_VAL" => "data",
+          "SECRET_PW" => "-AbC_secret_123"
+        }
+      ).start!
+
+      assert gateway.call(%w[fill-env #flag BOOL_VAL]).fetch("ok")
+      assert gateway.call(%w[fill-env #data DATA_VAL]).fetch("ok")
+      assert gateway.call(%w[fill-env #pw SECRET_PW]).fetch("ok")
+
+      # Filled values matching JSON envelope tokens ("true", "data") must not corrupt JSON.parse.
+      assert_equal [], gateway.collect_page_errors!
+
+      # Both Hash ({"message" => ...}) and String error entries are recursively scrubbed.
+      page_errors = [
+        { "message" => "boom -AbC_secret_123 on data", "timestamp" => 12345, "nested" => [ "-AbC_secret_123" ] },
+        "raw -AbC_secret_123 true"
+      ]
+      assert_equal [
+        { "message" => "boom [REDACTED] on [REDACTED]", "timestamp" => 12345, "nested" => [ "[REDACTED]" ] },
+        "raw [REDACTED] [REDACTED]"
+      ], gateway.collect_page_errors!
+
+      # Execution errors from collect_page_errors! still normalize to Hive::ConfigError.
+      failing = Hive::Artifacts::BrowserGateway.new(
+        environment: {}, argv_prefix: [ "agent-browser" ],
+        writable_root: root, origin: "http://capture.invalid",
+        runner: ->(*) { raise RuntimeError, "daemon crashed" }
+      )
+      assert_raises(Hive::ConfigError) { failing.collect_page_errors! }
+    ensure
+      gateway&.close
+    end
+  end
 end

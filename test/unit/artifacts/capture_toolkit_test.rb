@@ -322,6 +322,7 @@ class ArtifactsCaptureToolkitTest < Minitest::Test
       assert toolkit.send(:handle_capture_request, "operation" => "restart").fetch("ok")
       assert_equal "cli", receipt.dig("web", "interface")
       assert_equal "browser", receipt.dig("web", "argv_prefix").last
+      assert_includes receipt.dig("web", "commands"), "fill-env <selector> <ENV_KEY>"
       browser_environment = browser_closes.first.first
       assert_match(%r{\A#{Regexp.escape(Dir.tmpdir)}/hive-browser-state-}, browser_environment.fetch("HOME"))
       refute browser_environment.fetch("HOME").start_with?(File.join(root, "work"))
@@ -332,6 +333,95 @@ class ArtifactsCaptureToolkitTest < Minitest::Test
       assert_equal 2, browser_closes.length
       assert_equal "open", browser_closes.first.last[-2]
       assert_equal "close", browser_closes.last.last.last
+    end
+  end
+
+  def test_browser_gateway_uses_live_verify_runner_env_across_restart_and_advertises_fill_env
+    Dir.mktmpdir("hive-capture-toolkit-fill-env") do |root|
+      entry = FakeBrowser.new(
+        cache_root: "/managed/capture-cache",
+        agent_browser_cli: "/managed/agent-browser",
+        browser_executable: "/managed/browsers/chrome", agent_browser_version: "0.34.0",
+        browsers_path: "/managed/browsers", skills_path: "/managed/skills",
+        cache_key: "b" * 64
+      )
+      bundle = Object.new
+      bundle.define_singleton_method(:ensure!) { entry }
+      tools = %w[ffmpeg ffprobe tesseract env].to_h { |name| [ name, "/usr/bin/#{name}" ] }
+      current_env = { "OWNER_PASSWORD" => "-first-secret-pw" }
+      runner = Object.new
+      runner.define_singleton_method(:launch!) { true }
+      runner.define_singleton_method(:doctor!) { true }
+      runner.define_singleton_method(:restart!) { current_env = { "OWNER_PASSWORD" => "--second-secret-pw" } }
+      runner.define_singleton_method(:info) { { "surfaces" => %w[web] } }
+      runner.define_singleton_method(:receipt) { { "env" => current_env } }
+      runner.define_singleton_method(:env) { current_env }
+      runner.define_singleton_method(:allocated_port) { 45_680 }
+      runner.define_singleton_method(:launch_timeout_sec) { 120 }
+      runner.define_singleton_method(:cleanup!) { |**| true }
+      toolkit = Hive::Artifacts::CaptureToolkit.new(
+        browser_bundle: bundle, tool_resolver: ->(name) { tools[name] },
+        runtime_resolver: method(:fake_codex_runtime),
+        browser_command_runner: ->(*_args) { }
+      )
+
+      receipt = toolkit.prepare!(
+        kinds: [ "screenshot" ], task_root: root, source_root: root,
+        source_sha: "a" * 40, writable_root: File.join(root, "work"),
+        verify_runner: runner
+      )
+      assert_includes receipt.dig("web", "commands"), "fill-env <selector> <ENV_KEY>"
+      refute_includes receipt.to_json, "-first-secret-pw"
+
+      dispatched = []
+      gateway = toolkit.instance_variable_get(:@browser_gateway)
+      gateway.instance_variable_set(:@runner, lambda do |_environment, argv, stdin_data: nil|
+        dispatched << { argv: argv, stdin_data: stdin_data }
+        [ "✓ Done #{stdin_data}\n", "", 0 ]
+      end)
+
+      first = toolkit.send(
+        :handle_capture_request,
+        "operation" => "browser", "argv" => %w[fill-env @e5 OWNER_PASSWORD]
+      )
+      assert first.fetch("ok")
+      refute_includes first.fetch("stdout"), "-first-secret-pw"
+
+      assert toolkit.send(:handle_capture_request, "operation" => "restart").fetch("ok")
+
+      second = toolkit.send(
+        :handle_capture_request,
+        "operation" => "browser", "argv" => %w[fill-env @e5 OWNER_PASSWORD]
+      )
+      assert second.fetch("ok")
+      refute_includes second.fetch("stdout"), "--second-secret-pw"
+      assert_equal [
+        [ [ "fill", "@e5", "-first-secret-pw" ] ],
+        [ [ "fill", "@e5", "--second-secret-pw" ] ]
+      ], dispatched.map { |call| JSON.parse(call.fetch(:stdin_data)) }
+
+      toolkit.close
+
+      # Without a verify_runner, fill-env fails closed.
+      toolkit.prepare!(
+        kinds: [ "screenshot" ], task_root: root, source_root: root,
+        source_sha: "a" * 40, writable_root: File.join(root, "work")
+      )
+      unavailable = toolkit.send(
+        :handle_capture_request,
+        "operation" => "browser", "argv" => %w[fill-env @e5 OWNER_PASSWORD]
+      )
+      refute unavailable.fetch("ok")
+      assert_equal 64, unavailable.fetch("status")
+      assert_match(/not available in verification environment/, unavailable.fetch("stderr"))
+
+      prompt_template = File.read(
+        File.expand_path("../../../templates/artifacts_producer_prompt.md.erb", __dir__)
+      )
+      assert_includes prompt_template, "fill-env <selector> <ENV_KEY>"
+      assert_includes prompt_template, "env_keys"
+    ensure
+      toolkit&.close
     end
   end
 

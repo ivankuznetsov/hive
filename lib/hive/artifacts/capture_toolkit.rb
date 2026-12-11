@@ -180,7 +180,8 @@ module Hive
             environment: browser_environment, argv_prefix: browser_argv,
             writable_root: writable_root, origin: @capture_proxy.origin,
             on_publish: method(:record_capture!),
-            ffprobe_path: media.fetch("ffprobe")
+            ffprobe_path: media.fetch("ffprobe"),
+            verify_env: -> { @verify_runner&.env || {} }
           ).start!
           @browser_command_runner.call(
             browser_environment, browser_argv + [ "open", @capture_proxy.origin ]
@@ -426,6 +427,7 @@ module Hive
           "commands" => [
             "open <issued-origin-url>", "snapshot [-i|-c]",
             "click/fill/type/select/wait/get/is/find",
+            "fill-env <selector> <ENV_KEY>",
             "screenshot <name>.png [--full|--annotate]",
             "record start <name>.webm", "record stop within 30 seconds"
           ],

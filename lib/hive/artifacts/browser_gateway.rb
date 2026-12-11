@@ -72,7 +72,7 @@ module Hive
       end
 
       def close
-        cancel_recording_deadline!
+        clear_pending_record!
         remove_owned_root(@private_root)
         true
       rescue SystemCallError
@@ -90,6 +90,7 @@ module Hive
         else
           stdout, stderr, status = execute(argv)
         end
+        note_action_after_auto_stop! unless argv.first == "record"
         {
           "ok" => status.zero?, "status" => status,
           "stdout" => bounded(scrub_output(stdout, verify_env: verify_env)),
@@ -180,20 +181,37 @@ module Hive
         action = argv[1]
         if action == "stop"
           raise GatewayError, "browser record stop takes no arguments" unless argv.length == 2
-          raise GatewayError, "browser recording is not active" unless @pending_record
+          unless @recording_mutex.synchronize { @pending_record }
+            raise GatewayError, "browser recording is not active"
+          end
           return argv
         end
         unless action == "start" && argv.length.between?(3, 4)
           raise GatewayError, "browser record requires start NAME.webm [URL] or stop"
         end
-        raise GatewayError, "browser recording is already active" if @pending_record
 
         name = safe_media_name!(argv.fetch(2), extension: ".webm")
         validate_url!(argv.fetch(3)) if argv[3]
-        @pending_record = {
-          private: private_media_path(name), public: public_media_path(name)
-        }
-        [ "record", "start", @pending_record.fetch(:private), *argv.drop(3) ]
+        abandoned_private = nil
+        private_path = nil
+        @recording_mutex.synchronize do
+          if @pending_record
+            raise GatewayError, "browser recording is already active" unless @pending_record[:auto_stopped]
+
+            cancel_recording_deadline_locked!
+            abandoned_private = @pending_record[:private]
+          end
+          private_path = private_media_path(name)
+          @pending_record = {
+            name: name,
+            private: private_path,
+            public: public_media_path(name),
+            auto_stopped: false,
+            actions_after_auto_stop: 0
+          }
+        end
+        remove_private_file(abandoned_private) if abandoned_private
+        [ "record", "start", private_path, *argv.drop(3) ]
       end
 
       def validate_fill_env!(argv)
@@ -311,7 +329,7 @@ module Hive
         media = if argv.first == "screenshot"
           { private: argv.fetch(1), public: public_media_path(File.basename(argv.fetch(1)).sub(/\A[0-9a-f]{24}-/, "")) }
         elsif argv == %w[record stop]
-          @pending_record
+          @recording_mutex.synchronize { @pending_record }
         end
         stdout, stderr, status = if argv == %w[record stop]
           stop_recording
@@ -356,7 +374,10 @@ module Hive
               next unless @pending_record.equal?(expected)
 
               result = @runner.call(@environment, @argv_prefix + %w[record stop])
-              expected[:stopped_result] = result if Integer(result.fetch(2)).zero?
+              if Integer(result.fetch(2)).zero?
+                expected[:stopped_result] = result
+                expected[:auto_stopped] = true
+              end
             rescue StandardError
               # A failed deadline stop remains retryable by the producer's
               # explicit stop call; the ordinary command boundary reports it.
@@ -371,9 +392,39 @@ module Hive
       def stop_recording
         @recording_mutex.synchronize do
           cancel_recording_deadline_locked!
-          @pending_record&.delete(:stopped_result) ||
+          recording = @pending_record
+          if recording&.key?(:stopped_result)
+            stdout, stderr, status = recording.delete(:stopped_result)
+            stdout = append_auto_stop_notice(
+              stdout,
+              name: recording.fetch(:name),
+              missed: recording.fetch(:actions_after_auto_stop)
+            )
+            [ stdout, stderr, status ]
+          else
             @runner.call(@environment, @argv_prefix + %w[record stop])
+          end
         end
+      end
+
+      def note_action_after_auto_stop!
+        @recording_mutex.synchronize do
+          return unless @pending_record&.fetch(:auto_stopped, false)
+
+          @pending_record[:actions_after_auto_stop] += 1
+        end
+      end
+
+      def append_auto_stop_notice(stdout, name:, missed:)
+        notice = if missed.positive?
+          "WARNING: recording auto-stopped at the #{AUTO_STOP_VIDEO_SECONDS}s deadline " \
+            "before record stop; #{missed} subsequent browser command(s) were NOT captured " \
+            "in #{name} — retake a tighter or chained clip under a new filename."
+        else
+          "Note: recording auto-stopped at the #{AUTO_STOP_VIDEO_SECONDS}s deadline " \
+            "before record stop (0 subsequent browser commands missed)."
+        end
+        "#{[ stdout.to_s.chomp, notice ].reject(&:empty?).join("\n")}\n"
       end
 
       def clear_pending_record!
@@ -381,10 +432,6 @@ module Hive
           cancel_recording_deadline_locked!
           @pending_record = nil
         end
-      end
-
-      def cancel_recording_deadline!
-        @recording_mutex.synchronize { cancel_recording_deadline_locked! }
       end
 
       def cancel_recording_deadline_locked!
@@ -469,11 +516,13 @@ module Hive
         FileUtils.rm_f(destination) if destination_created
         raise
       ensure
-        begin
-          File.unlink(source) if source && File.file?(source) && !File.symlink?(source)
-        rescue Errno::ENOENT
-          nil
-        end
+        remove_private_file(source)
+      end
+
+      def remove_private_file(path)
+        File.unlink(path) if path && File.file?(path) && !File.symlink?(path)
+      rescue Errno::ENOENT
+        nil
       end
 
       def run_command(environment, argv, stdin_data: nil)

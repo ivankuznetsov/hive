@@ -82,6 +82,19 @@ listed in `env_keys` (such as a seeded fixture password), call
 controller-side rather than typing literal `$VAR` or exposing private values.
 Use safe basename-only media names;
 Hive returns the published task-relative attempt path.
+Every browser recording has a 25-second wall-clock auto-stop (to stay within
+the 30-second video limit). Prepare page state and selectors before
+`record start`, and avoid multi-turn LLM latency, extra reads, or unnecessary
+waits inside an open recording. When using the CLI interface, chain tight
+`<web.argv_prefix> record start NAME.webm && <web.argv_prefix> <actions> && <web.argv_prefix> record stop`
+sequences in one shell invocation. If a multi-state `video` claim would exceed
+25 seconds, split it into multiple short focused `video` recordings (each
+under 25 seconds and matching the claim's required `video` proof kind—do not
+attach `screenshot` entries to a `video` claim; screenshots only establish
+`screenshot` claims). Always inspect `record stop` output: if it warns that
+recording auto-stopped at the 25s deadline and subsequent browser commands were
+not captured, retake a tighter or chained clip under a new basename rather than
+submitting the truncated video.
 Re-snapshot after navigation or dynamic changes. Use the fewest truthful
 artifacts: one representation may establish multiple related claims with the
 same proof kind. Use one stable screenshot for a stable state and temporal
@@ -154,8 +167,18 @@ Every `representations[].path` is relative to the task folder, not the current
 working directory, and must begin
 with the required prefix above. On a recapture, return replacements only for
 claim IDs in the revision guidance. A bounded attempt may improve any nonempty
-subset; the controller preserves the last evidence for unaddressed claims and
-reassembles the full package. Do not wrap JSON in Markdown and do not write a
+subset; the controller automatically preserves the prior retained evidence for
+unaddressed claims (both accepted claims and any revised claims you omit) and
+reassembles the full package. However, for every revised claim ID you include
+in `evidence`, Hive replaces ALL prior evidence entries for that claim ID (it
+does not append): return the complete evidence set covering every required
+aspect of each revised claim you return. Every returned `representations[].path`
+must be newly produced under `<%= writable_relative_root %>/`—do not cite prior
+retained paths from `prior_evidence_json`, because the controller rejects paths
+outside this attempt's writable root and requires current-attempt controller
+capture receipts for `screenshot`, `video`, and `terminal` media (for `document`
+proofs, write fresh distinct `original` and `review` files under
+`<%= writable_relative_root %>/`). Do not wrap JSON in Markdown and do not write a
 Hive terminal marker. When the managed browser publishes one PNG or WebM that
 is both the immutable original and the reviewer-visible representation, use
 that same controller-issued path for both roles; Hive creates distinct retained

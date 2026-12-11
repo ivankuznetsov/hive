@@ -226,6 +226,13 @@ class LlmWikiPostCommitRefreshTest < Minitest::Test
     git(@wt, "add proposals/v1/records/candidate.json")
     git(@wt, "commit -qm 'hive: record proposal ancestor'")
     ancestor = git(@wt, "rev-parse HEAD")
+    128.times do |index|
+      break if ancestor >= "8"
+
+      git(@wt, "commit --amend -qm 'hive: record proposal ancestor #{index}'")
+      ancestor = git(@wt, "rev-parse HEAD")
+    end
+    assert_operator ancestor, :>=, "8"
     descendant = nil
     128.times do |index|
       git(@wt, "commit --allow-empty -qm 'test: find descendant #{index}'")
@@ -278,6 +285,13 @@ class LlmWikiPostCommitRefreshTest < Minitest::Test
     git(@wt, "add proposals/v1/records/candidate.json")
     git(@wt, "commit -qm 'hive: record proposal before ordinary work'")
     proposal_sha = git(@wt, "rev-parse HEAD")
+    128.times do |index|
+      break if proposal_sha < "8"
+
+      git(@wt, "commit --amend -qm 'hive: record proposal before ordinary work #{index}'")
+      proposal_sha = git(@wt, "rev-parse HEAD")
+    end
+    assert_operator proposal_sha, :<, "8"
     File.write(File.join(@wt, "bin", "tool.sh"), "echo ordinary\n")
     git(@wt, "add bin/tool.sh")
     git(@wt, "commit -qm 'feat: queue ordinary wiki work'")
@@ -285,7 +299,7 @@ class LlmWikiPostCommitRefreshTest < Minitest::Test
     128.times do |index|
       break if ordinary_sha > proposal_sha
 
-      git(@wt, "commit --allow-empty -qm 'test: order ordinary source #{index}'")
+      git(@wt, "commit --amend -qm 'feat: queue ordinary wiki work #{index}'")
       ordinary_sha = git(@wt, "rev-parse HEAD")
     end
     assert_operator ordinary_sha, :>, proposal_sha

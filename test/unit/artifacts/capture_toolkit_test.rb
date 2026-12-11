@@ -1,3 +1,4 @@
+require "open3"
 require "test_helper"
 require "hive/artifacts/capture_toolkit"
 require "hive/agent_support/pi"
@@ -197,6 +198,7 @@ class ArtifactsCaptureToolkitTest < Minitest::Test
     assert_includes filesystem_policy, "/managed/codex-runtime"
     assert_includes filesystem_policy, "/opt/hive/bin/hive"
     assert_includes filesystem_policy, "/opt/hive/lib"
+    refute_includes filesystem_policy, "/opt/hive/components/agent-cli-runtime/lib"
     assert_includes filesystem_policy, RbConfig.ruby
     assert_includes filesystem_policy, RbConfig::CONFIG.fetch("bindir")
     assert_includes filesystem_policy, RbConfig::CONFIG.fetch("libdir")
@@ -459,6 +461,154 @@ class ArtifactsCaptureToolkitTest < Minitest::Test
       )
     ensure
       toolkit&.close
+    end
+  end
+
+  def test_hive_runtime_paths_admits_monorepo_agent_cli_runtime_when_present_and_omits_when_absent
+    Dir.mktmpdir("hive-capture-toolkit-runtime-paths") do |root|
+      hive_root = File.join(root, "hive-checkout")
+      hive_executable = File.join(hive_root, "bin", "hive")
+      hive_lib = File.join(hive_root, "lib")
+      agent_runtime_lib = File.join(hive_root, "components", "agent-cli-runtime", "lib")
+      agent_runtime_entry = File.join(agent_runtime_lib, "agent_cli_runtime.rb")
+      FileUtils.mkdir_p([ File.dirname(hive_executable), hive_lib, agent_runtime_lib ])
+      File.write(hive_executable, "#!/usr/bin/env ruby\n")
+      File.write(agent_runtime_entry, "module AgentCliRuntime; end\n")
+
+      source = File.join(root, "source")
+      work = File.join(root, "work")
+      FileUtils.mkdir_p(source)
+
+      toolkit = Hive::Artifacts::CaptureToolkit.new(
+        hive_executable: hive_executable,
+        runtime_resolver: method(:fake_codex_runtime)
+      )
+      assert_includes toolkit.send(:hive_runtime_paths), agent_runtime_lib
+
+      toolkit.prepare!(
+        kinds: [ "terminal" ], task_root: root, source_root: source,
+        source_sha: "a" * 40, writable_root: work
+      )
+      filesystem_policy = toolkit.producer_permission_arguments.find { |value| value.include?("filesystem=") }
+      assert_includes filesystem_policy, agent_runtime_lib
+      toolkit.close
+
+      # Removing agent_cli_runtime.rb (even while the empty directory remains)
+      # mirrors bin/hive's load-path check and omits the directory from mounts.
+      File.unlink(agent_runtime_entry)
+      refute_includes toolkit.send(:hive_runtime_paths), agent_runtime_lib
+
+      # Removing the components tree entirely (packaged gem layout) also omits cleanly.
+      FileUtils.rm_rf(File.join(hive_root, "components"))
+      refute_includes toolkit.send(:hive_runtime_paths), agent_runtime_lib
+
+      toolkit.prepare!(
+        kinds: [ "terminal" ], task_root: root, source_root: source,
+        source_sha: "a" * 40, writable_root: work
+      )
+      filesystem_policy = toolkit.producer_permission_arguments.find { |value| value.include?("filesystem=") }
+      refute_includes filesystem_policy, agent_runtime_lib
+    ensure
+      toolkit&.close
+    end
+  end
+
+  def test_sandboxed_hive_evidence_loads_monorepo_agent_cli_runtime_instead_of_stale_gem
+    bwrap = Hive::InvokedBinary.which("bwrap")
+    skip "bubblewrap namespaces unavailable" unless bwrap && system(
+      bwrap, "--unshare-all", "--ro-bind", "/", "/", "--", "/usr/bin/true",
+      out: File::NULL, err: File::NULL
+    )
+
+    repo_root = File.expand_path("../../..", __dir__)
+    hive_executable = File.join(repo_root, "bin", "hive")
+    monorepo_runtime_lib = File.join(repo_root, "components", "agent-cli-runtime", "lib")
+    skip "monorepo agent-cli-runtime component unavailable" unless
+      File.file?(File.join(monorepo_runtime_lib, "agent_cli_runtime.rb"))
+
+    Dir.mktmpdir("hive-capture-toolkit-bwrap-evidence") do |root|
+      stale_gem_home = File.join(root, "stale-gems")
+      stale_gem_lib = File.join(stale_gem_home, "gems", "agent-cli-runtime-99.0.0", "lib")
+      stale_spec_dir = File.join(stale_gem_home, "specifications")
+      FileUtils.mkdir_p([ stale_gem_lib, stale_spec_dir ])
+      File.write(
+        File.join(stale_gem_lib, "agent_cli_runtime.rb"),
+        "raise 'stale global agent-cli-runtime gem loaded'\n"
+      )
+      File.write(
+        File.join(stale_spec_dir, "agent-cli-runtime-99.0.0.gemspec"),
+        <<~RUBY
+          Gem::Specification.new do |s|
+            s.name = "agent-cli-runtime"
+            s.version = "99.0.0"
+            s.summary = "stale fixture"
+            s.authors = ["test"]
+            s.require_paths = ["lib"]
+          end
+        RUBY
+      )
+
+      mailbox = Hive::Artifacts::CaptureMailbox.new(handler: lambda do |request|
+        {
+          "ok" => true, "status" => 0,
+          "stdout" => "sandbox-browser-ok:#{request.fetch('operation')}\n",
+          "stderr" => ""
+        }
+      end).start!
+      toolkit = Hive::Artifacts::CaptureToolkit.new(hive_executable: hive_executable)
+      runtime_paths = toolkit.send(:hive_runtime_paths)
+      assert_includes runtime_paths, monorepo_runtime_lib
+
+      run_sandboxed = lambda do |mounted_paths|
+        ro_mounts = (mounted_paths + [ stale_gem_home ]).uniq.select do |path|
+          File.exist?(path) && path != "/usr" && !path.start_with?("/usr/")
+        end.sort_by { |path| [ path.count(File::SEPARATOR), path ] }
+        parents = Hive::WorkflowPackage::RuntimePolicy.sandbox_parent_dirs(
+          ro_mounts + [ mailbox.root ], excluded: %w[/tmp /usr /etc /proc /dev]
+        )
+        argv = [
+          bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+          "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+          "--ro-bind", "/usr", "/usr"
+        ]
+        %w[/bin /sbin /lib /lib64].each do |sys_path|
+          if File.symlink?(sys_path)
+            argv.concat([ "--symlink", File.readlink(sys_path), sys_path ])
+          elsif File.directory?(sys_path)
+            argv.concat([ "--ro-bind", sys_path, sys_path ])
+          end
+        end
+        argv.concat([ "--dir", "/etc" ])
+        %w[ssl resolv.conf hosts passwd group nsswitch.conf ld.so.cache].each do |relative|
+          etc_path = File.join("/etc", relative)
+          argv.concat([ "--ro-bind", etc_path, etc_path ]) if File.exist?(etc_path)
+        end
+        parents.each { |path| argv.concat([ "--dir", path ]) }
+        ro_mounts.each { |path| argv.concat([ "--ro-bind", path, path ]) }
+        argv.concat([ "--bind", mailbox.root, mailbox.root ])
+        argv.concat([
+          "--setenv", "HOME", "/nonexistent-sandbox-home",
+          "--setenv", "PATH", "#{File.dirname(RbConfig.ruby)}:/usr/bin:/bin",
+          "--setenv", "GEM_PATH", ([ stale_gem_home ] + Gem.path).uniq.join(File::PATH_SEPARATOR),
+          "--setenv", "HIVE_EVIDENCE_CAPTURE_MAILBOX", mailbox.root,
+          "--chdir", "/tmp", "--",
+          RbConfig.ruby, hive_executable, "evidence", "browser", "snapshot", "-i"
+        ])
+        Open3.capture3(*argv)
+      end
+
+      # Negative control: omitting components/agent-cli-runtime/lib falls back to the stale gem.
+      _out, missing_err, missing_status = run_sandboxed.call(runtime_paths - [ monorepo_runtime_lib ])
+      refute_predicate missing_status, :success?
+      assert_includes missing_err, "stale global agent-cli-runtime gem loaded"
+
+      # With CaptureToolkit#hive_runtime_paths intact, bin/hive loads the monorepo component
+      # and completes the mailbox-backed evidence command cleanly.
+      stdout, stderr, status = run_sandboxed.call(runtime_paths)
+      assert_predicate status, :success?, "expected sandboxed hive evidence to succeed; stderr=#{stderr}"
+      assert_equal "sandbox-browser-ok:browser\n", stdout
+    ensure
+      mailbox&.close
     end
   end
 

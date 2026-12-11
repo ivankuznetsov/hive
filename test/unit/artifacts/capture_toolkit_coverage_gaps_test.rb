@@ -712,6 +712,30 @@ class ArtifactsCaptureToolkitCoverageGapsTest < Minitest::Test
     }.message)
   end
 
+  def test_close_runs_all_cleanups_and_prefers_store_error_on_multiple_failures
+    events = []
+    gateway = Object.new
+    gateway.define_singleton_method(:close) do
+      events << :gateway
+      raise Hive::ConfigError, "gateway close failed"
+    end
+    proxy = Object.new
+    proxy.define_singleton_method(:close) do
+      events << :proxy
+      raise Hive::Artifacts::OutcomeEvidence::StoreError, "integrity failed"
+    end
+    policy = Object.new
+    policy.define_singleton_method(:cleanup!) { events << :policy }
+    toolkit = Toolkit.new
+    toolkit.instance_variable_set(:@browser_gateway, gateway)
+    toolkit.instance_variable_set(:@capture_proxy, proxy)
+    toolkit.instance_variable_set(:@producer_runtime_policy, policy)
+
+    error = assert_raises(Hive::Artifacts::OutcomeEvidence::StoreError) { toolkit.close }
+    assert_equal "integrity failed", error.message
+    assert_equal [ :gateway, :proxy, :policy ], events
+    assert_nil toolkit.producer_runtime_policy
+  end
 
   private
 

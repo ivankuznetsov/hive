@@ -2048,6 +2048,52 @@ class StagesArtifactsTest < Minitest::Test
         { "claims" => [ "claim-receipt" ], "summary" => "old" },
         { "claims" => [ "claim-flow" ], "summary" => "new" }
       ], merged
+
+      # Returning replacement evidence for a revised claim replaces ALL prior entries
+      # for that claim rather than appending, while leaving unaddressed claims intact.
+      multi_replaced = Hive::Stages::Artifacts.merge_candidate_evidence!(
+        {
+          "evidence" => [
+            { "claims" => [ "claim-flow" ], "summary" => "old-part-1" },
+            { "claims" => [ "claim-flow" ], "summary" => "old-part-2" },
+            { "claims" => [ "claim-receipt" ], "summary" => "accepted" }
+          ]
+        },
+        [ { "claims" => [ "claim-flow" ], "summary" => "complete-replacement" } ],
+        [ { "target_id" => "claim-flow" } ]
+      )
+      assert_equal [
+        { "claims" => [ "claim-receipt" ], "summary" => "accepted" },
+        { "claims" => [ "claim-flow" ], "summary" => "complete-replacement" }
+      ], multi_replaced
+
+      prompt = Hive::Stages::Artifacts.send(
+        :render_role_prompt,
+        "artifacts_producer_prompt.md.erb",
+        task,
+        requirement_json: "{}",
+        prior_evidence_json: "[]",
+        revision_json: "[]",
+        verify_metadata_json: "{}",
+        capture_tools_json: "{}",
+        repair_json: "{}",
+        writable_root: File.join(task.folder, "outcome-evidence", "work", "gen", "attempt-02"),
+        writable_relative_root: "outcome-evidence/work/gen/attempt-02"
+      )
+      assert_includes prompt, "25-second wall-clock auto-stop"
+      assert_includes prompt, "<web.argv_prefix> record start NAME.webm && <web.argv_prefix> <actions> && <web.argv_prefix> record stop"
+      assert_includes prompt, "multiple short focused `video` recordings"
+      assert_includes prompt, "do not\nattach `screenshot` entries to a `video` claim"
+      refute_includes prompt, "supporting screenshots"
+      assert_includes prompt, "retake a tighter or chained clip"
+      assert_includes prompt, "new basename"
+      assert_includes prompt, "replaces ALL prior evidence entries for that claim ID"
+      assert_includes prompt, "does not append"
+      assert_includes prompt, "complete evidence set"
+      assert_includes prompt, "newly produced under `outcome-evidence/work/gen/attempt-02/`"
+      assert_includes prompt, "do not cite prior"
+      assert_includes prompt, "prior_evidence_json"
+      assert_includes prompt, "current-attempt controller"
     end
   end
 

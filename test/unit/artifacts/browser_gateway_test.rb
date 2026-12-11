@@ -38,7 +38,10 @@ class ArtifactsBrowserGatewayTest < Minitest::Test
       refute_match(/hive-browser-output/, response.fetch("stdout"))
 
       assert gateway.call(%w[record start flow.webm]).fetch("ok")
-      assert gateway.call(%w[record stop]).fetch("ok")
+      stop_response = gateway.call(%w[record stop])
+      assert stop_response.fetch("ok")
+      assert_equal "saved #{File.join(root, 'flow.webm')}\n", stop_response.fetch("stdout")
+      refute_match(/auto-stopped/i, stop_response.fetch("stdout"))
       assert_equal "webm-evidence", File.binread(File.join(root, "flow.webm"))
 
       assert calls.any? { |argv| argv.include?("snapshot") }
@@ -127,9 +130,130 @@ class ArtifactsBrowserGatewayTest < Minitest::Test
 
       assert gateway.call(%w[record start delayed.webm]).fetch("ok")
       Timeout.timeout(1) { stopped.pop }
-      assert gateway.call(%w[record stop]).fetch("ok")
+      response = gateway.call(%w[record stop])
+      assert response.fetch("ok")
+      assert_equal 0, response.fetch("status")
+      assert_includes response.fetch("stdout"), "saved #{File.join(root, 'delayed.webm')}"
+      assert_includes response.fetch("stdout"),
+                      "Note: recording auto-stopped at the 25s deadline before record stop " \
+                      "(0 subsequent browser commands missed)."
+      refute_includes response.fetch("stdout"), "WARNING:"
       assert_equal 1, calls.count { |argv| argv.last(2) == %w[record stop] }
       assert_equal "bounded-webm-evidence", File.binread(File.join(root, "delayed.webm"))
+    ensure
+      gateway&.close
+    end
+  end
+
+  def test_auto_stop_warns_with_exact_missed_command_count_and_ignores_internal_page_errors
+    Dir.mktmpdir("hive-browser-gateway-autostop-warn") do |root|
+      recording = nil
+      stopped = Queue.new
+      runner = lambda do |_environment, argv, stdin_data: nil|
+        if argv.last(3).first(2) == %w[record start]
+          recording = argv[-1]
+          [ "recording\n", "", 0 ]
+        elsif argv.last(2) == %w[record stop]
+          File.binwrite(recording, "truncated-webm-evidence")
+          stopped << true
+          [ "saved #{recording}\n", "", 0 ]
+        elsif argv.last(2) == %w[batch --bail]
+          value = JSON.parse(stdin_data).fetch(0).fetch(2)
+          [ "filled #{value}\n", "", 0 ]
+        elsif argv.last(2) == %w[errors --json]
+          [ JSON.generate("success" => true, "data" => { "errors" => [] }), "", 0 ]
+        else
+          [ "ok\n", "", 0 ]
+        end
+      end
+      gateway = Hive::Artifacts::BrowserGateway.new(
+        environment: {}, argv_prefix: [ "agent-browser" ], writable_root: root,
+        origin: "http://capture.invalid", runner: runner,
+        verify_env: { "VERIFY_FIELD" => "-fixture-input-value" },
+        video_duration_probe: ->(_) { 25.0 }, recording_deadline_seconds: 0.01
+      ).start!
+
+      assert gateway.call(%w[record start flow.webm]).fetch("ok")
+      timer = gateway.instance_variable_get(:@recording_timer)
+      Timeout.timeout(1) { stopped.pop }
+      refute_nil timer&.join(1)
+
+      # Producer commands executed after auto-stop (regular + fill-env) are counted.
+      assert gateway.call(%w[click @e1]).fetch("ok")
+      fill_response = gateway.call(%w[fill-env @e2 VERIFY_FIELD])
+      assert fill_response.fetch("ok")
+      refute_includes fill_response.fetch("stdout"), "-fixture-input-value"
+
+      # Rejected commands and controller-internal page error checks must NOT inflate the count.
+      refute gateway.call(%w[open http://127.0.0.1/private]).fetch("ok")
+      refute gateway.call(%w[fill-env @e2 MISSING_KEY]).fetch("ok")
+      assert_equal [], gateway.collect_page_errors!
+
+      assert gateway.call(%w[snapshot -i]).fetch("ok")
+
+      stop_response = gateway.call(%w[record stop])
+      assert stop_response.fetch("ok")
+      assert_equal 0, stop_response.fetch("status")
+      assert_includes stop_response.fetch("stdout"), "saved #{File.join(root, 'flow.webm')}"
+      assert_includes stop_response.fetch("stdout"),
+                      "WARNING: recording auto-stopped at the 25s deadline before record stop; " \
+                      "3 subsequent browser command(s) were NOT captured in flow.webm — " \
+                      "retake a tighter or chained clip under a new filename."
+      refute_match(/hive-browser-output/, stop_response.fetch("stdout"))
+      refute_includes stop_response.fetch("stdout"), "-fixture-input-value"
+      assert_equal "truncated-webm-evidence", File.binread(File.join(root, "flow.webm"))
+    ensure
+      gateway&.close
+    end
+  end
+
+  def test_new_record_start_after_unstopped_auto_stop_resets_state_and_removes_abandoned_file
+    Dir.mktmpdir("hive-browser-gateway-autostop-reset") do |root|
+      recordings = []
+      stopped = Queue.new
+      runner = lambda do |_environment, argv|
+        if argv.last(3).first(2) == %w[record start]
+          recordings << argv[-1]
+          [ "recording\n", "", 0 ]
+        elsif argv.last(2) == %w[record stop]
+          current = recordings.last
+          File.binwrite(current, File.basename(current))
+          stopped << current
+          [ "saved #{current}\n", "", 0 ]
+        else
+          [ "ok\n", "", 0 ]
+        end
+      end
+      gateway = Hive::Artifacts::BrowserGateway.new(
+        environment: {}, argv_prefix: [ "agent-browser" ], writable_root: root,
+        origin: "http://capture.invalid", runner: runner,
+        video_duration_probe: ->(_) { 5.0 }, recording_deadline_seconds: 0.01
+      ).start!
+
+      assert gateway.call(%w[record start stale.webm]).fetch("ok")
+      timer = gateway.instance_variable_get(:@recording_timer)
+      stale_private = Timeout.timeout(1) { stopped.pop }
+      refute_nil timer&.join(1)
+      assert_path_exists stale_private
+
+      # Subsequent command after auto-stop increments counter, while invalid record start
+      # leaves the abandoned auto-stopped recording intact.
+      assert gateway.call(%w[click @e1]).fetch("ok")
+      refute gateway.call(%w[record start bad.png]).fetch("ok")
+      assert_path_exists stale_private
+
+      # Starting a fresh recording without calling record stop cleans up the abandoned file
+      # and resets auto-stop tracking completely.
+      gateway.instance_variable_set(:@recording_deadline_seconds, 10.0)
+      assert gateway.call(%w[record start fresh.webm]).fetch("ok")
+      refute_path_exists stale_private
+      refute_path_exists File.join(root, "stale.webm")
+
+      stop_response = gateway.call(%w[record stop])
+      assert stop_response.fetch("ok")
+      assert_equal "saved #{File.join(root, 'fresh.webm')}\n", stop_response.fetch("stdout")
+      refute_match(/auto-stopped/i, stop_response.fetch("stdout"))
+      assert_match(/fresh\.webm\z/, File.binread(File.join(root, "fresh.webm")))
     ensure
       gateway&.close
     end
@@ -195,8 +319,13 @@ class ArtifactsBrowserGatewayTest < Minitest::Test
       ).start!
 
       assert gateway.call(%w[record start retry.webm]).fetch("ok")
+      timer = gateway.instance_variable_get(:@recording_timer)
       Timeout.timeout(1) { stop_attempted.pop }
-      assert gateway.call(%w[record stop]).fetch("ok")
+      refute_nil timer&.join(1)
+      assert gateway.call(%w[click @e1]).fetch("ok")
+      stop_response = gateway.call(%w[record stop])
+      assert stop_response.fetch("ok")
+      refute_match(/auto-stopped/i, stop_response.fetch("stdout"))
       assert_equal 2, stop_calls
       assert_equal "retried-webm-evidence", File.binread(File.join(root, "retry.webm"))
     ensure

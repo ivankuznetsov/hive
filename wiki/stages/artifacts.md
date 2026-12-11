@@ -153,7 +153,11 @@ capture or an approval request.
    claims, preserves already accepted evidence, and permits a bounded attempt
    to improve any nonempty subset of requested claims. Unaddressed claim
    evidence is retained; Hive reassembles the full package and sends it through
-   a fresh review. `rework` means the reviewed source, configuration, tests, or
+   a fresh review. For any revised claim ID returned in a recapture,
+   `merge_candidate_evidence!` replaces all prior evidence entries for that
+   claim ID rather than appending, so the producer must return a complete,
+   freshly produced evidence set under the current attempt's writable root for
+   every revised claim it addresses. `rework` means the reviewed source, configuration, tests, or
    repository documentation must change. Hive publishes a digest-bound rework
    pointer and semantic `ERROR`; the daemon then dispatches the exact
    controller-owned `hive evidence rework` transition back to `4-execute`.
@@ -222,8 +226,15 @@ exposed in process `argv`, and scrubs resolved secrets from browser stdout,
 stderr, and error messages across the session. It stages media privately and
 publishes it no-follow/exclusive into the writable attempt root.
 The controller stops an active recording after 25 seconds even if provider
-latency delays the producer's next turn, retaining that private result until a
-later `record stop` publishes it. It also probes every stopped recording before
+latency delays the producer's next turn, marking the pending recording as
+auto-stopped and counting any subsequent producer browser commands (including
+`fill-env`, excluding `record stop` and controller-internal
+`collect_page_errors!`) until a later `record stop` publishes it. `record stop`
+stays non-fatal and appends a `WARNING` citing the missed command count and
+basename when subsequent commands were not captured (or a concise auto-stop
+`Note` when zero subsequent commands were missed); starting a fresh
+`record start` after an unstopped auto-stop cleans up the abandoned private
+file and resets recording state cleanly. It also probes every stopped recording before
 publication and rejects an over-30-second take immediately, clearing the stopped
 session so the producer can capture a shorter replacement in the same attempt.
 The five-second controller margin covers command startup and encoder

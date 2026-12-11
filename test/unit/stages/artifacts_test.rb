@@ -1,5 +1,6 @@
 require "test_helper"
 require "json"
+require "shellwords"
 require "hive/config"
 require "hive/markers"
 require "hive/stages/artifacts"
@@ -1634,7 +1635,7 @@ class StagesArtifactsTest < Minitest::Test
                 "evidence" => [
                   {
                     "kind" => "document", "claims" => [ "claim-flow" ],
-                    "representations" => [ { "path" => "#{relative}/proof.md" } ]
+                    "representations" => [ { "path" => "#{relative}/proof.md", "sha256" => "d" * 64 } ]
                   }
                 ]
               }
@@ -2083,7 +2084,9 @@ class StagesArtifactsTest < Minitest::Test
       assert_includes prompt, "25-second wall-clock auto-stop"
       assert_includes prompt, "<web.argv_prefix> record start NAME.webm && <web.argv_prefix> <actions> && <web.argv_prefix> record stop"
       assert_includes prompt, "multiple short focused `video` recordings"
-      assert_includes prompt, "do not\nattach `screenshot` entries to a `video` claim"
+      assert_includes prompt, "a\n`screenshot` alone never substitutes for a `video` claim"
+      assert_includes prompt, "supporting\nadmitted entries of another kind"
+      assert_includes prompt, "required `proof_kind`"
       refute_includes prompt, "supporting screenshots"
       assert_includes prompt, "retake a tighter or chained clip"
       assert_includes prompt, "new basename"
@@ -2228,7 +2231,301 @@ class StagesArtifactsTest < Minitest::Test
     end
   end
 
+  def test_wrong_kind_accepted_verdict_records_revise_and_recaptures_cleanly
+    with_fake_proof_media_tools do
+      Dir.mktmpdir("hive-artifacts-stage") do |dir|
+        task = make_artifacts_task(dir)
+        identity = outcome_identity
+        resolver = Struct.new(:value) { def resolve = value }.new(identity)
+        store = Hive::Artifacts::OutcomeEvidence::Store.new(
+          task: task, project: File.basename(task.project_root),
+          controller_binding: -> { { "task_generation" => "1", "recovery_epoch" => 0 } }
+        )
+        store.define_singleton_method(:materialize_review_context!) { |**| {} }
+        toolkit = stub_capture_toolkit
+        cfg = {
+          "verify" => { "mode" => "disabled" },
+          "artifacts" => { "evidence" => { "producer" => { "agent" => "codex" } } }
+        }
+
+        role_counts = Hash.new(0)
+        producer_prompts = []
+        original = Hive::Stages::Artifacts.method(:run_role!)
+        Hive::Stages::Artifacts.define_singleton_method(:run_role!) do |role:, task:, prompt:, writable_root: nil, **|
+          role_counts[role] += 1
+          case role
+          when "inference"
+            {
+              actor: { "context_id" => "inference-1", "agent" => "codex" },
+              output: {
+                "claims" => [
+                  {
+                    "id" => "claim-flow",
+                    "statement" => "A buyer finishes checkout and sees confirmation across states.",
+                    "proof_kind" => "video",
+                    "changed_paths" => identity.fetch("changed_paths")
+                  }
+                ],
+                "exclusions" => []
+              }
+            }
+          when "producer"
+            producer_prompts << prompt
+            FileUtils.mkdir_p(writable_root)
+            relative = Pathname.new(writable_root).relative_path_from(Pathname.new(task.folder)).to_s
+            evidence = if role_counts[role] == 1
+              screenshot_path = File.join(writable_root, "wrong-kind.png")
+              FileUtils.cp(File.expand_path("../../fixtures/composer/screenshot-1.png", __dir__), screenshot_path)
+              [
+                {
+                  "kind" => "screenshot",
+                  "summary" => "Static screenshot showing the final checkout page.",
+                  "claims" => [ "claim-flow" ],
+                  "representations" => [
+                    { "role" => "original", "media_type" => "image/png", "path" => "#{relative}/wrong-kind.png" },
+                    { "role" => "review", "media_type" => "image/png", "path" => "#{relative}/wrong-kind.png" }
+                  ]
+                }
+              ]
+            else
+              video_path = File.join(writable_root, "flow.webm")
+              File.binwrite(video_path, [ 0x1A, 0x45, 0xDF, 0xA3 ].pack("C*") + "hive-webm-fixture")
+              [
+                {
+                  "kind" => "video",
+                  "summary" => "Temporal recording showing the full checkout transition.",
+                  "claims" => [ "claim-flow" ],
+                  "representations" => [
+                    { "role" => "original", "media_type" => "video/webm", "path" => "#{relative}/flow.webm" },
+                    { "role" => "review", "media_type" => "video/webm", "path" => "#{relative}/flow.webm" }
+                  ]
+                }
+              ]
+            end
+            {
+              actor: { "context_id" => "producer-#{role_counts[role]}", "agent" => "codex" },
+              output: { "evidence" => evidence }
+            }
+          when "reviewer"
+            {
+              actor: { "context_id" => "reviewer-#{role_counts[role]}", "agent" => "codex" },
+              output: {
+                "verdicts" => [
+                  {
+                    "target_id" => "claim-flow",
+                    "verdict" => "accepted",
+                    "reason" => "The captured evidence clearly shows the checkout confirmation state."
+                  }
+                ]
+              }
+            }
+          end
+        end
+
+        result = Hive::Stages::Artifacts.run_outcome_evidence!(
+          task, cfg, identity_resolver: resolver, store: store, capture_toolkit: toolkit
+        )
+
+        assert_equal({ commit: "artifacts_collected", status: :complete }, result)
+        assert_equal 2, role_counts.fetch("producer")
+        assert_equal 2, role_counts.fetch("reviewer")
+        assert_equal :complete, Hive::Markers.current(task.state_file).name
+
+        package = store.package
+        attempts = package.fetch("attempts")
+        assert_equal %w[revise accepted], attempts.map { |attempt| attempt.fetch("status") }
+        assert_match(/requires video proof, but the evidence supplied screenshot/, attempts.first.fetch("diagnostic"))
+        assert_equal "revise", attempts.first.dig("review", "verdicts", 0, "verdict")
+        assert_includes producer_prompts.last, "requires video proof, but the evidence supplied screenshot"
+        assert_equal "accepted", package.dig("current", "status")
+        assert_equal "accepted", store.current.fetch("status")
+      ensure
+        Hive::Stages::Artifacts.define_singleton_method(:run_role!, original) if original
+      end
+    end
+  end
+
+  def test_video_claim_with_admitted_video_and_supporting_terminal_is_accepted
+    with_fake_proof_media_tools do
+      Dir.mktmpdir("hive-artifacts-stage") do |dir|
+        task = make_artifacts_task(dir)
+        identity = outcome_identity
+        resolver = Struct.new(:value) { def resolve = value }.new(identity)
+        store = Hive::Artifacts::OutcomeEvidence::Store.new(
+          task: task, project: File.basename(task.project_root),
+          controller_binding: -> { { "task_generation" => "1", "recovery_epoch" => 0 } }
+        )
+        store.define_singleton_method(:materialize_review_context!) { |**| {} }
+        toolkit = stub_capture_toolkit
+        cfg = {
+          "verify" => { "mode" => "disabled" },
+          "artifacts" => { "evidence" => { "producer" => { "agent" => "codex" } } }
+        }
+
+        roles = []
+        original = Hive::Stages::Artifacts.method(:run_role!)
+        Hive::Stages::Artifacts.define_singleton_method(:run_role!) do |role:, task:, writable_root: nil, **|
+          roles << role
+          case role
+          when "inference"
+            {
+              actor: { "context_id" => "inference-1", "agent" => "codex" },
+              output: {
+                "claims" => [
+                  {
+                    "id" => "claim-flow",
+                    "statement" => "Checkout updates browser status and CLI read-back consistently.",
+                    "proof_kind" => "video",
+                    "changed_paths" => identity.fetch("changed_paths")
+                  }
+                ],
+                "exclusions" => []
+              }
+            }
+          when "producer"
+            FileUtils.mkdir_p(writable_root)
+            relative = Pathname.new(writable_root).relative_path_from(Pathname.new(task.folder)).to_s
+            File.binwrite(
+              File.join(writable_root, "flow.webm"),
+              [ 0x1A, 0x45, 0xDF, 0xA3 ].pack("C*") + "hive-webm-fixture"
+            )
+            File.write(
+              File.join(writable_root, "readback.cast"),
+              %({"version":2,"width":80,"height":24,"timestamp":1}\n[0.1,"o","status=confirmed\\r\\n"]\n)
+            )
+            File.write(File.join(writable_root, "readback.txt"), "status=confirmed\n")
+            {
+              actor: { "context_id" => "producer-1", "agent" => "codex" },
+              output: {
+                "evidence" => [
+                  {
+                    "kind" => "video",
+                    "summary" => "Browser video proving the checkout transition and confirmation.",
+                    "claims" => [ "claim-flow" ],
+                    "representations" => [
+                      { "role" => "original", "media_type" => "video/webm", "path" => "#{relative}/flow.webm" },
+                      { "role" => "review", "media_type" => "video/webm", "path" => "#{relative}/flow.webm" }
+                    ]
+                  },
+                  {
+                    "kind" => "terminal",
+                    "summary" => "Supporting CLI transcript confirming status read-back.",
+                    "claims" => [ "claim-flow" ],
+                    "representations" => [
+                      {
+                        "role" => "original",
+                        "media_type" => "application/x-asciinema+json",
+                        "path" => "#{relative}/readback.cast"
+                      },
+                      { "role" => "review", "media_type" => "text/plain", "path" => "#{relative}/readback.txt" }
+                    ]
+                  }
+                ]
+              }
+            }
+          when "reviewer"
+            {
+              actor: { "context_id" => "reviewer-1", "agent" => "codex" },
+              output: {
+                "verdicts" => [
+                  {
+                    "target_id" => "claim-flow",
+                    "verdict" => "accepted",
+                    "reason" => "The video and supporting terminal read-back both confirm the checkout outcome."
+                  }
+                ]
+              }
+            }
+          end
+        end
+
+        result = Hive::Stages::Artifacts.run_outcome_evidence!(
+          task, cfg, identity_resolver: resolver, store: store, capture_toolkit: toolkit
+        )
+
+        assert_equal({ commit: "artifacts_collected", status: :complete }, result)
+        assert_equal %w[inference producer reviewer], roles
+        assert_equal :complete, Hive::Markers.current(task.state_file).name
+
+        package = store.package
+        assert_equal "accepted", package.dig("current", "status")
+        assert_equal 1, package.fetch("attempts").length
+        attempt = package.fetch("attempts").first
+        assert_equal "accepted", attempt.fetch("status")
+        assert_equal %w[video terminal], attempt.fetch("evidence").map { |entry| entry.fetch("kind") }
+        expected_hashes = attempt.fetch("evidence").flat_map do |entry|
+          entry.fetch("representations").map { |rep| rep.fetch("sha256") }
+        end.uniq.sort
+        assert_equal expected_hashes, attempt.dig("review", "review_scope_hashes")
+        assert_equal "accepted", store.current.fetch("status")
+      ensure
+        Hive::Stages::Artifacts.define_singleton_method(:run_role!, original) if original
+      end
+    end
+  end
+
   private
+
+  def stub_capture_toolkit
+    toolkit = Object.new
+    toolkit.define_singleton_method(:prepare!) { |**| {} }
+    toolkit.define_singleton_method(:launch_environment) { nil }
+    toolkit.define_singleton_method(:producer_add_dirs) { [] }
+    toolkit.define_singleton_method(:producer_permission_arguments) { nil }
+    toolkit.define_singleton_method(:producer_runtime_policy) { nil }
+    toolkit.define_singleton_method(:drain_mailbox!) { nil }
+    toolkit.define_singleton_method(:verify_session_health!) { |_candidate| true }
+    toolkit.define_singleton_method(:verify_captures!) { |_candidate| true }
+    toolkit.define_singleton_method(:close) { |proof_snapshots: {}| true }
+    toolkit
+  end
+
+  def with_fake_proof_media_tools
+    Dir.mktmpdir("hive-artifacts-media-tools") do |root|
+      fake_bin = File.join(root, "bin")
+      FileUtils.mkdir_p(fake_bin)
+      fixture_png = File.expand_path("../../fixtures/composer/screenshot-1.png", __dir__)
+      tool = <<~SH
+        #!/bin/sh
+        name=$(basename "$0")
+        [ "$name" = "tesseract" ] && exit 0
+        input=""
+        prev=""
+        for arg in "$@"; do
+          [ "$prev" = "-i" ] && input="$arg"
+          prev="$arg"
+          last="$arg"
+        done
+        [ -z "$input" ] && input="$last"
+        magic=$(od -An -tx1 -N4 "$input" 2>/dev/null | tr -d ' \\n')
+        case "$magic" in
+          89504e47) type=png ;;
+          1a45dfa3) type=webm ;;
+          *) exit 1 ;;
+        esac
+        if [ "$name" = "ffprobe" ]; then
+          if [ "$type" = "png" ]; then
+            printf '{"streams":[{"codec_name":"png","codec_type":"video"}],"format":{"format_name":"png_pipe","duration":"0"}}\\n'
+          else
+            printf '{"streams":[{"codec_name":"vp8","codec_type":"video"}],"format":{"format_name":"matroska,webm","duration":"0.2"}}\\n'
+          fi
+        elif [ "$name" = "ffmpeg" ]; then
+          case "$last" in
+            *.png)
+              out=$(printf '%s' "$last" | sed 's/%03d/001/')
+              cp #{Shellwords.escape(fixture_png)} "$out"
+              ;;
+          esac
+        fi
+      SH
+      %w[ffprobe ffmpeg tesseract].each do |name|
+        path = File.join(fake_bin, name)
+        File.write(path, tool)
+        FileUtils.chmod(0o755, path)
+      end
+      with_env("PATH" => [ fake_bin, ENV.fetch("PATH", "") ].join(File::PATH_SEPARATOR)) { yield }
+    end
+  end
 
   def outcome_identity
     paths = [ "app/checkout.rb" ]

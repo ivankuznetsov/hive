@@ -364,10 +364,17 @@ module Hive
             evidence: evidence, review_context: review_context
           )
           reviewer_output = reviewer.fetch(:output)
-          review = reviewer_output.merge(
-            "reviewer" => reviewer.fetch(:actor),
-            "review_scope_hashes" => representation_hashes(evidence)
+          canonical_review = Hive::Artifacts::OutcomeEvidence::Contract.review!(
+            requirement: requirement,
+            evidence: evidence,
+            producer: producer.fetch(:actor),
+            reviewer: reviewer.fetch(:actor),
+            output: {
+              "review_scope_hashes" => representation_hashes(evidence),
+              "verdicts" => reviewer_output.fetch("verdicts")
+            }
           )
+          review = canonical_review.slice("reviewer", "review_scope_hashes", "verdicts")
           status = semantic_review_status!(review.fetch("verdicts"))
           diagnostic = if status == "accepted"
             nil

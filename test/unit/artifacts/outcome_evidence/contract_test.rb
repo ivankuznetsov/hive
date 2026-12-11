@@ -272,6 +272,121 @@ class OutcomeEvidenceContractTest < Minitest::Test
     assert_equal "rework", kept.fetch("status")
   end
 
+  def test_supporting_admitted_entries_remain_accepted_when_required_proof_kind_is_covered
+    paths = %w[app/checkout.rb app/status.rb test/checkout_test.rb]
+    requirement = Contract.requirement!(
+      implementation: { "changed_paths" => paths },
+      claims: [
+        claim("claim-flow", "A buyer can finish checkout and see confirmation.", "video", [ paths[0] ]),
+        claim("claim-status", "Status read-back exposes the completed checkout state.", "video", [ paths[1] ])
+      ],
+      exclusions: [
+        exclusion("exclude-tests", "Supporting test helpers add no separate user surface.", [ paths[2] ])
+      ],
+      inference: { "context_id" => "inference-1", "agent" => "codex" }
+    )
+    actors = {
+      producer: { "context_id" => "producer-1", "agent" => "codex" },
+      reviewer: { "context_id" => "reviewer-1", "agent" => "codex" }
+    }
+    video_flow = {
+      "kind" => "video", "claims" => [ "claim-flow" ],
+      "representations" => [ { "sha256" => "a" * 64 }, { "sha256" => "b" * 64 } ]
+    }
+    terminal_flow = {
+      "kind" => "terminal", "claims" => [ "claim-flow" ],
+      "representations" => [ { "sha256" => "c" * 64 }, { "sha256" => "d" * 64 } ]
+    }
+    video_status = {
+      "kind" => "video", "claims" => [ "claim-status" ],
+      "representations" => [ { "sha256" => "e" * 64 }, { "sha256" => "f" * 64 } ]
+    }
+    terminal_status = {
+      "kind" => "terminal", "claims" => [ "claim-status" ],
+      "representations" => [ { "sha256" => "1" * 64 }, { "sha256" => "2" * 64 } ]
+    }
+    screenshot_status = {
+      "kind" => "screenshot", "claims" => [ "claim-status" ],
+      "representations" => [ { "sha256" => "3" * 64 } ]
+    }
+    accepted_verdicts = [
+      {
+        "target_id" => "claim-flow", "verdict" => "accepted",
+        "reason" => "The video and supporting terminal transcript verify the checkout flow."
+      },
+      {
+        "target_id" => "claim-status", "verdict" => "accepted",
+        "reason" => "The video and supporting terminal read-back confirm the status state."
+      },
+      {
+        "target_id" => "exclude-tests", "verdict" => "accepted",
+        "reason" => "The exclusion covers only supporting test helper changes."
+      }
+    ]
+
+    # Required video plus supporting terminal stays accepted regardless of entry order.
+    [
+      [ video_flow, terminal_flow, video_status, terminal_status ],
+      [ terminal_flow, video_flow, terminal_status, video_status ]
+    ].each do |entries|
+      hashes = entries.flat_map { |entry| entry.fetch("representations").map { |rep| rep.fetch("sha256") } }
+      review = Contract.review!(
+        requirement: requirement, evidence: entries, **actors,
+        output: { "review_scope_hashes" => hashes, "verdicts" => accepted_verdicts }
+      )
+      assert review.fetch("accepted")
+      assert_equal "accepted", review.fetch("status")
+      assert_equal %w[accepted accepted accepted], review.fetch("verdicts").map { |item| item.fetch("verdict") }
+    end
+
+    # When one claim has required video + supporting terminal (covered > 0) and
+    # another video claim supplies only terminal/screenshot (covered == 0), only
+    # the uncovered claim is downgraded to revise.
+    [
+      [ video_flow, terminal_flow, terminal_status ],
+      [ video_flow, terminal_flow, screenshot_status, terminal_status ]
+    ].each do |entries|
+      hashes = entries.flat_map { |entry| entry.fetch("representations").map { |rep| rep.fetch("sha256") } }
+      review = Contract.review!(
+        requirement: requirement, evidence: entries, **actors,
+        output: { "review_scope_hashes" => hashes, "verdicts" => accepted_verdicts }
+      )
+      refute review.fetch("accepted")
+      assert_equal "revise", review.fetch("status")
+      by_target = review.fetch("verdicts").to_h { |item| [ item.fetch("target_id"), item ] }
+      assert_equal "accepted", by_target.fetch("claim-flow").fetch("verdict")
+      assert_equal "accepted", by_target.fetch("exclude-tests").fetch("verdict")
+      assert_equal "revise", by_target.fetch("claim-status").fetch("verdict")
+      assert_match(/requires video proof, but the evidence supplied/, by_target.fetch("claim-status").fetch("reason"))
+
+      # Canonicalizing an already-downgraded review is strictly idempotent.
+      replayed = Contract.review!(
+        requirement: requirement, evidence: entries, **actors,
+        output: review.slice("review_scope_hashes", "verdicts")
+      )
+      assert_equal review, replayed
+    end
+
+    # A long reviewer reason sliced onto trailing whitespace at MAX_STATEMENT_BYTES
+    # still canonicalizes idempotently on replay.
+    prefix = "Controller: this claim requires video proof, but the evidence " \
+             "supplied terminal; recapture it as video. Reviewer note: "
+    pad = "a" * (Contract::MAX_STATEMENT_BYTES - prefix.bytesize - 1)
+    boundary_verdicts = accepted_verdicts.map do |item|
+      item.fetch("target_id") == "claim-status" ? item.merge("reason" => "#{pad} extra words here") : item
+    end
+    entries = [ video_flow, terminal_status ]
+    hashes = entries.flat_map { |entry| entry.fetch("representations").map { |rep| rep.fetch("sha256") } }
+    downgraded = Contract.review!(
+      requirement: requirement, evidence: entries, **actors,
+      output: { "review_scope_hashes" => hashes, "verdicts" => boundary_verdicts }
+    )
+    assert_equal downgraded, Contract.review!(
+      requirement: requirement, evidence: entries, **actors,
+      output: downgraded.slice("review_scope_hashes", "verdicts")
+    )
+  end
+
   def test_rejects_secret_shaped_semantic_claims_exclusions_and_verdicts
     secret = "ghp_#{"aB3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF3hI6"}"
     input = {

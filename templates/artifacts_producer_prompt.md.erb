@@ -89,9 +89,11 @@ waits inside an open recording. When using the CLI interface, chain tight
 `<web.argv_prefix> record start NAME.webm && <web.argv_prefix> <actions> && <web.argv_prefix> record stop`
 sequences in one shell invocation. If a multi-state `video` claim would exceed
 25 seconds, split it into multiple short focused `video` recordings (each
-under 25 seconds and matching the claim's required `video` proof kind—do not
-attach `screenshot` entries to a `video` claim; screenshots only establish
-`screenshot` claims). Always inspect `record stop` output: if it warns that
+under 25 seconds and matching the claim's required `video` proof kind—a
+`screenshot` alone never substitutes for a `video` claim, though supporting
+admitted entries of another kind such as `terminal` transcripts are accepted
+once the claim already has admitted proof of its required `proof_kind`). Always
+inspect `record stop` output: if it warns that
 recording auto-stopped at the 25s deadline and subsequent browser commands were
 not captured, retake a tighter or chained clip under a new basename rather than
 submitting the truncated video.

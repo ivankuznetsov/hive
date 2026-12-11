@@ -1,7 +1,7 @@
 ---
 title: 7-artifacts stage
 type: stage
-source: lib/hive/stages/artifacts.rb, lib/hive/artifacts/{browser_gateway,capture_toolkit,capture_mailbox,capture_proxy,endpoint_bridge,project_command_sandbox}.rb, lib/hive/artifacts/outcome_evidence/{store,current_v1_schema,rework,proof,identity}.rb, lib/hive/verify/{contract,custody,container_custody,opt_out,path_resolver,runner}.rb
+source: lib/hive/stages/artifacts.rb, lib/hive/artifacts/{browser_gateway,capture_toolkit,capture_mailbox,capture_proxy,endpoint_bridge,project_command_sandbox}.rb, lib/hive/artifacts/outcome_evidence/{contract,store,current_v1_schema,rework,proof,identity}.rb, lib/hive/verify/{contract,custody,container_custody,opt_out,path_resolver,runner}.rb
 created: 2026-05-22
 updated: 2026-12-11
 tags: [stage, artifacts, evidence, review, verify]
@@ -147,7 +147,20 @@ capture or an approval request.
    user-facing proof and derives a six-frame ordered contact sheet directly from
    the admitted video for safe semantic inspection. Uncertainty cannot be accepted.
    Hive records the exact immutable review scope instead of pretending a copied
-   hash list is a per-tool access log.
+   hash list is a per-tool access log. Before deriving attempt status or
+   calling `store.append_attempt!`, `Stages::Artifacts` canonicalizes the
+   reviewer output through `OutcomeEvidence::Contract.review!`: when a claim
+   lacks admitted proof of its required `proof_kind` (`covered == 0`) and
+   supplies only another kind, a reviewer `"accepted"` verdict is downgraded to
+   `"revise"` with controller guidance so the controller durably records the
+   `"revise"` attempt and proceeds into targeted recapture rather than crashing
+   with `outcome_evidence_invalid`. Once a claim already has admitted proof of
+   its required `proof_kind` (`covered > 0`), additional supporting admitted
+   entries of another kind (such as `terminal` CLI/API transcripts alongside
+   required `video` proof on a multi-surface claim) stay inside the reviewer's
+   exact representation scope and remain eligible for acceptance; a wrong-kind
+   entry alone (`covered == 0`, such as a `screenshot` without `video` for a
+   `video` claim) still fails closed.
 9. `accepted` publishes the append-only attempt and atomic `current.json`, then
    writes `COMPLETE`. `revise` requests only replacement proof for failed
    claims, preserves already accepted evidence, and permits a bounded attempt

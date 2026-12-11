@@ -100,23 +100,26 @@ module Hive
           unless verdicts.map { |item| item.fetch("target_id") }.sort == target_ids
             raise StoreError, "reviewer must return exactly one verdict per claim and exclusion"
           end
-          verdict_by_target = verdicts.to_h { |item| [ item.fetch("target_id"), item ] }
           # A rejected candidate is still valuable durable history: recording
           # the independent review is what lets the next producer receive its
-          # revision guidance. Publication can never admit wrong-kind proof, so
-          # a reviewer "accepted" verdict on it is downgraded to "revise" with
-          # the required kind as guidance. Raising here discarded the whole
-          # round, so the next producer repeated the same wrong kind; stronger
-          # verdicts (rework, blocked) are kept as given.
+          # revision guidance. Publication can never admit a claim that lacks
+          # its required proof kind, so a reviewer "accepted" verdict when no
+          # matching-kind proof is present (covered == 0) is downgraded to
+          # "revise" with the required kind as guidance. Additional supporting
+          # admitted entries of another kind remain accepted once the required
+          # proof kind is covered. Raising here discarded the whole round, so
+          # the next producer repeated the same wrong kind; stronger verdicts
+          # (rework, blocked) are kept as given.
           verdicts = verdicts.map do |item|
-            kind = wrong_kind[item.fetch("target_id")]
-            next item unless kind && item.fetch("verdict") == "accepted"
+            target_id = item.fetch("target_id")
+            kind = wrong_kind[target_id]
+            next item unless kind && covered[target_id].zero? && item.fetch("verdict") == "accepted"
 
-            required = claim_by_id.fetch(item.fetch("target_id")).fetch("proof_kind")
+            required = claim_by_id.fetch(target_id).fetch("proof_kind")
             guidance = "Controller: this claim requires #{required} proof, but the evidence " \
                        "supplied #{kind}; recapture it as #{required}. Reviewer note: #{item.fetch('reason')}"
             item.merge("verdict" => "revise",
-                       "reason" => guidance.byteslice(0, MAX_STATEMENT_BYTES).scrub(""))
+                       "reason" => guidance.byteslice(0, MAX_STATEMENT_BYTES).scrub("").strip)
           end
           verdict_by_target = verdicts.to_h { |item| [ item.fetch("target_id"), item ] }
           accepted_without_proof = uncovered.select do |claim_id|

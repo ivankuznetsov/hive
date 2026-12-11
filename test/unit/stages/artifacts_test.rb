@@ -2097,6 +2097,10 @@ class StagesArtifactsTest < Minitest::Test
       assert_includes prompt, "do not cite prior"
       assert_includes prompt, "prior_evidence_json"
       assert_includes prompt, "current-attempt controller"
+      assert_includes prompt, "evidence[].claims"
+      assert_includes prompt, "requirement.claims"
+      assert_includes prompt, "requirement.exclusions"
+      assert_includes prompt, "must NEVER contain IDs from `requirement.exclusions`"
     end
   end
 
@@ -2461,6 +2465,399 @@ class StagesArtifactsTest < Minitest::Test
       ensure
         Hive::Stages::Artifacts.define_singleton_method(:run_role!, original) if original
       end
+    end
+  end
+
+  def test_producer_unknown_and_exclusion_claim_ids_route_into_bounded_repair_before_retention
+    Dir.mktmpdir("hive-artifacts-stage") do |dir|
+      task = make_artifacts_task(dir)
+      paths = %w[app/checkout.rb test/checkout_test.rb]
+      identity = {
+        "repository" => nil, "branch" => "demo",
+        "implementation_base" => "a" * 40, "merge_base" => "a" * 40,
+        "implementation_head" => "b" * 40, "changed_paths" => paths,
+        "changed_paths_digest" => Digest::SHA256.hexdigest(paths.join("\0"))
+      }
+      resolver = Struct.new(:value) { def resolve = value }.new(identity)
+      store = Hive::Artifacts::OutcomeEvidence::Store.new(
+        task: task, project: File.basename(task.project_root),
+        controller_binding: -> { { "task_generation" => "1", "recovery_epoch" => 0 } }
+      )
+      store.define_singleton_method(:materialize_review_context!) { |**| {} }
+      toolkit = stub_capture_toolkit
+      retain_calls = 0
+      real_retain = store.method(:retain_candidate!)
+      store.define_singleton_method(:retain_candidate!) do |**kwargs|
+        retain_calls += 1
+        real_retain.call(**kwargs)
+      end
+
+      cfg = {
+        "verify" => { "mode" => "disabled" },
+        "artifacts" => { "evidence" => { "producer" => { "agent" => "codex" } } }
+      }
+      producer_prompts = []
+      role_counts = Hash.new(0)
+      original = Hive::Stages::Artifacts.method(:run_role!)
+      Hive::Stages::Artifacts.define_singleton_method(:run_role!) do |role:, task:, prompt:, writable_root: nil, **|
+        role_counts[role] += 1
+        case role
+        when "inference"
+          {
+            actor: { "context_id" => "inference-1", "agent" => "codex" },
+            output: {
+              "claims" => [
+                {
+                  "id" => "claim-flow",
+                  "statement" => "A buyer can finish checkout and see confirmation.",
+                  "proof_kind" => "document",
+                  "changed_paths" => [ paths.first ]
+                }
+              ],
+              "exclusions" => [
+                {
+                  "id" => "exclude-tests",
+                  "statement" => "Unit tests support checkout without adding another user surface.",
+                  "reason" => "Supporting tests require no standalone artifact.",
+                  "changed_paths" => [ paths.last ]
+                }
+              ]
+            }
+          }
+        when "producer"
+          producer_prompts << prompt
+          FileUtils.mkdir_p(writable_root)
+          relative = Pathname.new(writable_root).relative_path_from(Pathname.new(task.folder)).to_s
+          if role_counts[role] == 1
+            File.write(File.join(writable_root, "proof.md"), "# Checkout proof\n\nConfirmed.\n")
+            File.write(File.join(writable_root, "proof.txt"), "Checkout proof: confirmed.\n")
+            File.write(File.join(writable_root, "excl.md"), "# Exclusion notes\n\nTests.\n")
+            File.write(File.join(writable_root, "excl.txt"), "Exclusion notes.\n")
+            evidence = [
+              {
+                "kind" => "document",
+                "summary" => "Document covering the checkout claim and an exclusion ID.",
+                "claims" => %w[claim-flow exclude-tests],
+                "representations" => [
+                  { "role" => "original", "media_type" => "text/markdown", "path" => "#{relative}/proof.md" },
+                  { "role" => "review", "media_type" => "text/plain", "path" => "#{relative}/proof.txt" }
+                ]
+              },
+              {
+                "kind" => "document",
+                "summary" => "Unneeded document targeting an unknown ID.",
+                "claims" => %w[unknown-id],
+                "representations" => [
+                  { "role" => "original", "media_type" => "text/markdown", "path" => "#{relative}/excl.md" },
+                  { "role" => "review", "media_type" => "text/plain", "path" => "#{relative}/excl.txt" }
+                ]
+              }
+            ]
+          else
+            # Reuse the already-written files in writable_root and return only valid requirement.claims IDs.
+            evidence = [
+              {
+                "kind" => "document",
+                "summary" => "Document covering the checkout claim.",
+                "claims" => %w[claim-flow],
+                "representations" => [
+                  { "role" => "original", "media_type" => "text/markdown", "path" => "#{relative}/proof.md" },
+                  { "role" => "review", "media_type" => "text/plain", "path" => "#{relative}/proof.txt" }
+                ]
+              }
+            ]
+          end
+          {
+            actor: { "context_id" => "producer-#{role_counts[role]}", "agent" => "codex" },
+            output: { "evidence" => evidence }
+          }
+        when "reviewer"
+          {
+            actor: { "context_id" => "reviewer-1", "agent" => "codex" },
+            output: {
+              "verdicts" => [
+                {
+                  "target_id" => "claim-flow", "verdict" => "accepted",
+                  "reason" => "The retained document verifies the bounded checkout outcome."
+                },
+                {
+                  "target_id" => "exclude-tests", "verdict" => "accepted",
+                  "reason" => "The exclusion covers only supporting tests in the frozen diff."
+                }
+              ]
+            }
+          }
+        end
+      end
+
+      result = Hive::Stages::Artifacts.run_outcome_evidence!(
+        task, cfg, identity_resolver: resolver, store: store, capture_toolkit: toolkit
+      )
+
+      assert_equal({ commit: "artifacts_collected", status: :complete }, result)
+      assert_equal 2, role_counts.fetch("producer")
+      assert_equal 1, role_counts.fetch("reviewer")
+      assert_equal 1, retain_calls, "retain_candidate! must not run on rejected claim IDs"
+      assert_includes producer_prompts.last, "exclude-tests"
+      assert_includes producer_prompts.last, "unknown-id"
+      assert_includes producer_prompts.last, "requirement.exclusions"
+      assert_includes producer_prompts.last, "claim-flow"
+      assert_equal "accepted", store.package.dig("current", "status")
+    ensure
+      Hive::Stages::Artifacts.define_singleton_method(:run_role!, original) if original
+    end
+  end
+
+  def test_producer_empty_evidence_and_recapture_non_revision_claims_route_into_bounded_repair
+    Dir.mktmpdir("hive-artifacts-stage") do |dir|
+      task = make_artifacts_task(dir)
+      paths = %w[app/checkout.rb app/receipt.rb]
+      identity = {
+        "repository" => nil, "branch" => "demo",
+        "implementation_base" => "a" * 40, "merge_base" => "a" * 40,
+        "implementation_head" => "b" * 40, "changed_paths" => paths,
+        "changed_paths_digest" => Digest::SHA256.hexdigest(paths.join("\0"))
+      }
+      resolver = Struct.new(:value) { def resolve = value }.new(identity)
+      store = Hive::Artifacts::OutcomeEvidence::Store.new(
+        task: task, project: File.basename(task.project_root),
+        controller_binding: -> { { "task_generation" => "1", "recovery_epoch" => 0 } }
+      )
+      store.define_singleton_method(:materialize_review_context!) { |**| {} }
+      toolkit = stub_capture_toolkit
+      cfg = {
+        "verify" => { "mode" => "disabled" },
+        "artifacts" => { "evidence" => { "producer" => { "agent" => "codex" } } }
+      }
+      producer_prompts = []
+      role_counts = Hash.new(0)
+      original = Hive::Stages::Artifacts.method(:run_role!)
+      Hive::Stages::Artifacts.define_singleton_method(:run_role!) do |role:, task:, prompt:, writable_root: nil, **|
+        role_counts[role] += 1
+        case role
+        when "inference"
+          {
+            actor: { "context_id" => "inference-1", "agent" => "codex" },
+            output: {
+              "claims" => [
+                {
+                  "id" => "claim-flow", "statement" => "A buyer can finish checkout and see confirmation.",
+                  "proof_kind" => "document", "changed_paths" => [ paths.first ]
+                },
+                {
+                  "id" => "claim-receipt", "statement" => "The receipt preserves the completed order details.",
+                  "proof_kind" => "document", "changed_paths" => [ paths.last ]
+                }
+              ],
+              "exclusions" => []
+            }
+          }
+        when "producer"
+          producer_prompts << prompt
+          FileUtils.mkdir_p(writable_root)
+          relative = Pathname.new(writable_root).relative_path_from(Pathname.new(task.folder)).to_s
+          File.write(File.join(writable_root, "doc.md"), "# Proof\n\nVerified.\n")
+          File.write(File.join(writable_root, "doc.txt"), "Proof: verified.\n")
+          evidence = case role_counts[role]
+          when 1
+            []
+          when 2
+            [
+              {
+                "kind" => "document", "summary" => "Initial proof covering both claims.",
+                "claims" => %w[claim-flow claim-receipt],
+                "representations" => [
+                  { "role" => "original", "media_type" => "text/markdown", "path" => "#{relative}/doc.md" },
+                  { "role" => "review", "media_type" => "text/plain", "path" => "#{relative}/doc.txt" }
+                ]
+              }
+            ]
+          when 3
+            # Recapture erroneously includes already-accepted claim-receipt.
+            [
+              {
+                "kind" => "document", "summary" => "Recapture naming an already-accepted claim.",
+                "claims" => %w[claim-flow claim-receipt],
+                "representations" => [
+                  { "role" => "original", "media_type" => "text/markdown", "path" => "#{relative}/doc.md" },
+                  { "role" => "review", "media_type" => "text/plain", "path" => "#{relative}/doc.txt" }
+                ]
+              }
+            ]
+          else
+            [
+              {
+                "kind" => "document", "summary" => "Repaired recapture targeting only claim-flow.",
+                "claims" => %w[claim-flow],
+                "representations" => [
+                  { "role" => "original", "media_type" => "text/markdown", "path" => "#{relative}/doc.md" },
+                  { "role" => "review", "media_type" => "text/plain", "path" => "#{relative}/doc.txt" }
+                ]
+              }
+            ]
+          end
+          {
+            actor: { "context_id" => "producer-#{role_counts[role]}", "agent" => "codex" },
+            output: { "evidence" => evidence }
+          }
+        when "reviewer"
+          verdicts = if role_counts[role] == 1
+            [
+              { "target_id" => "claim-flow", "verdict" => "revise", "reason" => "Needs clearer confirmation details." },
+              { "target_id" => "claim-receipt", "verdict" => "accepted", "reason" => "Receipt details are clearly proven." }
+            ]
+          else
+            [
+              { "target_id" => "claim-flow", "verdict" => "accepted", "reason" => "Recaptured confirmation details are proven." },
+              { "target_id" => "claim-receipt", "verdict" => "accepted", "reason" => "Receipt details remain clearly proven." }
+            ]
+          end
+          { actor: { "context_id" => "reviewer-#{role_counts[role]}", "agent" => "codex" }, output: { "verdicts" => verdicts } }
+        end
+      end
+
+      result = Hive::Stages::Artifacts.run_outcome_evidence!(
+        task, cfg, identity_resolver: resolver, store: store, capture_toolkit: toolkit
+      )
+
+      assert_equal({ commit: "artifacts_collected", status: :complete }, result)
+      assert_equal 4, role_counts.fetch("producer")
+      assert_equal 2, role_counts.fetch("reviewer")
+      assert_includes producer_prompts[1], "at least one evidence entry"
+      assert_includes producer_prompts[3], "claim-receipt"
+      assert_includes producer_prompts[3], "allowed revision targets"
+      assert_equal "accepted", store.package.dig("current", "status")
+    ensure
+      Hive::Stages::Artifacts.define_singleton_method(:run_role!, original) if original
+    end
+  end
+
+  def test_prefixed_poisoned_unfinalized_candidate_self_heals_and_runs_fresh_producer_on_retry
+    Dir.mktmpdir("hive-artifacts-stage") do |dir|
+      task = make_artifacts_task(dir)
+      paths = %w[app/checkout.rb test/checkout_test.rb]
+      identity = {
+        "repository" => nil, "branch" => "demo",
+        "implementation_base" => "a" * 40, "merge_base" => "a" * 40,
+        "implementation_head" => "b" * 40, "changed_paths" => paths,
+        "changed_paths_digest" => Digest::SHA256.hexdigest(paths.join("\0"))
+      }
+      resolver = Struct.new(:value) { def resolve = value }.new(identity)
+      store = Hive::Artifacts::OutcomeEvidence::Store.new(
+        task: task, project: File.basename(task.project_root),
+        controller_binding: -> { { "task_generation" => "1", "recovery_epoch" => 0 } }
+      )
+      store.define_singleton_method(:materialize_review_context!) { |**| {} }
+      requirement = store.open_generation!(
+        identity: identity,
+        claims: [
+          {
+            "id" => "claim-flow",
+            "statement" => "A buyer can finish checkout and see confirmation.",
+            "proof_kind" => "document", "changed_paths" => [ paths.first ]
+          }
+        ],
+        exclusions: [
+          {
+            "id" => "exclude-tests",
+            "statement" => "Unit tests support checkout without adding another user surface.",
+            "reason" => "Supporting tests require no standalone artifact.",
+            "changed_paths" => [ paths.last ]
+          }
+        ],
+        inference: { "context_id" => "inference-1", "agent" => "codex" }
+      )
+      generation = requirement.fetch("generation")
+
+      # Persist a valid candidate then rewrite its claims to simulate a pre-fix
+      # binary that admitted an exclusion ID in candidate.json.
+      seed_root = File.join(task.folder, "seed")
+      FileUtils.mkdir_p(seed_root)
+      File.write(File.join(seed_root, "seed.md"), "# Seed\n\nBody.\n")
+      File.write(File.join(seed_root, "seed.txt"), "Seed body.\n")
+      store.retain_candidate!(
+        generation: generation, attempt_id: "attempt-01-prefixed-poison",
+        evidence: [
+          {
+            "kind" => "document", "summary" => "Pre-fix poisoned candidate.",
+            "claims" => %w[claim-flow],
+            "representations" => [
+              { "role" => "original", "media_type" => "text/markdown", "path" => "seed/seed.md" },
+              { "role" => "review", "media_type" => "text/plain", "path" => "seed/seed.txt" }
+            ]
+          }
+        ],
+        producer: { "context_id" => "producer-old", "agent" => "codex" }
+      )
+      poison_dir = File.join(
+        task.folder, "outcome-evidence", "generations", generation,
+        "retained", "attempt-01-prefixed-poison"
+      )
+      poison_path = File.join(poison_dir, "candidate.json")
+      poison_doc = JSON.parse(File.read(poison_path))
+      poison_doc["evidence"][0]["claims"] = %w[claim-flow exclude-tests]
+      File.write(poison_path, "#{JSON.generate(poison_doc)}\n")
+
+      toolkit = stub_capture_toolkit
+      cfg = {
+        "verify" => { "mode" => "disabled" },
+        "artifacts" => { "evidence" => { "producer" => { "agent" => "codex" } } }
+      }
+      roles = []
+      original = Hive::Stages::Artifacts.method(:run_role!)
+      Hive::Stages::Artifacts.define_singleton_method(:run_role!) do |role:, task:, writable_root: nil, **|
+        roles << role
+        case role
+        when "producer"
+          FileUtils.mkdir_p(writable_root)
+          relative = Pathname.new(writable_root).relative_path_from(Pathname.new(task.folder)).to_s
+          File.write(File.join(writable_root, "fresh.md"), "# Fresh\n\nVerified.\n")
+          File.write(File.join(writable_root, "fresh.txt"), "Fresh verified.\n")
+          {
+            actor: { "context_id" => "producer-fresh", "agent" => "codex" },
+            output: {
+              "evidence" => [
+                {
+                  "kind" => "document", "summary" => "Fresh producer proof.",
+                  "claims" => %w[claim-flow],
+                  "representations" => [
+                    { "role" => "original", "media_type" => "text/markdown", "path" => "#{relative}/fresh.md" },
+                    { "role" => "review", "media_type" => "text/plain", "path" => "#{relative}/fresh.txt" }
+                  ]
+                }
+              ]
+            }
+          }
+        when "reviewer"
+          {
+            actor: { "context_id" => "reviewer-fresh", "agent" => "codex" },
+            output: {
+              "verdicts" => [
+                {
+                  "target_id" => "claim-flow", "verdict" => "accepted",
+                  "reason" => "The fresh retained document verifies the bounded outcome."
+                },
+                {
+                  "target_id" => "exclude-tests", "verdict" => "accepted",
+                  "reason" => "The exclusion covers only supporting test helpers."
+                }
+              ]
+            }
+          }
+        end
+      end
+
+      result = Hive::Stages::Artifacts.run_outcome_evidence!(
+        task, cfg, identity_resolver: resolver, store: store, capture_toolkit: toolkit
+      )
+
+      assert_equal({ commit: "artifacts_collected", status: :complete }, result)
+      assert_equal %w[producer reviewer], roles
+      refute File.exist?(poison_dir), "poisoned unfinalized candidate must be purged on retry"
+      assert_equal "accepted", store.package.dig("current", "status")
+      assert_equal 1, store.package.fetch("attempts").length
+    ensure
+      Hive::Stages::Artifacts.define_singleton_method(:run_role!, original) if original
     end
   end
 

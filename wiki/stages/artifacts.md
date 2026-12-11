@@ -137,6 +137,23 @@ capture or an approval request.
    runtime home and force an unnecessary full recapture.
    The candidate still crosses the same admission boundary before review; a second
    invalid descriptor ends the attempt.
+   Before draining the capture mailbox or retaining files, producer admission
+   (`validate_producer_candidate!`) and `OutcomeEvidence::Store`
+   (`retain_candidate!`, `record_candidate!`) validate via
+   `OutcomeEvidence::Contract.validate_evidence_claims!` that the candidate is
+   nonempty, every `evidence[].claims` ID belongs to `requirement.claims` (never
+   `requirement.exclusions` or unlisted IDs), and on targeted recapture every
+   returned claim ID is in the active `revise` targets. Violations fail fast
+   with `CandidateClaimError` naming the invalid IDs, flagging any
+   `requirement.exclusions` IDs, and listing the allowed claim or revision
+   target IDs so the producer fixes its JSON in the bounded repair turn without
+   persisting an unreviewable `candidate.json`. If a pre-fix binary already
+   persisted an unfinalized `candidate.json` that passes all custody, digest,
+   containment, and canonicality checks but fails `validate_evidence_claims!`,
+   `purge_unfinalized_candidates!` cleanly removes that unfinalized directory
+   and `pending_candidate` ignores it (without touching finalized attempts or
+   weakening tamper detection) so the next retry immediately runs a fresh
+   producer instead of deadlocking.
 7. Re-admit every retained representation deterministically: safe containment,
    size, hash, declared media type, actual image/video decode, terminal-cast or
    document structure, secret patterns, and provider provenance are checked

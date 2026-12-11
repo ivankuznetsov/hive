@@ -1213,6 +1213,206 @@ class OutcomeEvidenceStoreTest < Minitest::Test
     end
   end
 
+  def test_retain_and_record_candidate_refuse_empty_unknown_exclusion_and_non_revision_claims
+    with_store do |store, task, _controller|
+      input = requirement_input.merge(
+        exclusions: [
+          {
+            "id" => "exclusion-support",
+            "statement" => "The test helper is supporting work without a separate user surface.",
+            "reason" => "It only constructs the fixture used by the claimed behavior.",
+            "changed_paths" => [ "test/feature_test.rb" ]
+          }
+        ]
+      )
+      generation = store.open_generation!(**input).fetch("generation")
+      retained_root = File.join(task.folder, "outcome-evidence", "generations", generation, "retained")
+
+      empty_retain = assert_raises(Hive::Artifacts::OutcomeEvidence::StoreError) do
+        store.retain_candidate!(generation: generation, attempt_id: "attempt-empty", evidence: [])
+      end
+      assert_match(/at least one evidence entry/, empty_retain.message)
+      refute File.exist?(File.join(retained_root, "attempt-empty"))
+
+      bad_retain = assert_raises(Hive::Artifacts::OutcomeEvidence::CandidateClaimError) do
+        store.retain_candidate!(
+          generation: generation, attempt_id: "attempt-exclusion",
+          evidence: [ document_evidence(task, claims: %w[claim-a exclusion-support]) ],
+          producer: actor("producer-bad")
+        )
+      end
+      assert_includes bad_retain.message, '"exclusion-support"'
+      assert_includes bad_retain.message, "requirement.exclusions"
+      assert_includes bad_retain.message, '"claim-a", "claim-b"'
+      refute File.exist?(File.join(retained_root, "attempt-exclusion"))
+
+      empty_record = assert_raises(Hive::Artifacts::OutcomeEvidence::StoreError) do
+        store.record_candidate!(
+          generation: generation, attempt_id: "attempt-empty-record",
+          evidence: [], producer: actor("producer-empty")
+        )
+      end
+      assert_match(/at least one evidence entry/, empty_record.message)
+
+      retained = store.retain_candidate!(
+        generation: generation, attempt_id: "attempt-direct-record",
+        evidence: [ document_evidence(task, claims: %w[claim-a]) ]
+      )
+      bad_record = assert_raises(Hive::Artifacts::OutcomeEvidence::CandidateClaimError) do
+        store.record_candidate!(
+          generation: generation, attempt_id: "attempt-direct-record",
+          evidence: [ retained.first.merge("claims" => %w[claim-a exclusion-support]) ],
+          producer: actor("producer-direct")
+        )
+      end
+      assert_includes bad_record.message, '"exclusion-support"'
+      refute File.exist?(File.join(retained_root, "attempt-direct-record", "candidate.json"))
+
+      review = revising_review(task, actor("reviewer-1"))
+      review.fetch("verdicts") << {
+        "target_id" => "exclusion-support", "verdict" => "accepted",
+        "reason" => "The exclusion covers only supporting test helpers without a new surface."
+      }
+      store.append_attempt!(
+        generation: generation, attempt_id: "attempt-01", status: "revise",
+        evidence: [ document_evidence(task) ], producer: actor("producer-1"),
+        review: review, diagnostic: "claim-a needs revision"
+      )
+
+      recapture_retain = assert_raises(Hive::Artifacts::OutcomeEvidence::CandidateClaimError) do
+        store.retain_candidate!(
+          generation: generation, attempt_id: "attempt-02-bad",
+          evidence: [ document_evidence(task, claims: %w[claim-b]) ],
+          producer: actor("producer-2")
+        )
+      end
+      assert_includes recapture_retain.message, 'unexpected "claim-b"'
+      assert_includes recapture_retain.message, 'allowed revision targets: "claim-a"'
+      refute File.exist?(File.join(retained_root, "attempt-02-bad"))
+
+      valid_recapture = store.retain_candidate!(
+        generation: generation, attempt_id: "attempt-02-good",
+        evidence: [ document_evidence(task, claims: %w[claim-a]) ],
+        producer: actor("producer-2")
+      )
+      assert_equal "attempt-02-good", store.pending_candidate(generation: generation).fetch("attempt_id")
+      assert_equal valid_recapture, store.pending_candidate(generation: generation).fetch("evidence")
+    end
+  end
+
+  def test_prefixed_poisoned_unfinalized_candidates_are_skipped_and_purged_while_tamper_fails_closed
+    with_store do |store, task, _controller|
+      input = requirement_input.merge(
+        exclusions: [
+          {
+            "id" => "exclusion-support",
+            "statement" => "The test helper is supporting work without a separate user surface.",
+            "reason" => "It only constructs the fixture used by the claimed behavior.",
+            "changed_paths" => [ "test/feature_test.rb" ]
+          }
+        ]
+      )
+      generation = store.open_generation!(**input).fetch("generation")
+      retained_root = File.join(task.folder, "outcome-evidence", "generations", generation, "retained")
+
+      # Simulate a pre-fix finalized attempt + a pre-fix poisoned unfinalized candidate
+      # carrying an exclusion ID + a valid unfinalized candidate.
+      finalized_retained = store.retain_candidate!(
+        generation: generation, attempt_id: "attempt-01-finalized",
+        evidence: [ document_evidence(task) ], producer: actor("producer-1")
+      )
+      finalized_hashes = finalized_retained.flat_map { |entry| entry.fetch("representations").map { |rep| rep.fetch("sha256") } }
+      finalized_review = {
+        "reviewer" => actor("reviewer-1"),
+        "review_scope_hashes" => finalized_hashes,
+        "verdicts" => [
+          {
+            "target_id" => "claim-a", "verdict" => "revise",
+            "reason" => "The retained document does not directly demonstrate this bounded outcome."
+          },
+          {
+            "target_id" => "claim-b", "verdict" => "accepted",
+            "reason" => "The retained document directly verifies this bounded outcome claim."
+          },
+          {
+            "target_id" => "exclusion-support", "verdict" => "accepted",
+            "reason" => "The exclusion covers only supporting test helpers without a new surface."
+          }
+        ]
+      }
+      store.append_attempt!(
+        generation: generation, attempt_id: "attempt-01-finalized", status: "revise",
+        evidence: finalized_retained, producer: actor("producer-1"),
+        review: finalized_review, diagnostic: "claim-a requires revision"
+      )
+
+      # Write a custody-intact, schema-valid, canonical pre-fix candidate with an exclusion ID.
+      poisoned_id = "attempt-02-poisoned-exclusion"
+      poisoned_retained = store.retain_candidate!(
+        generation: generation, attempt_id: poisoned_id,
+        evidence: [ document_evidence(task, claims: %w[claim-a]) ],
+        producer: actor("producer-poisoned")
+      )
+      poisoned_path = File.join(retained_root, poisoned_id, "candidate.json")
+      poisoned_doc = JSON.parse(File.read(poisoned_path))
+      poisoned_doc["evidence"][0]["claims"] = %w[claim-a exclusion-support]
+      File.write(poisoned_path, "#{JSON.generate(poisoned_doc)}\n")
+
+      # Also write a custody-intact pre-fix recapture candidate targeting already-accepted claim-b.
+      non_revision_id = "attempt-03-poisoned-recapture"
+      store.retain_candidate!(
+        generation: generation, attempt_id: non_revision_id,
+        evidence: [ document_evidence(task, claims: %w[claim-a]) ],
+        producer: actor("producer-nonrev")
+      )
+      non_revision_path = File.join(retained_root, non_revision_id, "candidate.json")
+      non_revision_doc = JSON.parse(File.read(non_revision_path))
+      non_revision_doc["evidence"][0]["claims"] = %w[claim-a claim-b]
+      File.write(non_revision_path, "#{JSON.generate(non_revision_doc)}\n")
+
+      # pending_candidate must skip both poisoned candidates cleanly (read-only, no StoreError).
+      assert_nil store.pending_candidate(generation: generation)
+      assert File.exist?(poisoned_path)
+      assert File.exist?(non_revision_path)
+
+      # purge_unfinalized_candidates! removes both poisoned unfinalized directories
+      # while keeping the finalized attempt intact.
+      store.purge_unfinalized_candidates!(generation: generation)
+      assert_equal [ "attempt-01-finalized" ], Dir.children(retained_root)
+      assert_equal [ "attempt-01-finalized" ], store.attempts(generation: generation).map { |a| a.fetch("attempt_id") }
+      assert_equal poisoned_retained.first.fetch("kind"), "document"
+
+      # Tampered symlink at candidate.json still fails closed in both methods.
+      symlink_id = "attempt-04-symlink"
+      store.retain_candidate!(
+        generation: generation, attempt_id: symlink_id,
+        evidence: [ document_evidence(task, claims: %w[claim-a]) ]
+      )
+      target = File.join(task.folder, "outside-candidate.json")
+      File.write(target, "{}\n")
+      File.symlink(target, File.join(retained_root, symlink_id, "candidate.json"))
+      assert_raises(Hive::Artifacts::OutcomeEvidence::StoreError) { store.pending_candidate(generation: generation) }
+      assert_raises(Hive::Artifacts::OutcomeEvidence::StoreError) { store.purge_unfinalized_candidates!(generation: generation) }
+      FileUtils.remove_entry_secure(File.join(retained_root, symlink_id))
+
+      # Tampering a finalized attempt with an unknown claim ID remains 100% fail-closed.
+      attempt_file = File.join(
+        task.folder, "outcome-evidence", "generations", generation, "attempts", "attempt-01-finalized.json"
+      )
+      tampered_attempt = JSON.parse(File.read(attempt_file))
+      tampered_attempt["evidence"][0]["claims"] = %w[claim-a exclusion-support]
+      File.write(attempt_file, "#{JSON.generate(tampered_attempt)}\n")
+      store.publish_blocked!(
+        generation: generation, reason: "review_blocked",
+        failed_targets: [ "claim-a" ], reviewer_reasons: [ "The claim needs rework." ],
+        attempt_ids: [ "attempt-01-finalized" ]
+      )
+      assert_raises(Hive::Artifacts::OutcomeEvidence::CandidateClaimError) { store.package }
+      assert_raises(Hive::Artifacts::OutcomeEvidence::CandidateClaimError) { store.package_metadata }
+      refute store.accepted?(generation: generation)
+    end
+  end
+
   private
 
   def plain_copy(value)

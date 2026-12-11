@@ -329,6 +329,7 @@ module Hive
                 producer_permission_arguments: capture_toolkit.producer_permission_arguments,
                 producer_runtime_policy: capture_toolkit.producer_runtime_policy
               ) do |candidate, _actor|
+                validate_producer_candidate!(requirement, prior, revision, candidate)
                 capture_toolkit.drain_mailbox!
                 capture_toolkit.verify_session_health!(candidate)
                 capture_toolkit.verify_captures!(candidate)
@@ -982,6 +983,19 @@ module Hive
         end
       end
 
+      def validate_producer_candidate!(requirement, prior, revision, candidate)
+        if Array(candidate).empty?
+          raise Hive::Artifacts::OutcomeEvidence::StoreError,
+                "producer evidence must contain at least one evidence entry"
+        end
+
+        revision_targets = prior ? Array(revision).map { |item| item.fetch("target_id") } : nil
+        Hive::Artifacts::OutcomeEvidence::Contract.validate_evidence_claims!(
+          requirement: requirement, evidence: candidate,
+          revision_targets: revision_targets
+        )
+      end
+
       def merge_candidate_evidence!(prior, replacements, revision)
         return replacements unless prior
 
@@ -989,10 +1003,14 @@ module Hive
         replacement_claims = Array(replacements).flat_map do |entry|
           Array(entry.fetch("claims"))
         end.uniq
-        unless replacement_claims.any? &&
-               (replacement_claims - target_ids).empty?
-          raise Hive::Artifacts::OutcomeEvidence::StoreError,
-                "targeted recapture may replace only claims requested for revision"
+        unexpected = replacement_claims - target_ids
+        if replacement_claims.empty? || !unexpected.empty?
+          message = "targeted recapture may replace only claims requested for revision"
+          unless unexpected.empty?
+            message = "#{message}: unexpected #{unexpected.map(&:inspect).join(', ')}; " \
+                      "allowed revision targets: #{target_ids.map(&:inspect).join(', ')}"
+          end
+          raise Hive::Artifacts::OutcomeEvidence::CandidateClaimError, message
         end
 
         preserved = Array(prior.fetch("evidence")).filter_map do |entry|

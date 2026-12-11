@@ -173,6 +173,14 @@ module Hive
             requirement_path(generation), schema: SCHEMAS.fetch(:requirement),
             label: "outcome-evidence requirement"
           )
+          raw_entries = Array(evidence)
+          if raw_entries.empty?
+            raise StoreError, "outcome-evidence candidate requires at least one evidence entry"
+          end
+          Contract.validate_evidence_claims!(
+            requirement: requirement, evidence: raw_entries,
+            revision_targets: recapture_claim_ids(requirement, attempts(generation: generation))
+          )
           ensure_generation_directories!(generation)
           retained_root = File.join(generation_root(generation), "retained")
           ensure_private_directory!(retained_root, "outcome-evidence retained directory")
@@ -185,7 +193,7 @@ module Hive
           end
           relative_attempt_root = Pathname.new(attempt_root)
             .relative_path_from(Pathname.new(@task.folder)).to_s
-          entries = Array(evidence).map.with_index do |entry, index|
+          entries = raw_entries.map.with_index do |entry, index|
             Proof.materialize_producer!(
               entry, task_folder: @task.folder,
               expected_head: requirement.dig("implementation", "implementation_head"),
@@ -214,6 +222,10 @@ module Hive
             requirement: requirement, generation: generation,
             attempt_id: attempt_id, evidence: evidence
           )
+          Contract.validate_evidence_claims!(
+            requirement: requirement, evidence: entries,
+            revision_targets: recapture_claim_ids(requirement, attempts(generation: generation))
+          )
           canonical_producer = producer.to_h.transform_keys(&:to_s)
           canonical_producer["model"] ||= "provider-default"
           canonical_producer["effort"] ||= "default"
@@ -239,42 +251,65 @@ module Hive
           ensure_generation_directories!(generation)
           retained = File.join(generation_root(generation), "retained")
           ensure_private_directory!(retained, "retained evidence")
+          requirement = nil
+          revision_targets = nil
           Dir.children(retained).each do |id|
             validate_id!(id, "attempt ID")
             directory = File.join(retained, id)
             reject_symlink!(directory, "retained attempt")
-            next if File.exist?(candidate_path(generation, id)) || File.exist?(attempt_path(generation, id))
+            attempt_file = attempt_path(generation, id)
+            reject_symlink!(attempt_file, "outcome-evidence attempt")
+            next if File.exist?(attempt_file)
+
+            candidate_file = candidate_path(generation, id)
+            reject_symlink!(candidate_file, "outcome-evidence candidate")
+            if File.exist?(candidate_file)
+              unless requirement
+                requirement = requirement(generation: generation)
+                revision_targets = recapture_claim_ids(requirement, attempts(generation: generation))
+              end
+              begin
+                load_pending_candidate!(
+                  requirement: requirement, generation: generation,
+                  attempt_id: id, revision_targets: revision_targets
+                )
+                next
+              rescue CandidateClaimError
+                # Discard pre-fix or unmergeable unfinalized candidates so retries self-heal.
+              end
+            end
             FileUtils.remove_entry_secure(directory)
           end
         end
 
         def pending_candidate(generation:)
           generation = validate_digest!(generation, "generation")
-          recorded = attempts(generation: generation).map { |attempt| attempt.fetch("attempt_id") }
+          history = attempts(generation: generation)
+          recorded = history.map { |attempt| attempt.fetch("attempt_id") }
           directory = File.join(generation_root(generation), "retained")
+          requirement = nil
+          revision_targets = nil
           candidates = Dir.children(directory).filter_map do |attempt_id|
             validate_id!(attempt_id, "attempt ID")
             next if recorded.include?(attempt_id)
 
+            reject_symlink!(File.join(directory, attempt_id), "retained attempt")
             path = candidate_path(generation, attempt_id)
+            reject_symlink!(path, "outcome-evidence candidate")
             next unless File.file?(path)
 
-            candidate = read_document(
-              path, schema: SCHEMAS.fetch(:candidate), label: "outcome-evidence candidate"
-            )
-            requirement = requirement(generation: generation)
-            expected = [ @task.slug.to_s, @project, generation, attempt_id ]
-            unless candidate.values_at("task", "project", "generation", "attempt_id") == expected
-              raise StoreError, "outcome-evidence candidate contradicts its custody path"
+            unless requirement
+              requirement = requirement(generation: generation)
+              revision_targets = recapture_claim_ids(requirement, history)
             end
-            canonical = canonical_candidate_evidence!(
-              requirement: requirement, generation: generation,
-              attempt_id: attempt_id, evidence: candidate.fetch("evidence")
-            )
-            unless canonical == candidate.fetch("evidence")
-              raise StoreError, "retained outcome-evidence candidate is not canonical"
+            begin
+              load_pending_candidate!(
+                requirement: requirement, generation: generation,
+                attempt_id: attempt_id, revision_targets: revision_targets
+              )
+            rescue CandidateClaimError
+              nil
             end
-            candidate
           end
           candidates.max_by { |candidate| candidate.fetch("recorded_at") }
         rescue Errno::ENOENT
@@ -1047,11 +1082,51 @@ module Hive
           end
         end
 
+        def load_pending_candidate!(requirement:, generation:, attempt_id:, revision_targets:)
+          candidate = read_document(
+            candidate_path(generation, attempt_id),
+            schema: SCHEMAS.fetch(:candidate), label: "outcome-evidence candidate"
+          )
+          expected = [ @task.slug.to_s, @project, generation, attempt_id ]
+          unless candidate.values_at("task", "project", "generation", "attempt_id") == expected
+            raise StoreError, "outcome-evidence candidate contradicts its custody path"
+          end
+          canonical = canonical_candidate_evidence!(
+            requirement: requirement, generation: generation,
+            attempt_id: attempt_id, evidence: candidate.fetch("evidence")
+          )
+          unless canonical == candidate.fetch("evidence")
+            raise StoreError, "retained outcome-evidence candidate is not canonical"
+          end
+          Contract.validate_evidence_claims!(
+            requirement: requirement, evidence: canonical,
+            revision_targets: revision_targets
+          )
+          candidate
+        end
+
+        def recapture_claim_ids(requirement, history)
+          prior = history.last
+          return nil unless prior&.fetch("status") == "revise"
+
+          claim_ids = requirement.fetch("claims").map { |claim| claim.fetch("id").to_s }
+          prior.dig("review", "verdicts").to_a.filter_map do |verdict|
+            next unless verdict.fetch("verdict") == "revise"
+
+            target = verdict.fetch("target_id").to_s
+            target if claim_ids.include?(target)
+          end
+        end
+
         def canonical_candidate_evidence!(requirement:, generation:, attempt_id:, evidence:)
+          raw_entries = Array(evidence)
+          if raw_entries.empty?
+            raise StoreError, "outcome-evidence candidate requires at least one evidence entry"
+          end
           relative_root = Pathname.new(
             File.join(generation_root(generation), "retained", attempt_id)
           ).relative_path_from(Pathname.new(@task.folder)).to_s
-          Array(evidence).map do |entry|
+          raw_entries.map do |entry|
             canonical = Proof.admit!(
               entry, task_folder: @task.folder,
               expected_head: requirement.dig("implementation", "implementation_head")

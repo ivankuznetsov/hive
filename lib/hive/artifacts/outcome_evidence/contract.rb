@@ -68,6 +68,7 @@ module Hive
 
           entries = Array(evidence)
           claims = requirement.fetch("claims")
+          validate_evidence_claims!(requirement: requirement, evidence: entries)
           claim_by_id = claims.to_h { |item| [ item.fetch("id"), item ] }
           covered = Hash.new(0)
           wrong_kind = {}
@@ -75,8 +76,7 @@ module Hive
           entries.each do |entry|
             kind = entry.fetch("kind").to_s
             Array(entry.fetch("claims")).each do |claim_id|
-              claim = claim_by_id[claim_id.to_s]
-              raise StoreError, "evidence names unknown claim #{claim_id.inspect}" unless claim
+              claim = claim_by_id.fetch(claim_id.to_s)
               unless claim.fetch("proof_kind") == kind
                 wrong_kind[claim.fetch("id")] ||= kind
                 next
@@ -150,6 +150,45 @@ module Hive
           }
         rescue KeyError => e
           raise StoreError, "outcome-evidence review is missing #{e.key}"
+        end
+
+        def validate_evidence_claims!(requirement:, evidence:, revision_targets: nil)
+          allowed_ids = Array(requirement.fetch("claims")).map { |item| item.fetch("id").to_s }
+          allowed_set = allowed_ids.to_set
+          exclusion_set = Array(requirement.fetch("exclusions", [])).map { |item| item.fetch("id").to_s }.to_set
+          claim_ids = []
+          Array(evidence).each do |raw|
+            entry = object!(raw, "outcome evidence")
+            Array(entry.fetch("claims")).each { |claim_id| claim_ids << claim_id.to_s }
+          end
+          claim_ids.uniq!
+
+          unknown = claim_ids.reject { |id| allowed_set.include?(id) }
+          unless unknown.empty?
+            exclusions = unknown.select { |id| exclusion_set.include?(id) }
+            parts = [ "evidence names unknown claim(s): #{unknown.map(&:inspect).join(', ')}" ]
+            unless exclusions.empty?
+              parts << "requirement.exclusions IDs (#{exclusions.map(&:inspect).join(', ')}) " \
+                       "must not appear in evidence[].claims"
+            end
+            parts << "allowed requirement.claims IDs: #{allowed_ids.map(&:inspect).join(', ')}"
+            raise CandidateClaimError, parts.join("; ")
+          end
+
+          return if revision_targets.nil?
+
+          targets = Array(revision_targets).map(&:to_s)
+          unexpected = claim_ids - targets
+          return if claim_ids.any? && unexpected.empty?
+
+          message = "targeted recapture may replace only claims requested for revision"
+          unless unexpected.empty?
+            message = "#{message}: unexpected #{unexpected.map(&:inspect).join(', ')}; " \
+                      "allowed revision targets: #{targets.map(&:inspect).join(', ')}"
+          end
+          raise CandidateClaimError, message
+        rescue KeyError => e
+          raise StoreError, "outcome evidence is missing #{e.key}"
         end
 
         def canonical_targets(value, kind:)

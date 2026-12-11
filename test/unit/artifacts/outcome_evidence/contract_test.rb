@@ -566,6 +566,95 @@ class OutcomeEvidenceContractTest < Minitest::Test
     assert_equal "review output is missing verdicts", missing.message
   end
 
+  def test_validate_evidence_claims_rejects_unknown_exclusions_missing_claims_and_non_revision_targets
+    paths = %w[app/checkout.rb test/checkout_test.rb]
+    requirement = Contract.requirement!(
+      implementation: { "changed_paths" => paths },
+      claims: [
+        claim("claim-flow", "A buyer can finish checkout and see confirmation.", "document", [ paths.first ]),
+        claim("claim-receipt", "The completed purchase retains its visible receipt details.", "document", [ paths.first ])
+      ],
+      exclusions: [
+        exclusion("exclude-tests", "The regression test supports the checkout outcome without adding one.", [ paths.last ])
+      ],
+      inference: { "context_id" => "inference-1", "agent" => "codex" }
+    )
+
+    assert_nil Contract.validate_evidence_claims!(
+      requirement: requirement,
+      evidence: [ { "kind" => "document", "claims" => [ "claim-flow" ] } ]
+    )
+    assert_nil Contract.validate_evidence_claims!(
+      requirement: requirement,
+      evidence: [ { "kind" => "document", "claims" => [ "claim-flow" ] } ],
+      revision_targets: [ "claim-flow" ]
+    )
+
+    exclusion_error = assert_raises(Hive::Artifacts::OutcomeEvidence::CandidateClaimError) do
+      Contract.validate_evidence_claims!(
+        requirement: requirement,
+        evidence: [
+          { "kind" => "document", "claims" => %w[claim-flow exclude-tests] },
+          { "kind" => "document", "claims" => %w[ghost-claim] }
+        ]
+      )
+    end
+    assert_kind_of Hive::Artifacts::OutcomeEvidence::StoreError, exclusion_error
+    assert_includes exclusion_error.message, '"exclude-tests", "ghost-claim"'
+    assert_includes exclusion_error.message, 'requirement.exclusions IDs ("exclude-tests") must not appear in evidence[].claims'
+    assert_includes exclusion_error.message, 'allowed requirement.claims IDs: "claim-flow", "claim-receipt"'
+
+    unknown_only = assert_raises(Hive::Artifacts::OutcomeEvidence::CandidateClaimError) do
+      Contract.validate_evidence_claims!(
+        requirement: requirement,
+        evidence: [ { "kind" => "document", "claims" => [ "ghost-claim" ] } ]
+      )
+    end
+    assert_includes unknown_only.message, '"ghost-claim"'
+    refute_includes unknown_only.message, "requirement.exclusions"
+    assert_includes unknown_only.message, 'allowed requirement.claims IDs: "claim-flow", "claim-receipt"'
+
+    recapture_error = assert_raises(Hive::Artifacts::OutcomeEvidence::CandidateClaimError) do
+      Contract.validate_evidence_claims!(
+        requirement: requirement,
+        evidence: [ { "kind" => "document", "claims" => %w[claim-flow claim-receipt] } ],
+        revision_targets: [ "claim-flow" ]
+      )
+    end
+    assert_includes recapture_error.message, 'unexpected "claim-receipt"'
+    assert_includes recapture_error.message, 'allowed revision targets: "claim-flow"'
+
+    empty_recapture = assert_raises(Hive::Artifacts::OutcomeEvidence::CandidateClaimError) do
+      Contract.validate_evidence_claims!(
+        requirement: requirement,
+        evidence: [ { "kind" => "document", "claims" => [] } ],
+        revision_targets: [ "claim-flow" ]
+      )
+    end
+    assert_equal "targeted recapture may replace only claims requested for revision", empty_recapture.message
+
+    missing_claims = assert_raises(Hive::Artifacts::OutcomeEvidence::StoreError) do
+      Contract.validate_evidence_claims!(requirement: requirement, evidence: [ { "kind" => "document" } ])
+    end
+    assert_equal "outcome evidence is missing claims", missing_claims.message
+
+    review_error = assert_raises(Hive::Artifacts::OutcomeEvidence::CandidateClaimError) do
+      Contract.review!(
+        requirement: requirement,
+        evidence: [
+          {
+            "kind" => "document", "claims" => [ "exclude-tests" ],
+            "representations" => [ { "sha256" => "a" * 64 } ]
+          }
+        ],
+        producer: { "context_id" => "producer-1", "agent" => "codex" },
+        reviewer: { "context_id" => "reviewer-1", "agent" => "codex" },
+        output: { "review_scope_hashes" => [ "a" * 64 ], "verdicts" => [] }
+      )
+    end
+    assert_includes review_error.message, '"exclude-tests"'
+  end
+
   private
 
   def claim(id, statement, proof_kind, paths)

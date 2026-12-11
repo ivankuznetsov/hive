@@ -9,6 +9,7 @@ module Hive
       class Error < Hive::Error; end
       class ResolutionError < Error; end
       class StoreError < Error; end
+      class CandidateClaimError < StoreError; end
 
       module Document
         class DuplicateKeyError < JSON::ParserError; end

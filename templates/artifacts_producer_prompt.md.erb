@@ -154,7 +154,10 @@ Return only `{ "evidence": [...] }`. Every task-produced entry has this exact
 minimal shape: `{ "kind": "screenshot|video|terminal|document", "summary":
 "...", "claims": ["claim-id"], "representations": [ { "role": "original",
 "media_type": "...", "path": "..." }, { "role": "review", "media_type":
-"...", "path": "..." } ] }`. Hive observes source identity, byte sizes,
+"...", "path": "..." } ] }`. Every ID in `evidence[].claims` may ONLY come from
+`requirement.claims` and must NEVER contain IDs from `requirement.exclusions`
+(or any unlisted ID); exclusions are reviewed directly against the frozen diff
+and require no evidence entries. Hive observes source identity, byte sizes,
 SHA-256 hashes, and rendering during custody transfer; do not calculate or
 return those mechanical fields. Screenshot original/review media types
 are `image/png`, `image/jpeg`, or `image/webp`. Video original/review media types

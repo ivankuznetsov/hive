@@ -256,7 +256,7 @@ module Hive::AgentSupport::Pi::Runtime
         pi.registerTool(defineTool({
           name: "evidence_browser",
           label: "Capture browser evidence",
-          description: "Run one controller-admitted browser capture action. Pass the complete action argv, beginning with open, snapshot, click, fill, wait, screenshot, or record.",
+          description: "Run one controller-admitted browser capture action. Pass the complete action argv, beginning with open, snapshot, click, fill, fill-env, wait, screenshot, or record. Use fill-env <selector> <ENV_KEY> to fill verification environment keys listed in env_keys controller-side without exposing secret values.",
           parameters: Type.Object({
             argv: Type.Array(Type.String({ minLength: 1, maxLength: 4096 }), {
               minItems: 1, maxItems: 64

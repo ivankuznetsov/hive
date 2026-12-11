@@ -22,6 +22,8 @@ module Hive
       MAX_VIDEO_DURATION_SECONDS = 30
       AUTO_STOP_VIDEO_SECONDS = 25
       MEDIA_NAME = /\A[a-z][a-z0-9_-]{0,63}\.(?:png|webm)\z/
+      ENV_KEY_NAME = /\A[A-Za-z_][A-Za-z0-9_]*\z/
+      MIN_AMBIENT_SCRUB_BYTES = 4
       INTERACTION_COMMANDS = %w[
         snapshot click dblclick fill type press keydown keyup hover focus check
         uncheck select scroll scrollintoview wait get is find errors
@@ -34,7 +36,7 @@ module Hive
       class GatewayError < Hive::Error; end
 
       def initialize(environment:, argv_prefix:, writable_root:, origin:,
-                     runner: nil, on_publish: nil,
+                     runner: nil, on_publish: nil, verify_env: {},
                      max_media_bytes: 256 * 1024 * 1024,
                      ffprobe_path: nil, video_duration_probe: nil,
                      recording_deadline_seconds: AUTO_STOP_VIDEO_SECONDS)
@@ -44,6 +46,8 @@ module Hive
         @origin = URI.parse(origin.to_s)
         @runner = runner || method(:run_command)
         @on_publish = on_publish
+        @verify_env_source = verify_env.respond_to?(:call) ? verify_env : normalize_verify_env(verify_env)
+        @filled_secrets = []
         @max_media_bytes = Integer(max_media_bytes)
         @ffprobe_path = ffprobe_path&.to_s
         @video_duration_probe = video_duration_probe ||
@@ -78,14 +82,24 @@ module Hive
       end
 
       def call(argv)
+        verify_env = nil
         argv = validate_argv!(argv)
-        stdout, stderr, status = execute(argv)
+        if argv.first == "fill-env"
+          verify_env = current_verify_env
+          stdout, stderr, status = execute_fill_env(argv, verify_env)
+        else
+          stdout, stderr, status = execute(argv)
+        end
         {
           "ok" => status.zero?, "status" => status,
-          "stdout" => bounded(stdout), "stderr" => bounded(stderr)
+          "stdout" => bounded(scrub_output(stdout, verify_env: verify_env)),
+          "stderr" => bounded(scrub_output(stderr, verify_env: verify_env))
         }
       rescue TypeError, GatewayError => e
-        { "ok" => false, "status" => 64, "stdout" => "", "stderr" => e.message }
+        {
+          "ok" => false, "status" => 64, "stdout" => "",
+          "stderr" => bounded(scrub_output(e.message, verify_env: verify_env))
+        }
       rescue StandardError
         {
           "ok" => false, "status" => 70, "stdout" => "",
@@ -94,13 +108,15 @@ module Hive
       end
 
       def collect_page_errors!
-        result = call(%w[errors --json])
-        payload = JSON.parse(result.fetch("stdout")) if result.fetch("ok")
+        stdout, _stderr, status = execute(%w[errors --json])
+        payload = JSON.parse(bounded(stdout)) if status.zero?
         errors = payload.dig("data", "errors") if payload.is_a?(Hash) && payload["success"] == true
-        return errors if errors.is_a?(Array)
+        return scrub_value(errors) if errors.is_a?(Array)
 
         raise Hive::ConfigError, "browser page errors could not be inspected"
-      rescue JSON::ParserError, TypeError
+      rescue Hive::ConfigError
+        raise
+      rescue StandardError
         raise Hive::ConfigError, "browser page errors could not be inspected"
       end
 
@@ -123,6 +139,7 @@ module Hive
         return validate_open!(argv) if command == "open"
         return validate_screenshot!(argv) if command == "screenshot"
         return validate_record!(argv) if command == "record"
+        return validate_fill_env!(argv) if command == "fill-env"
         unless INTERACTION_COMMANDS.include?(command)
           raise GatewayError, "browser command #{command.inspect} is not admitted"
         end
@@ -177,6 +194,92 @@ module Hive
           private: private_media_path(name), public: public_media_path(name)
         }
         [ "record", "start", @pending_record.fetch(:private), *argv.drop(3) ]
+      end
+
+      def validate_fill_env!(argv)
+        unless argv.length == 3
+          raise GatewayError, "browser fill-env requires SELECTOR and ENV_KEY"
+        end
+        selector = argv.fetch(1)
+        env_key = argv.fetch(2)
+        if selector.start_with?("-")
+          raise GatewayError, "browser fill-env selector must not start with '-'"
+        end
+        unless env_key.match?(ENV_KEY_NAME)
+          raise GatewayError, "browser fill-env key #{env_key.inspect} is invalid"
+        end
+        argv
+      end
+
+      def execute_fill_env(argv, verify_env)
+        selector = argv.fetch(1)
+        env_key = argv.fetch(2)
+        value = resolve_verify_env_value!(verify_env, env_key)
+        @filled_secrets << value unless @filled_secrets.include?(value)
+        payload = JSON.generate([ [ "fill", selector, value ] ])
+        stdout, stderr, status = @runner.call(
+          @environment, @argv_prefix + %w[batch --bail], stdin_data: payload
+        )
+        [ stdout.to_s, stderr.to_s, Integer(status) ]
+      end
+
+      def resolve_verify_env_value!(verify_env, env_key)
+        value = verify_env[env_key]
+        if value.nil? || value.empty?
+          raise GatewayError,
+                "browser fill-env key #{env_key.inspect} is not available in verification environment"
+        end
+        if value.bytesize > MAX_ARGUMENT_BYTES || value.include?("\0")
+          raise GatewayError, "browser fill-env value for #{env_key.inspect} is invalid"
+        end
+        value
+      end
+
+      def current_verify_env
+        return @verify_env_source unless @verify_env_source.respond_to?(:call)
+
+        normalize_verify_env(@verify_env_source.call)
+      end
+
+      def normalize_verify_env(source)
+        source.to_h.each_with_object({}) do |(key, value), normalized|
+          normalized[key.to_s.dup.freeze] = value.to_s.dup.freeze
+        end.freeze
+      end
+
+      def scrub_output(source, verify_env: nil)
+        text = source.to_s.dup.force_encoding(Encoding::UTF_8).scrub
+        secrets = secret_values_for_scrubbing(verify_env)
+        return text if secrets.empty?
+
+        secrets.reduce(text) { |result, secret| result.gsub(secret, "[REDACTED]") }
+      end
+
+      def scrub_value(value)
+        case value
+        when String
+          scrub_output(value)
+        when Array
+          value.map { |item| scrub_value(item) }
+        when Hash
+          value.transform_values { |item| scrub_value(item) }
+        else
+          value
+        end
+      end
+
+      def secret_values_for_scrubbing(verify_env)
+        raw = @filled_secrets.dup
+        if verify_env
+          verify_env.each_value do |value|
+            raw << value if value.bytesize >= MIN_AMBIENT_SCRUB_BYTES
+          end
+        end
+        candidates = raw.flat_map do |value|
+          escaped = JSON.generate(value)[1..-2]
+          escaped == value ? [ value ] : [ value, escaped ]
+        end
+        candidates.reject(&:empty?).uniq.sort_by { |value| -value.bytesize }
       end
 
       def validate_url!(source)
@@ -373,12 +476,13 @@ module Hive
         end
       end
 
-      def run_command(environment, argv)
+      def run_command(environment, argv, stdin_data: nil)
+        stdin = write_stdin_file(stdin_data) if stdin_data
         stdout = Tempfile.new([ "browser-stdout", ".log" ], @private_root)
         stderr = Tempfile.new([ "browser-stderr", ".log" ], @private_root)
         pid = Process.spawn(
           environment, *argv, chdir: @private_root, pgroup: true,
-          in: File::NULL, out: stdout, err: stderr, unsetenv_others: true
+          in: stdin || File::NULL, out: stdout, err: stderr, unsetenv_others: true
         )
         status = Timeout.timeout(COMMAND_TIMEOUT_SECONDS) { Process.wait2(pid).last }
         [ read_output(stdout), read_output(stderr), status.exitstatus || 1 ]
@@ -393,8 +497,18 @@ module Hive
         rescue Errno::ECHILD
           nil
         end
+        stdin&.close!
         stdout&.close!
         stderr&.close!
+      end
+
+      def write_stdin_file(data)
+        file = Tempfile.new([ "browser-stdin", ".json" ], @private_root)
+        file.binmode
+        file.write(data)
+        file.flush
+        file.rewind
+        file
       end
 
       def read_output(file)

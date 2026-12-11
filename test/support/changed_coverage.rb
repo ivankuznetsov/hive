@@ -23,6 +23,7 @@ module HiveChangedCoverage
   # Deliberate source-to-test exceptions where naming conventions do not hold.
   # Values are repo-relative test files or empty arrays (no focused test).
   SOURCE_TEST_OVERRIDES = {
+    "lib/hive/agent_support/pi/runtime.rb" => [ "test/unit/workflow_package/runtime_policy_test.rb" ],
     "lib/hive/linux_subreaper.rb" => %w[
       test/unit/verify/custody_test.rb
       test/unit/web/project_capture_provider_test.rb

@@ -3,7 +3,7 @@ title: hive evidence
 type: command
 source: lib/hive/commands/evidence.rb, lib/hive/artifacts/browser_gateway.rb, lib/hive/artifacts/terminal_recorder.rb, lib/hive/artifacts/managed_project_server.rb
 created: 2026-08-14
-updated: 2026-08-31
+updated: 2026-12-11
 tags: [command, artifacts, evidence, recovery]
 ---
 
@@ -39,6 +39,7 @@ Inside a producer context, Hive also issues:
 ```sh
 hive evidence terminal NAME --json -- COMMAND...
 hive evidence browser snapshot -i
+hive evidence browser fill-env SELECTOR ENV_KEY
 hive evidence browser screenshot NAME.png --full
 hive evidence browser record start NAME.webm
 hive evidence browser record stop
@@ -72,7 +73,11 @@ mailbox; the producer does not execute the PTY recorder or browser gateway.
 The browser form therefore never receives agent-browser's raw socket. Hive
 fixes the session, managed Chrome executable, one `.invalid` origin, and
 loopback proxy. The gateway admits navigation, snapshots,
-interaction, safe basename screenshots, and WebM recording; rejects other
+interaction, controller-side `fill-env SELECTOR ENV_KEY` (resolving only
+non-empty keys from the active verification adapter's `env`, never host `ENV`,
+executing via `agent-browser batch --bail` over private stdin so flag-shaped or
+leading-`-` secrets stay off `argv`, and scrubbing resolved secrets from stdout,
+stderr, and error replies), safe basename screenshots, and WebM recording; rejects other
 origins, path syntax, filesystem-export commands, and socket/session overrides;
 and exclusively publishes media from a controller-private staging directory into
 the attempt root. Hive records a path/size/digest/media-type receipt for every

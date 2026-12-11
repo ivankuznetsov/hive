@@ -72,8 +72,15 @@ When `web.server.status` is `ready`, the issued page is open; begin with
 `snapshot -i`. When `web.server` is null, first start the changed project's application
 on the exact `web.app_endpoint` port without detaching it, then `open web.origin`
 and begin with `snapshot -i`. After that, use
-interaction commands, `screenshot NAME.png [--full|--annotate]`, and
-`record start NAME.webm`/`record stop`. Use safe basename-only media names;
+interaction commands, `fill-env SELECTOR ENV_KEY`,
+`screenshot NAME.png [--full|--annotate]`, and
+`record start NAME.webm`/`record stop`. For any verification environment key
+listed in `env_keys` (such as a seeded fixture password), call
+`fill-env <selector> <ENV_KEY>` (for example
+`hive evidence browser fill-env @e5 PASSWORD_KEY` or `evidence_browser` with
+`["fill-env", "@e5", "PASSWORD_KEY"]`) so Hive resolves the secret
+controller-side rather than typing literal `$VAR` or exposing private values.
+Use safe basename-only media names;
 Hive returns the published task-relative attempt path.
 Re-snapshot after navigation or dynamic changes. Use the fewest truthful
 artifacts: one representation may establish multiple related claims with the

@@ -531,6 +531,20 @@ class AgentGitGateTest < Minitest::Test
       assert_equal "two\n", Hive::AgentGitGate.read(
         repo, :object_content, oid: head, path: "two.txt"
       ).stdout
+      assert_equal "two\n", Hive::AgentGitGate.read(
+        repo, :blob_content, oid: head, path: "two.txt"
+      ).stdout
+      assert_equal [ base ], Hive::AgentGitGate.read(
+        repo, :merge_bases, base_oid: base, head_oid: head
+      ).stdout.lines.map(&:strip)
+      FileUtils.mkdir_p(File.join(repo, "dir"))
+      File.write(File.join(repo, "dir", "inside.txt"), "inside\n")
+      run!("git", "-C", repo, "add", "dir/inside.txt")
+      run!("git", "-C", repo, "update-index", "--add", "--cacheinfo", "160000,#{base},sub")
+      run!("git", "-C", repo, "commit", "-q", "-m", "tree and gitlink")
+      non_blob_head = run!("git", "-C", repo, "rev-parse", "HEAD").strip
+      refute Hive::AgentGitGate.read(repo, :blob_content, oid: non_blob_head, path: "dir").success?
+      refute Hive::AgentGitGate.read(repo, :blob_content, oid: non_blob_head, path: "sub").success?
       assert_equal [ "two.txt" ], Hive::AgentGitGate.read(
         repo, :changed_paths, base_oid: base, head_oid: head
       ).stdout.split("\0")
@@ -1047,6 +1061,48 @@ class AgentGitGateTest < Minitest::Test
         )
       end
       assert_includes error.message, "invalid expectation type"
+    end
+  end
+
+  def test_public_helpers_bounded_reads_and_stale_materialization_pruning
+    with_local_remote do |repo, remote|
+      run!("git", "-C", repo, "remote", "add", "origin", remote)
+      base_branch = run!("git", "-C", repo, "symbolic-ref", "--short", "HEAD").strip
+      base = run!("git", "-C", repo, "rev-parse", "HEAD").strip
+      run!("git", "-C", repo, "checkout", "--quiet", "-b", "feature")
+      head = commit_file(repo, "feature.txt", "feature\n", "feature")
+
+      assert_equal base, Hive::AgentGitGate.change_base(repo, branch: base_branch, head_oid: head)
+      assert_match(/\A[0-9a-f]{64}\z/, Hive::AgentGitGate.diff_digest(repo, base_oid: base, head_oid: head))
+      assert_equal [ remote ], Hive::AgentGitGate.remote_urls(repository_path: repo, remote: "origin")
+      assert_equal head, Hive::AgentGitGate.read(repo, :head_oid, max_stdout_bytes: 1024).stdout.strip
+      assert_raises(Hive::AgentGitGate::InvalidRequest) do
+        Hive::AgentGitGate.read(repo, :status, max_stdout_bytes: 0)
+      end
+
+      receipt = Hive::AgentGitGate.publish_local_branch(
+        repository_path: repo, branch: "feature", remote: "origin",
+        expected_remote_absent: true, expected_local_oid: head,
+        allow_local_transport: true
+      )
+      assert_equal head, receipt.after_oid
+      assert_raises(Hive::AgentGitGate::InvalidRequest) do
+        Hive::AgentGitGate.publish_local_branch(
+          repository_path: repo, branch: "feature", remote: "origin",
+          expected_remote_oid: head, expected_remote_absent: true,
+          allow_local_transport: true
+        )
+      end
+
+      Dir.mktmpdir("agent-git-stale-prune") do |root|
+        dest = File.join(root, "detached")
+        Hive::AgentGitGate.materialize(repository_path: repo, oid: head, destination: dest, destination_root: root)
+        FileUtils.rm_rf(dest)
+        recreated = Hive::AgentGitGate.materialize(
+          repository_path: repo, oid: head, destination: dest, destination_root: root
+        )
+        assert_equal :created, recreated.disposition
+      end
     end
   end
 

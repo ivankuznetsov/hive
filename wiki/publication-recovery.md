@@ -303,22 +303,36 @@ credential, rework the fix instead of adding an exception. After an operator
 adds a reviewed exact fingerprint, `workflow.secret_rework` on the parked task
 finds the range clean and reopens Publish instead of reworking.
 
-### Upstream content merged into the task branch
+### Upstream content and inherited findings on merge commits
 
 The commit scan (`SecretScanner.git_findings`) walks `--full-history
 --diff-merges=separate <scan base>..<head>`. Publication passes the PR base
 branch as `upstream_branch` (resolved as `refs/remotes/origin/<branch>`, then
 the local branch). With an upstream tip resolved, the scan excludes commits
-already on upstream (`^<upstream>`), and a finding attributed to a merge commit
-is dropped only when a parent that is an ancestor of upstream already carries
-the same rule and secret digest at that path. Merging `origin/<default>` into a
-task branch therefore no longer re-reports upstream fixtures against the merge
-commit, while task commits and conflict-resolution content stay reported. An
+already on upstream (`^<upstream>`). Because `--diff-merges=separate` diffs a
+merge commit against each parent in turn—re-emitting both upstream content and
+unmodified task-branch files under the merge commit's new SHA—a finding
+attributed to a merge commit is dropped only when some parent of that merge
+commit already carries that exact finding as a Git blob at that path (via
+`AgentGitGate` `:blob_content`, rejecting trees and gitlinks; either an
+identical blob or at least as many occurrences of the same rule and secret
+digest) **and** is not resurrecting a secret deleted across the exclusion
+boundary: either one of the maximal exclusion tips (`<scan base>` /
+`<upstream>`) still carries the finding, or none of the merge-base boundary
+commits (`merge-base --all <parent> <tip>`) carry `[rule, sha256]` at that
+path. Merging `origin/<default>` into a task branch therefore neither
+re-reports upstream fixtures nor re-attributes task-branch findings onto the
+merge commit (which previously bypassed operator exact-commit exceptions in
+`betterleaks.ignore`), while unignored task commits, non-upstream side-branch
+commits, conflict-resolution secrets, extra occurrences of an ignored secret,
+moved/copied paths, tree/gitlink-to-file impersonation, and resurrected secrets
+deleted before `<scan base>`/`<upstream>` all stay reported. An
 unset/unresolvable upstream, no merge base, or a head already on upstream keeps
-the full unscoped scan; failed ancestry or commit reads raise `Unavailable`
-(publication blocks as `secret_scan_unavailable`), and an unreadable upstream
-blob keeps the finding. Patrol Fix draft-PR handoff is unchanged: its base is
-pinned to the current base tip, so it cannot contain an upstream merge.
+the full unscoped scan; failed ancestry, merge-base, or commit reads raise
+`Unavailable` (publication blocks as `secret_scan_unavailable`), and an
+unreadable blob on a parent or boundary commit fails closed and keeps the
+finding. Patrol Fix draft-PR handoff is unchanged: its base is pinned to the
+current base tip, so it cannot contain an upstream merge.
 
 Operational status preserves a receipt-bound controller failure and its owner
 ahead of the generic no-progress scheduler brake. A controller's lack of a text

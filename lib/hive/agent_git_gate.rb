@@ -640,6 +640,11 @@ module Hive
         head = exact_oid(parameters.delete(:head_oid), label: "head OID")
         expect_parameters!(parameters)
         [ "merge-base", base, head ]
+      when :merge_bases
+        base = exact_oid(parameters.delete(:base_oid), label: "base OID")
+        head = exact_oid(parameters.delete(:head_oid), label: "head OID")
+        expect_parameters!(parameters)
+        [ "merge-base", "--all", base, head ]
       when :commit_oid
         oid = exact_oid(parameters.delete(:oid), label: "commit OID")
         expect_parameters!(parameters)
@@ -682,6 +687,10 @@ module Hive
         spec = object_spec(parameters)
         expect_parameters!(parameters)
         [ "cat-file", "-p", spec ]
+      when :blob_content
+        spec = object_spec(parameters)
+        expect_parameters!(parameters)
+        [ "cat-file", "blob", spec ]
       when :changed_paths
         base = exact_oid(parameters.delete(:base_oid), label: "base OID")
         head = exact_oid(parameters.delete(:head_oid), label: "head OID")

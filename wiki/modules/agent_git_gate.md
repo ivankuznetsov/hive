@@ -3,7 +3,7 @@ title: Hive::AgentGitGate
 type: module
 source: lib/hive/agent_git_gate.rb, lib/hive/managed_git.rb
 created: 2026-07-26
-updated: 2026-11-22
+updated: 2026-12-11
 tags: [git, security, publication, worktree, boundary]
 ---
 
@@ -43,9 +43,11 @@ Typed failures are `InvalidRequest`, `UnsupportedOperation`, `CommandFailed`,
 ## Closed operations
 
 `read(repository, operation, ...)` accepts only declared shapes for current
-branch, exact HEAD/commit identity, ancestry, commit count/list, object
-type/size/content, strict status (including dirty submodules), changed paths,
-raw changed-path metadata, diffs, commit patches, and worktree inventory. The
+branch, exact HEAD/commit identity, ancestry, merge-base (`:merge_base`,
+`:merge_bases`), commit count/list, object type/size/content and strict blob
+content (`:blob_content`, rejecting trees, commits/gitlinks, and tags), strict
+status (including dirty submodules), changed paths, raw changed-path metadata,
+diffs, commit patches, and worktree inventory. The
 raw form retains destination modes and rename pairs so evidence-range consumers
 can reject symlinks and bind the current destination path without raw Git argv.
 Callers cannot supply Git options, helper paths, config entries, or environment

@@ -3,7 +3,7 @@ title: Secret detection and diagnostic redaction
 type: module
 source: lib/hive/secret_scanner.rb, lib/hive/secret_patterns.rb, lib/hive/betterleaks.rb
 created: 2026-04-26
-updated: 2026-11-07
+updated: 2026-12-11
 tags: [security, secrets, betterleaks, redact]
 ---
 
@@ -22,6 +22,15 @@ existing-finding comparisons. Raw scanner reports exist only in memory.
 
 Git publication scans the exact base..HEAD history using Betterleaks Git mode,
 including intermediate commits and binary bytes forced through text diffs.
+On merge commits, findings already carried as a Git blob at the same path by
+any parent (identical blob or at least as many occurrences of the same rule and
+secret digest, rejecting trees and gitlinks via `AgentGitGate` `:blob_content`)
+are dropped only when the maximal exclusion tips still carry the finding or no
+`merge-base --all` boundary commit carried it, so `--diff-merges=separate`
+neither re-attributes upstream fixtures nor bypasses operator exact-commit
+`betterleaks.ignore` entries on task commits; unignored introducing commits,
+conflict resolutions, added occurrences, moved paths, non-blob impersonations,
+and resurrected secrets deleted before `base`/`upstream` stay reported.
 Auto-commit scans exact index blobs, subtracting identical existing HEAD
 findings, without rejecting a blob because of its size. Review scans batch
 added lines by filename so upstream code-aware filters see source context.

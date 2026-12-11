@@ -190,7 +190,11 @@ Implementation rework has a separate fixed bound of two reviewed returns to
   complete descendant tree; a detached child invalidates the capture.
   Source checkouts that load `agent-cli-runtime` directly from the monorepo
   component remain supported: the custody worker carries the exact loaded
-  feature path even when no RubyGems specification was activated.
+  feature path even when no RubyGems specification was activated, and
+  `CaptureToolkit#hive_runtime_paths` admits `components/agent-cli-runtime/lib`
+  whenever `components/agent-cli-runtime/lib/agent_cli_runtime.rb` sits beside
+  `bin/hive` so Codex's closed filesystem sandbox does not fall back to a stale
+  global `agent-cli-runtime` gem.
 - Use `document` for invisible/refactoring outcomes, using safe text, Markdown,
   JSON, or static image material that explains the resulting contract, schema,
   or architecture. Active HTML, SVG, and PDF are not admitted. Static images

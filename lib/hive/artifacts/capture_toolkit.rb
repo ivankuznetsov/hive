@@ -639,14 +639,20 @@ module Hive
               "controller capture escapes the task folder"
       end
 
+      # Mirror bin/hive's source-checkout load path: when the monorepo
+      # agent-cli-runtime component sits beside bin/hive, admit its lib root so
+      # sandboxed `hive evidence` calls do not fall back to a stale global gem.
       def hive_runtime_paths
         root = File.dirname(File.dirname(@hive_executable))
-        [
+        agent_runtime_lib = File.join(root, "components", "agent-cli-runtime", "lib")
+        paths = [
           @hive_executable,
-          File.join(root, "lib"),
-          *ruby_runtime_paths,
-          *Gem.path.select { |path| File.directory?(path) }
-        ].map { |path| File.expand_path(path) }.uniq
+          File.join(root, "lib")
+        ]
+        paths << agent_runtime_lib if File.file?(File.join(agent_runtime_lib, "agent_cli_runtime.rb"))
+        paths.concat(ruby_runtime_paths)
+        paths.concat(Gem.path.select { |path| File.directory?(path) })
+        paths.map { |path| File.expand_path(path) }.uniq
       end
 
       # RbConfig.ruby is part of every controller-issued browser/terminal

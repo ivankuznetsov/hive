@@ -1740,6 +1740,43 @@ class SpawnAgentTest < Minitest::Test
     end
   end
 
+  def test_spawn_agent_forwards_and_validates_final_message_max_bytes
+    with_tmp_dir do |dir|
+      task = make_task(dir)
+      seen = []
+      fake_agent = Object.new
+      fake_agent.define_singleton_method(:run!) do
+        { status: :ok, final_message: "{}", final_message_truncated: false }
+      end
+      constructor = lambda do |**kwargs|
+        seen << kwargs.fetch(:final_message_max_bytes)
+        fake_agent
+      end
+
+      with_replaced_singleton_method(Hive::Agent, :new, constructor) do
+        Hive::Stages::Base.spawn_agent(
+          task, prompt: "default", max_budget_usd: 1, timeout_sec: 5
+        )
+        Hive::Stages::Base.spawn_agent(
+          task, prompt: "artifacts", max_budget_usd: 1, timeout_sec: 5,
+          final_message_max_bytes: 256 * 1024
+        )
+      end
+
+      assert_equal [ Hive::Agent::FINAL_MESSAGE_TAIL_BYTES, 256 * 1024 ], seen
+
+      [ nil, 0, -1, "262144", 1.5, true ].each do |invalid|
+        error = assert_raises(ArgumentError, "expected #{invalid.inspect} to fail") do
+          Hive::Stages::Base.spawn_agent(
+            task, prompt: "bad", max_budget_usd: 1, timeout_sec: 5,
+            final_message_max_bytes: invalid
+          )
+        end
+        assert_match(/positive Integer/, error.message)
+      end
+    end
+  end
+
   def explicit_context(binding: "default", evidence_writer: nil, effort: "high", adapter: "codex")
     provider_scope = {
       "kind" => "provider_account", "provider_account_id" => "account-a", "model" => nil

@@ -687,6 +687,7 @@ module Hive
             # still-live runtime home and capture mailbox; Base otherwise
             # cleans a runtime policy after one spawn.
             cleanup_runtime_policy: producer_runtime_policy.nil?,
+            final_message_max_bytes: Hive::Artifacts::OutcomeEvidence::Store::MAX_DOCUMENT_BYTES,
             **security
           )
         rescue Hive::AgentError => e

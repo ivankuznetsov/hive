@@ -235,4 +235,60 @@ class AgentMessageExtractorTest < Minitest::Test
     assert_equal "budget_exhausted", failure.fetch(:origin)
     refute failure.key?(:observed_cost_usd)
   end
+
+  def test_accumulator_rejects_invalid_max_bytes
+    [ nil, 0, -1, -64, "262144", 262_144.5, true, false ].each do |invalid|
+      error = assert_raises(ArgumentError, "expected #{invalid.inspect} to fail") do
+        Hive::Agent::MessageExtractor::Accumulator.new(max_bytes: invalid)
+      end
+      assert_match(/positive Integer/, error.message)
+    end
+  end
+
+  def test_accumulator_enforces_exact_and_utf8_byte_boundaries_at_custom_256kib_cap
+    limit = 256 * 1024
+    exact_ascii = "a" * limit
+    over_ascii = "a" * (limit + 1)
+
+    exact = Hive::Agent::MessageExtractor::Accumulator.new(max_bytes: limit)
+    exact.observe({ "type" => "item.completed", "item" => { "type" => "agent_message", "text" => exact_ascii } })
+    assert_equal exact_ascii, exact.value
+    assert_equal :structured, exact.source
+    refute exact.truncated?
+
+    over = Hive::Agent::MessageExtractor::Accumulator.new(max_bytes: limit)
+    over.observe({ "type" => "item.completed", "item" => { "type" => "agent_message", "text" => over_ascii } })
+    assert_nil over.value
+    assert_equal :structured_truncated, over.source
+    assert over.truncated?
+
+    # Multi-byte UTF-8: character count is below limit, byte count hits exact limit vs limit + 1.
+    utf8_exact = ("a" * (limit - 4)) + "🚀"
+    assert_equal limit, utf8_exact.bytesize
+    assert_operator utf8_exact.length, :<, limit
+
+    acc_utf8_exact = Hive::Agent::MessageExtractor::Accumulator.new(max_bytes: limit)
+    acc_utf8_exact.observe({ "type" => "result", "result" => utf8_exact })
+    assert_equal utf8_exact, acc_utf8_exact.value
+    assert_equal :structured, acc_utf8_exact.source
+    refute acc_utf8_exact.truncated?
+
+    utf8_over = ("a" * (limit - 3)) + "🚀"
+    assert_equal limit + 1, utf8_over.bytesize
+    assert_operator utf8_over.length, :<, limit
+
+    acc_utf8_over = Hive::Agent::MessageExtractor::Accumulator.new(max_bytes: limit)
+    acc_utf8_over.observe({ "type" => "result", "result" => utf8_over })
+    assert_nil acc_utf8_over.value
+    assert_equal :structured_truncated, acc_utf8_over.source
+    assert acc_utf8_over.truncated?
+
+    # Streaming multi-byte boundary: crossing max_bytes fails closed without slicing mid-character.
+    stream_over = Hive::Agent::MessageExtractor::Accumulator.new(max_bytes: limit)
+    stream_over.observe({ "type" => "text", "data" => "a" * (limit - 2) })
+    stream_over.observe({ "type" => "text", "data" => "€" })
+    assert_nil stream_over.value
+    assert_equal :structured_truncated, stream_over.source
+    assert stream_over.truncated?
+  end
 end

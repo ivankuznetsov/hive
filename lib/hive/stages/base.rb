@@ -989,8 +989,10 @@ module Hive
                       isolate_environment: false, launch_environment: nil,
                       terminate_on_parent_signal: true,
                       receipt_model: nil, receipt_effort: nil, mcp_scope: nil,
-                      pin_git_config: true)
+                      pin_git_config: true,
+                      final_message_max_bytes: Hive::Agent::FINAL_MESSAGE_TAIL_BYTES)
         mcp_launch = nil
+        final_message_max_bytes = Hive::Agent.validate_final_message_max_bytes!(final_message_max_bytes)
         launch_environment = (launch_environment || {}).to_h.transform_keys(&:to_s)
         unknown_launch_keys = launch_environment.keys - CONTROLLER_LAUNCH_ENV_KEYS
         unless unknown_launch_keys.empty? && launch_environment.values.all? { |value| value.is_a?(String) }
@@ -1175,7 +1177,8 @@ module Hive
               completion_probe: completion_probe,
               terminate_on_parent_signal: terminate_on_parent_signal,
               mcp_launch: mcp_launch,
-              pin_git_config: pin_git_config
+              pin_git_config: pin_git_config,
+              final_message_max_bytes: final_message_max_bytes
             ).run!
             agent_result[:hive_observation_id] = observation.session_id if
               agent_result.is_a?(Hash) && agent_result.key?(:requested_route)

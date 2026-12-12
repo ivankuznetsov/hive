@@ -60,7 +60,15 @@ module Hive
 
     attr_reader :task, :prompt, :add_dirs, :cwd, :max_budget_usd, :max_tokens, :max_turns, :timeout_sec,
                 :profile, :expected_output, :status_mode, :permission_mode,
-                :runtime_policy, :observable_result
+                :runtime_policy, :observable_result, :final_message_max_bytes
+
+    def self.validate_final_message_max_bytes!(value)
+      unless value.is_a?(Integer) && value.positive?
+        raise ArgumentError, "final_message_max_bytes must be a positive Integer"
+      end
+
+      value
+    end
 
     def initialize(task:, prompt:, max_budget_usd:, timeout_sec:,
                    add_dirs: [], cwd: nil, log_label: nil,
@@ -75,7 +83,8 @@ module Hive
                    edit_patterns: [], bash_patterns: [],
                    completion_probe: nil, isolate_environment: false,
                    terminate_on_parent_signal: true, mcp_launch: nil,
-                   pin_git_config: true)
+                   pin_git_config: true,
+                   final_message_max_bytes: FINAL_MESSAGE_TAIL_BYTES)
       @task = task
       @prompt = prompt
       @add_dirs = Array(add_dirs)
@@ -83,6 +92,7 @@ module Hive
       @max_budget_usd = max_budget_usd
       @max_tokens = normalize_max_tokens(max_tokens)
       @max_turns = normalize_max_turns(max_turns)
+      @final_message_max_bytes = self.class.validate_final_message_max_bytes!(final_message_max_bytes)
       @timeout_sec = timeout_sec
       @log_label = log_label || task.stage_name
       @log_stream = log_stream
@@ -322,7 +332,7 @@ module Hive
       structured_output_protocol = support ||
         Hive::AgentSupport.for_protocol(@profile.structured_output_protocol)
       messages = Hive::Agent::MessageExtractor::Accumulator.new(
-        max_bytes: FINAL_MESSAGE_TAIL_BYTES,
+        max_bytes: @final_message_max_bytes,
         structured_output_protocol: structured_output_protocol,
         require_terminal_structured_output: @runtime_policy&.host_outputs? == true
       )

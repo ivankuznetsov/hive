@@ -8,7 +8,11 @@ module Hive
 
         def initialize(max_bytes:, structured_output_protocol: nil,
                        require_terminal_structured_output: false)
-          @max_bytes = max_bytes.to_i
+          unless max_bytes.is_a?(Integer) && max_bytes.positive?
+            raise ArgumentError, "max_bytes must be a positive Integer"
+          end
+
+          @max_bytes = max_bytes
           @structured_output_protocol = structured_output_protocol
           @require_terminal_structured_output = require_terminal_structured_output
           @structured = nil

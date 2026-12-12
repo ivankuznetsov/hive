@@ -3237,4 +3237,95 @@ class AgentTest < Minitest::Test
       end
     end
   end
+
+  def test_agent_rejects_invalid_final_message_max_bytes
+    with_tmp_dir do |dir|
+      task = make_task(dir)
+      default_agent = Hive::Agent.new(task: task, prompt: "x", max_budget_usd: 1, timeout_sec: 5)
+      assert_equal Hive::Agent::FINAL_MESSAGE_TAIL_BYTES, default_agent.final_message_max_bytes
+
+      [ nil, 0, -1, -64, "262144", 65_536.5, true, false ].each do |invalid|
+        error = assert_raises(ArgumentError, "expected #{invalid.inspect} to fail") do
+          Hive::Agent.new(
+            task: task, prompt: "x", max_budget_usd: 1, timeout_sec: 5,
+            final_message_max_bytes: invalid
+          )
+        end
+        assert_match(/positive Integer/, error.message)
+      end
+    end
+  end
+
+  def test_custom_final_message_max_bytes_accepts_up_to_256kib_and_truncates_beyond
+    with_tmp_dir do |dir|
+      task = make_task(dir)
+      limit = 256 * 1024
+      payload_file = File.join(dir, "payload.jsonl")
+      bin = File.join(dir, "fake-codex-stream")
+      File.write(bin, <<~RUBY)
+        #!/usr/bin/env ruby
+        if ARGV.include?("--version")
+          puts "codex-cli 0.147.0"
+          exit 0
+        end
+        $stdin.read
+        print File.binread(#{payload_file.inspect})
+      RUBY
+      File.chmod(0o755, bin)
+      profile = Hive::AgentProfiles.lookup(:codex).with_overrides("bin" => bin)
+
+      build_json_of_bytes = lambda do |target_bytes, suffix: ""|
+        prefix = '{"note":"'
+        closing = '"}'
+        filler_len = target_bytes - prefix.bytesize - suffix.bytesize - closing.bytesize
+        "#{prefix}#{'a' * filler_len}#{suffix}#{closing}"
+      end
+
+      # 1. Exact 256 KiB JSON (> 64 KiB default) fails at default 64 KiB cap,
+      #    and succeeds when final_message_max_bytes: 256 KiB is supplied.
+      exact_json = build_json_of_bytes.call(limit)
+      assert_equal limit, exact_json.bytesize
+      File.binwrite(
+        payload_file,
+        "#{JSON.generate("type" => "item.completed", "item" => { "type" => "agent_message", "text" => exact_json })}\n"
+      )
+
+      default_result = Hive::Agent.new(
+        task: task, prompt: "x", max_budget_usd: nil, timeout_sec: 5,
+        profile: profile, status_mode: :exit_code_only
+      ).run!
+      assert_nil default_result[:final_message]
+      assert_equal :structured_truncated, default_result[:final_message_source]
+      assert default_result[:final_message_truncated]
+
+      raised_result = Hive::Agent.new(
+        task: task, prompt: "x", max_budget_usd: nil, timeout_sec: 5,
+        profile: profile, status_mode: :exit_code_only,
+        final_message_max_bytes: limit
+      ).run!
+      assert_equal exact_json, raised_result[:final_message]
+      assert_equal :structured, raised_result[:final_message_source]
+      refute raised_result[:final_message_truncated]
+
+      # 2. Exact 256 KiB + 1 byte (and multi-byte UTF-8 crossing 256 KiB) still fail closed.
+      [
+        build_json_of_bytes.call(limit + 1),
+        build_json_of_bytes.call(limit + 1, suffix: "é🚀")
+      ].each do |oversized_json|
+        assert_equal limit + 1, oversized_json.bytesize
+        File.binwrite(
+          payload_file,
+          "#{JSON.generate("type" => "item.completed", "item" => { "type" => "agent_message", "text" => oversized_json })}\n"
+        )
+        oversized_result = Hive::Agent.new(
+          task: task, prompt: "x", max_budget_usd: nil, timeout_sec: 5,
+          profile: profile, status_mode: :exit_code_only,
+          final_message_max_bytes: limit
+        ).run!
+        assert_nil oversized_result[:final_message]
+        assert_equal :structured_truncated, oversized_result[:final_message_source]
+        assert oversized_result[:final_message_truncated]
+      end
+    end
+  end
 end

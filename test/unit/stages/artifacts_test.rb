@@ -2861,6 +2861,197 @@ class StagesArtifactsTest < Minitest::Test
     end
   end
 
+  def test_outcome_evidence_roles_and_repair_turns_pass_max_document_bytes_to_spawn_agent
+    Dir.mktmpdir("hive-artifacts-cap") do |dir|
+      task = make_artifacts_task(dir)
+      identity = outcome_identity
+      resolver = Struct.new(:value) { def resolve = value }.new(identity)
+      expected_cap = Hive::Artifacts::OutcomeEvidence::Store::MAX_DOCUMENT_BYTES
+      observed = []
+
+      # 1. Inference initial + repair_json turn.
+      inference_calls = 0
+      valid_inference = JSON.generate(
+        "claims" => [
+          {
+            "id" => "claim-1",
+            "statement" => "The requested demo feature is visible in the committed source.",
+            "proof_kind" => "document",
+            "changed_paths" => [ "app/checkout.rb" ]
+          }
+        ],
+        "exclusions" => []
+      )
+      inference_spawn = lambda do |_task, agent_custody:, **kwargs|
+        inference_calls += 1
+        observed << [ :inference, inference_calls, kwargs.fetch(:final_message_max_bytes) ]
+        agent_custody.call do
+          {
+            status: :ok,
+            final_message: inference_calls == 1 ? "{not-json" : valid_inference,
+            final_message_truncated: false
+          }
+        end
+      end
+      store = Object.new
+      store.define_singleton_method(:open_generation!) { |**attrs| attrs }
+
+      with_replaced_singleton_method(Hive::Artifacts::OutcomeEvidence::Identity, :new, ->(**) { resolver }) do
+        with_replaced_singleton_method(Hive::Stages::Base, :spawn_agent, inference_spawn) do
+          Hive::Stages::Artifacts.infer_requirement!(
+            task: task, cfg: {}, identity: identity, store: store, review_context: {}
+          )
+        end
+
+        # 2. Producer initial + repair_json turn.
+        producer_calls = 0
+        producer_spawn = lambda do |_task, agent_custody:, **kwargs|
+          producer_calls += 1
+          observed << [ :producer, producer_calls, kwargs.fetch(:final_message_max_bytes) ]
+          agent_custody.call do
+            {
+              status: :ok,
+              final_message: producer_calls == 1 ? '{"wrong":[]}' : '{"evidence":[]}',
+              final_message_truncated: false
+            }
+          end
+        end
+        with_replaced_singleton_method(Hive::Stages::Base, :spawn_agent, producer_spawn) do
+          Hive::Stages::Artifacts.run_producer!(
+            task: task, cfg: {}, identity: identity,
+            prompt_values: {
+              requirement_json: "{}", prior_evidence_json: "[]", revision_json: "[]",
+              capture_tools_json: "{}", verify_metadata_json: "{}",
+              writable_root: File.join(task.folder, "evidence"),
+              writable_relative_root: "evidence"
+            },
+            writable_root: File.join(task.folder, "evidence"),
+            launch_environment: nil, producer_add_dirs: [],
+            producer_permission_arguments: nil, producer_runtime_policy: nil
+          ) { |candidate, _actor| candidate }
+        end
+
+        # 3. Reviewer initial + repair_json turn.
+        reviewer_calls = 0
+        valid_review = JSON.generate(
+          "verdicts" => [
+            {
+              "target_id" => "claim-1",
+              "verdict" => "accepted",
+              "reason" => "Retained proof matches the frozen implementation head and covers the claim."
+            }
+          ]
+        )
+        reviewer_spawn = lambda do |_task, agent_custody:, **kwargs|
+          reviewer_calls += 1
+          observed << [ :reviewer, reviewer_calls, kwargs.fetch(:final_message_max_bytes) ]
+          agent_custody.call do
+            {
+              status: :ok,
+              final_message: reviewer_calls == 1 ? "{not-json" : valid_review,
+              final_message_truncated: false
+            }
+          end
+        end
+        with_replaced_singleton_method(Hive::Stages::Base, :spawn_agent, reviewer_spawn) do
+          Hive::Stages::Artifacts.run_reviewer!(
+            task: task, cfg: {}, identity: identity,
+            requirement: { "claims" => [] }, evidence: [], review_context: {}
+          )
+        end
+      end
+
+      assert_equal(
+        [
+          [ :inference, 1, expected_cap ],
+          [ :inference, 2, expected_cap ],
+          [ :producer, 1, expected_cap ],
+          [ :producer, 2, expected_cap ],
+          [ :reviewer, 1, expected_cap ],
+          [ :reviewer, 2, expected_cap ]
+        ],
+        observed
+      )
+    end
+  end
+
+  def test_run_role_and_collect_handle_large_json_up_to_256kib_and_fail_closed_above
+    Dir.mktmpdir("hive-artifacts-real-cap") do |dir|
+      task = make_artifacts_task(dir)
+      source = File.join(dir, "worktree")
+      FileUtils.mkdir_p(source)
+      task.define_singleton_method(:worktree_path) { source }
+      identity = outcome_identity
+      resolver = Struct.new(:value) { def resolve = value }.new(identity)
+      limit = Hive::Artifacts::OutcomeEvidence::Store::MAX_DOCUMENT_BYTES
+      payload_file = File.join(dir, "codex-payload.jsonl")
+      bin = File.join(dir, "fake-codex-artifacts")
+      File.write(bin, <<~RUBY)
+        #!/usr/bin/env ruby
+        if ARGV.include?("--version")
+          puts "codex-cli 0.147.0"
+          exit 0
+        end
+        $stdin.read
+        print File.binread(#{payload_file.inspect})
+      RUBY
+      File.chmod(0o755, bin)
+      cfg = {
+        "artifacts" => { "agent" => "codex" },
+        "agents" => { "codex" => { "bin" => bin } }
+      }
+
+      build_inference_json = lambda do |target_bytes, utf8_tail: ""|
+        prefix = '{"claims":[],"exclusions":[],"padding":"'
+        suffix = '"}'
+        filler_len = target_bytes - prefix.bytesize - utf8_tail.bytesize - suffix.bytesize
+        "#{prefix}#{'x' * filler_len}#{utf8_tail}#{suffix}"
+      end
+
+      with_replaced_singleton_method(Hive::Artifacts::OutcomeEvidence::Identity, :new, ->(**) { resolver }) do
+        # > 64 KiB and exact 256 KiB (including multi-byte UTF-8) succeed end-to-end through spawn_agent + Agent.
+        [
+          build_inference_json.call(100 * 1024),
+          build_inference_json.call(limit, utf8_tail: "é€🚀")
+        ].each do |valid_json|
+          File.binwrite(
+            payload_file,
+            "#{JSON.generate("type" => "item.completed", "item" => { "type" => "agent_message", "text" => valid_json })}\n"
+          )
+          result = Hive::Stages::Artifacts.run_role!(
+            role: "inference", task: task, cfg: cfg, prompt: "infer", identity: identity
+          )
+          assert_equal [], result.dig(:output, "claims")
+          assert_equal [], result.dig(:output, "exclusions")
+        end
+
+        # > 256 KiB (including multi-byte UTF-8 boundary) triggers :structured_truncated -> outcome_evidence_invalid.
+        oversized_json = build_inference_json.call(limit + 1, utf8_tail: "🚀")
+        assert_equal limit + 1, oversized_json.bytesize
+        assert_operator oversized_json.length, :<, limit
+        File.binwrite(
+          payload_file,
+          "#{JSON.generate("type" => "item.completed", "item" => { "type" => "agent_message", "text" => oversized_json })}\n"
+        )
+        store = Object.new
+        store.define_singleton_method(:accepted_for_identity?) { |_| false }
+        store.define_singleton_method(:blocked_for_identity?) { |_| false }
+        store.define_singleton_method(:rework_for_identity?) { |_| false }
+        store.define_singleton_method(:requirement_for_identity) { |_| nil }
+        store.define_singleton_method(:materialize_review_context!) { |**| {} }
+
+        with_replaced_singleton_method(Hive::Artifacts::OutcomeEvidence::Store, :new, ->(**) { store }) do
+          outcome = Hive::Stages::Artifacts.collect!(task, cfg)
+          assert_equal({ commit: "error", status: :error }, outcome)
+          marker = Hive::Markers.current(task.state_file)
+          assert_equal :error, marker.name
+          assert_equal "outcome_evidence_invalid", marker.attrs.fetch("reason")
+          assert_includes marker.attrs.fetch("diagnostic"), "inference output was truncated"
+        end
+      end
+    end
+  end
+
   private
 
   def stub_capture_toolkit

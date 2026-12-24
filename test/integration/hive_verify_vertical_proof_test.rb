@@ -7,6 +7,7 @@ require "hive/verify/runner"
 require "hive/verify/setup_repository"
 require "hive/artifacts/capture_toolkit"
 require "hive/invoked_binary"
+require "hive/web/github_auth"
 require_relative "../support/verify_vertical_custody"
 require_relative "../support/verify_vertical_controller"
 
@@ -188,6 +189,130 @@ class HiveVerifyVerticalProofTest < Minitest::Test
     end
   ensure
     anchor&.close!
+  end
+
+  def test_real_linux_custody_uncached_launch_and_github_transport_journey
+    skip "real_linux_custody requires Linux PR_SET_CHILD_SUBREAPER" unless RUBY_PLATFORM.include?("linux")
+    with_vertical_source do |source, _cache|
+      puts "[real_linux_custody] uncached default-timeout launch and GitHub transport journey"
+      runner = Hive::Verify::Runner.new(source_root: source, config: {})
+      assert_equal 120, runner.launch_timeout_sec
+
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      runner.launch!
+      launch_elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+      assert_operator launch_elapsed, :<, 90, "uncached launch exceeded budget (#{launch_elapsed.round(1)}s)"
+      assert runner.doctor!.fetch("ok")
+
+      guidance = Hive::Web::GithubAuth::TRANSPORT_ERROR_MESSAGE
+      rails_log = File.join(runner.data_dir, "control", "rails.log")
+      cookies = {}
+      request_web = lambda do |method, path, form: nil, accept: "text/html"|
+        Net::HTTP.start("127.0.0.1", runner.allocated_port, nil, open_timeout: 5, read_timeout: 15) do |http|
+          req = method == :post ? Net::HTTP::Post.new(path) : Net::HTTP::Get.new(path)
+          req["Accept"] = accept
+          req["Cookie"] = cookies.map { |k, v| "#{k}=#{v}" }.join("; ") unless cookies.empty?
+          req.set_form_data(form) if form
+          res = http.request(req)
+          Array(res.get_fields("set-cookie")).each do |raw|
+            key, value = raw.split(";", 2).first.split("=", 2)
+            cookies[key] = value
+          end
+          res
+        end
+      end
+      csrf = ->(html) { html[/name="csrf-token"\s+content="([^"]+)"/, 1] }
+      warnings = -> { File.readlines(rails_log).select { |line| line.include?("github_transport_error") }.map { |line| JSON.parse(line) } }
+
+      # 1. Unreachable device sign-in renders 422 guidance and emits one untagged JSON warning.
+      login_page = request_web.call(:get, "/login")
+      assert_equal "200", login_page.code
+      auth_fail = request_web.call(:post, "/auth/github", form: { "authenticity_token" => csrf.call(login_page.body) })
+      assert_equal "422", auth_fail.code
+      assert_includes CGI.unescapeHTML(auth_fail.body), guidance
+      refute_includes auth_fail.body, "SSLError"
+      assert_equal [
+        { "event" => "github_transport_error", "operation" => "github_device_authorization",
+          "reason" => "tls_failure", "error_class" => "OpenSSL::SSL::SSLError" }
+      ], warnings.call
+
+      # 2. Second sign-in succeeds via loopback proxy, then /repos renders inline error banner.
+      login_retry = request_web.call(:get, "/login")
+      auth_ok = request_web.call(:post, "/auth/github", form: { "authenticity_token" => csrf.call(login_retry.body) })
+      assert_equal "302", auth_ok.code
+      assert_includes auth_ok["location"], "/auth/github/wait"
+      wait_res = request_web.call(:get, "/auth/github/wait")
+      assert_equal "302", wait_res.code
+
+      repos_res = request_web.call(:get, "/repos")
+      assert_equal "200", repos_res.code
+      assert_includes CGI.unescapeHTML(repos_res.body), guidance
+      assert_equal 2, warnings.call.length
+      assert_equal(
+        { "event" => "github_transport_error", "operation" => "github_api_repositories",
+          "reason" => "connection_reset", "error_class" => "Errno::ECONNRESET" },
+        warnings.call.last
+      )
+
+      # 3. Publication refresh failure caches network_failed guidance; cache-only GET & JSON emit zero new warnings.
+      net_slug = runner.env.fetch("HIVE_VERIFY_PUBLICATION_NETWORK_SLUG")
+      net_task = request_web.call(:get, "/tasks/#{runner.env.fetch("HIVE_VERIFY_PROJECT")}/#{net_slug}")
+      assert_equal "200", net_task.code
+      assert_includes net_task.body, "Refresh GitHub"
+      pub_post = request_web.call(
+        :post,
+        "/tasks/#{runner.env.fetch("HIVE_VERIFY_PROJECT")}/#{net_slug}/publication",
+        form: { "authenticity_token" => csrf.call(net_task.body) }
+      )
+      assert_equal "200", pub_post.code
+      assert_includes CGI.unescapeHTML(pub_post.body), guidance
+      assert_equal 3, warnings.call.length
+      assert_equal(
+        { "event" => "github_transport_error", "operation" => "github_api_pull_request",
+          "reason" => "connection_reset", "error_class" => "Errno::ECONNRESET" },
+        warnings.call.last
+      )
+
+      pub_get = request_web.call(:get, "/tasks/#{runner.env.fetch("HIVE_VERIFY_PROJECT")}/#{net_slug}/publication")
+      assert_equal "200", pub_get.code
+      assert_includes CGI.unescapeHTML(pub_get.body), guidance
+      pub_json = request_web.call(
+        :get, "/tasks/#{runner.env.fetch("HIVE_VERIFY_PROJECT")}/#{net_slug}/publication.json",
+        accept: "application/json"
+      )
+      assert_equal "200", pub_json.code
+      cached_diag = JSON.parse(pub_json.body).fetch("diagnostics").find do |row|
+        row["source"] == "publication_cache" && row["reason"] == "network_failed"
+      end
+      refute_nil cached_diag
+      assert_equal "GithubApi::ReadError", cached_diag.fetch("message")
+      assert_equal 3, warnings.call.length
+
+      # 4. Non-network 429 keeps humanized "Rate limited" label without emitting a transport warning.
+      rl_slug = runner.env.fetch("HIVE_VERIFY_PUBLICATION_RATE_LIMIT_SLUG")
+      rl_task = request_web.call(:get, "/tasks/#{runner.env.fetch("HIVE_VERIFY_PROJECT")}/#{rl_slug}")
+      rl_post = request_web.call(
+        :post,
+        "/tasks/#{runner.env.fetch("HIVE_VERIFY_PROJECT")}/#{rl_slug}/publication",
+        form: { "authenticity_token" => csrf.call(rl_task.body) }
+      )
+      assert_equal "200", rl_post.code
+      assert_includes rl_post.body, "Rate limited"
+      refute_includes CGI.unescapeHTML(rl_post.body), guidance
+      assert_equal 3, warnings.call.length
+
+      # 5. Restart preserves session and cached publication guidance; cleanup leaves zero descendants.
+      runner.restart!
+      after_restart = request_web.call(:get, "/tasks/#{runner.env.fetch("HIVE_VERIFY_PROJECT")}/#{net_slug}/publication")
+      assert_equal "200", after_restart.code
+      assert_includes CGI.unescapeHTML(after_restart.body), guidance
+      assert_equal 3, warnings.call.length
+
+      runner.cleanup!
+      assert_empty run!("git", "-C", source, "status", "--porcelain", "--untracked-files=all")
+    ensure
+      runner&.cleanup! if runner&.active?
+    end
   end
 
   private

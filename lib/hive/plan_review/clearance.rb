@@ -13,7 +13,7 @@ module Hive
 
       def evaluate(level:, coverage:, findings:, adapter_outcomes:, verification_outcome:,
                    revision_required:, revision_complete:, verification_complete:,
-                   verification_blockers: [])
+                   verification_blockers: [], candidate_plan_digest: nil)
         typed = Array(findings).map { |entry| entry.is_a?(Finding) ? entry : Finding.new(entry) }
         decision_findings = typed.select(&:blocking?)
         unless decision_findings.empty?
@@ -29,7 +29,8 @@ module Hive
             %w[approved answered].include?(finding.lifecycle)
         end
         needs_revision = revision_required || !accepted.empty?
-        if needs_revision && !revision_complete
+        declines = typed.select(&:declined?)
+        if (needs_revision && !revision_complete) || declines.any? { |finding| !finding["incorporated_at"] }
           return build("revising", nil, false, [], "revise plan with accepted findings", nil)
         end
         unless verification_complete
@@ -41,6 +42,9 @@ module Hive
             "blocked", "blocked", false, Array(verification_blockers),
             "resolve verification blockers with a new linked plan", nil
           )
+        end
+        if declines.any? { |finding| !finding.verified_on?(candidate_plan_digest) }
+          return build("verifying", nil, false, [], "run disposition verification", nil)
         end
 
         coverage_result = CoverageEvaluator.evaluate(
@@ -74,9 +78,8 @@ module Hive
       def action_for(finding)
         finding.classification == "manual" ?
           "answer manual plan finding #{finding.fingerprint}" :
-          "approve gated plan finding #{finding.fingerprint}"
+          "approve or decline gated plan finding #{finding.fingerprint}"
       end
-      private_class_method :action_for
 
       def build(state, outcome, execution_allowed, blockers, action, degradation)
         Result.new(

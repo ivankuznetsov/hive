@@ -49,6 +49,7 @@ module Hive
         @commit_locker.call do
           @task_locker.call do
             current = @store.current_validated
+            raise InvalidAction, current.required_action if current.decline_conflict && action.to_s == "request_review"
             if action.to_s == "restart"
               validate_restartable!(current)
             else
@@ -71,6 +72,7 @@ module Hive
               ).freeze
               next
             end
+            raise InvalidAction, current.required_action if current.decline_conflict
             conflicting = current["decisions"].find { |row| row["target_fingerprint"] == target }
             raise ConflictingDecision, "plan review target already has decision #{conflicting.fetch('decision_id')}" if conflicting
 

@@ -3,6 +3,7 @@ require "hive/artifact_firewall"
 require "hive/verify/opt_out"
 require "hive/claude_launcher"
 require "hive/plan_review/marker_sync"
+require "hive/plan_review/decline_recovery"
 require "hive/plan_review/orchestrator"
 require "hive/plan_review/projection"
 require "hive/plan_review/transition_guard"
@@ -94,6 +95,19 @@ module Hive
       end
 
       def run_with_source!(task, cfg, source_checkout, observation:)
+        prior = blocked_review(task)
+        conflict = prior&.decline_conflict
+        if conflict
+          replacement = Hive::PlanReview::DeclineRecovery.replacement(
+            prior, conflict, task.state_file,
+            max_bytes: cfg.dig("plan_review", "skip", "max_bytes") || Hive::PlanReview::PlanSignals::DEFAULT_MAX_BYTES
+          )
+          unless replacement
+            Hive::Markers.set(task.state_file, :waiting, at_end: true)
+            warn "[hive] #{conflict.fetch('diagnostic')}. #{prior.required_action}"
+            return { commit: action_for(:waiting), status: :waiting, plan_review: Hive::PlanReview::Projection.new(prior).summary }
+          end
+        end
         brainstorm_path = File.join(task.folder, "brainstorm.md")
         brainstorm_text = File.exist?(brainstorm_path) ? File.read(brainstorm_path) : ""
         profile = Hive::Stages::Base.stage_profile(cfg, "plan")
@@ -109,7 +123,7 @@ module Hive
             project_name: File.basename(task.project_root),
             task_folder: task.folder,
             brainstorm_text: brainstorm_text,
-            carried_decisions_text: carried_decisions_text(task),
+            carried_decisions_text: carried_decisions_text(task, prior:, conflict:, replacement:),
             source_checkout: source_checkout,
             verify_dir: verify_dir,
             user_supplied_tag: Hive::Stages::Base.user_supplied_tag,
@@ -129,7 +143,7 @@ module Hive
         marker = Hive::Markers.current(task.state_file)
         adopt_plan_dependency!(task, marker, observation: observation)
         review = start_plan_review(
-          task, cfg, profile, result, marker, observation: observation
+          task, cfg, profile, result, marker, observation:, decline_replacement: replacement
         )
         Hive::PlanReview::MarkerSync.hold_until_cleared!(task:, projection: review)
         marker = Hive::Markers.current(task.state_file)
@@ -167,21 +181,23 @@ module Hive
 
       CARRIED_DESCRIPTION_BYTES = 2_000
       CARRIED_ANSWER_BYTES = 4_000
-      CARRIED_ACTIONS = %w[approve_finding answer_finding].freeze
+      CARRIED_ACTIONS = %w[approve_finding answer_finding decline_finding].freeze
 
-      # A review that ends blocked (for example at its revision-round limit)
-      # asks for a new linked plan. Its operator decisions may exist only in
-      # candidate plans that were never promoted to plan.md, and the planner
-      # prompt otherwise carries only brainstorm.md and plan.md, so those
-      # decisions were silently dropped and the next review re-raised the same
-      # questions. Hand every operator approval and answer from that review to
-      # the planner as data to integrate.
-      def carried_decisions_text(task)
+      def blocked_review(task)
         record = Hive::PlanReview::Projection.load(task_folder: task.folder).record
-        return "" unless record.state == "blocked"
+        record if record.state == "blocked"
+      rescue Hive::PlanReview::InvalidRecord
+        # A new task has no review. Existing corrupt authority must remain visible.
+        raise if File.exist?(Hive::PlanReview::Store.new(task_folder: task.folder).current_path)
+        nil
+      end
 
-        findings = record["findings"].to_h { |finding| [ finding["fingerprint"], finding ] }
-        decisions = record["decisions"].select { |decision| CARRIED_ACTIONS.include?(decision["action"]) }
+      def carried_decisions_text(task, prior: blocked_review(task),
+                                 conflict: prior&.decline_conflict, replacement: nil)
+        return "" unless prior
+
+        findings = prior["findings"].to_h { |finding| [ finding["fingerprint"], finding ] }
+        decisions = prior["decisions"].select { |decision| CARRIED_ACTIONS.include?(decision["action"]) }
         entries = decisions.filter_map do |decision|
           finding = findings[decision["target_fingerprint"]]
           next unless finding
@@ -190,10 +206,12 @@ module Hive
         end
         return "" if entries.empty?
 
-        entries.sort_by { |finding, _| finding["display_order"].to_i }.map do |finding, decision|
+        descriptions = entries.sort_by { |finding, _| finding["display_order"].to_i }.map do |finding, decision|
           outcome = if decision["action"] == "answer_finding"
             answer = decision["value"].is_a?(Hash) ? decision["value"]["answer"] : decision["value"]
             "Operator answer (follow exactly): #{answer.to_s.byteslice(0, CARRIED_ANSWER_BYTES).scrub}"
+          elsif decision["action"] == "decline_finding"
+            carried_decline(finding, decision, conflict, replacement)
           else
             "Operator decision: approved; apply the reviewer's recommendation."
           end
@@ -202,9 +220,33 @@ module Hive
               Reviewer finding: #{finding['description'].to_s.byteslice(0, CARRIED_DESCRIPTION_BYTES).scrub}
               #{outcome}
           ENTRY
-        end.join("\n")
-      rescue Hive::PlanReview::Error, SystemCallError, IOError
-        ""
+        end
+        if conflict
+          prior["findings"].each do |finding|
+            next unless Hive::PlanReview::Finding.blocking?(classification: finding["classification"], lifecycle: finding["lifecycle"])
+
+            descriptions << "Still awaiting operator decision: #{finding['title']} (#{finding['fingerprint']})"
+          end
+        end
+        descriptions.join("\n")
+      end
+
+      def carried_decline(finding, decision, conflict, replacement)
+        id = decision.fetch("decision_id")
+        instruction = decision.fetch("value")["alternative"]
+        lines = [ "Operator declined (#{id}). Reason: #{decision.fetch('reason')}" ]
+        if conflict && conflict["finding_fingerprint"] == finding["fingerprint"]
+          lines << "Unresolved choice. Prior incompatible alternative (do not apply): #{instruction}"
+          lines << "Conflicting explicit requirement and explanation: #{conflict.fetch('diagnostic')}"
+          if replacement
+            lines << "Replacement from operator feedback in plan.md for #{id} (takes precedence for this linked plan): #{replacement.fetch('replacement')}"
+          end
+        elsif instruction
+          lines << "Operator alternative (follow exactly): #{instruction}"
+        else
+          lines << "Preserve the prior approach. No alternative was supplied."
+        end
+        lines.join("\n  ")
       end
 
       # Seed before Agent.run! appends AGENT_WORKING. Provider errors then
@@ -263,13 +305,13 @@ module Hive
         end
       end
 
-      def start_plan_review(task, cfg, profile, result, marker, observation:)
+      def start_plan_review(task, cfg, profile, result, marker, observation:, decline_replacement: nil)
         return nil unless %i[waiting complete].include?(marker.name)
         return nil unless task.respond_to?(:workflow) && task.respond_to?(:meta_yml_path)
 
         Hive::PlanReview::Orchestrator.run!(
           task:, cfg:, planner_identity: planner_identity(profile, cfg, result),
-          task_observation: observation
+          task_observation: observation, **(decline_replacement ? { decline_replacement: } : {})
         )
       end
 

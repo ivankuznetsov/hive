@@ -14,6 +14,7 @@ require "hive/plan_review/approval_policy"
 require "hive/plan_review/adapters/base"
 require "hive/plan_review/adapters/ce_doc_review"
 require "hive/plan_review/clearance"
+require "hive/plan_review/decline_recovery"
 require "hive/plan_review/decision_triage"
 require "hive/plan_review/decision"
 require "hive/plan_review/identity"
@@ -64,7 +65,9 @@ module Hive
       end
 
       def initialize(task:, cfg:, planner_identity:, adapter: nil, route_resolver: nil,
-                     planner_revision: nil, clock: -> { Time.now.utc }, task_observation: nil)
+                     planner_revision: nil, clock: -> { Time.now.utc }, task_observation: nil,
+                     decline_replacement: nil)
+        @decline_replacement = decline_replacement
         @task = task
         @cfg = cfg
         @planner_identity = stringify(planner_identity)
@@ -114,10 +117,12 @@ module Hive
         plan_path = File.join(@task.folder, "plan.md")
         canonical_digest = safe_plan_digest(plan_path)
         return nil unless canonical_digest
-        ensure_review_requirement!
-
         current = @store.current_validated(optional: true)
-        if current && current["candidate_plan_digest"] == canonical_digest &&
+        replacing_conflict = current&.decline_conflict && authorized_replacement?(current)
+        return Projection.new(current) if current&.decline_conflict && !replacing_conflict
+
+        ensure_review_requirement!
+        if current && !replacing_conflict && current["candidate_plan_digest"] == canonical_digest &&
            Identity.task_generation_current?(@task, current.task_generation) &&
            policy_configuration_fresh?(current)
           return Projection.new(current) if current.execution_allowed?
@@ -140,7 +145,7 @@ module Hive
         return nil unless policy.applicable?
 
         generation = task_generation
-        if current && Identity.task_generation_current?(@task, current.task_generation) &&
+        if current && !replacing_conflict && Identity.task_generation_current?(@task, current.task_generation) &&
            current.plan_digest == signals.plan_digest &&
            policy_identity_current?(current, policy, signals) && !restart_requested?(current)
           return Projection.new(current) if current.execution_allowed?
@@ -163,6 +168,15 @@ module Hive
         Projection.load(task_folder: @task.folder)
       end
 
+      def authorized_replacement?(record)
+        feedback = @decline_replacement
+        finding = record["findings"].find { |row| row["fingerprint"] == record.decline_conflict["finding_fingerprint"] }
+        feedback.is_a?(Hash) && finding && feedback["prior_review_id"] == record.review_id &&
+          feedback["decision_id"] == finding["decision_id"] && feedback["source"] == "plan.md" &&
+          feedback["feedback_plan_digest"].to_s.match?(Record::DIGEST) &&
+          feedback["replacement"].is_a?(String) && !feedback["replacement"].strip.empty?
+      end
+
       # An operator `restart` on a stale review always supersedes it, even
       # when only configuration drift (not the identity compared above) made
       # it stale; resuming the same record would leave it stale forever.
@@ -182,6 +196,7 @@ module Hive
       end
 
       def resume_review(record, original_plan_bytes)
+        return Projection.new(record) if record.decline_conflict
         return terminal(record, state: "skipped", outcome: "skipped") if
           record.effective_level == "skip"
 
@@ -277,7 +292,7 @@ module Hive
             content: candidate_bytes
           )
           candidate_bytes = @store.read_reference(candidate_ref)
-          incorporated = incorporate_findings(record["findings"], accepted)
+          incorporated = incorporate_findings(record["findings"], accepted, candidate_digest)
           record = publish_transition(
             record, state: "verifying",
             required_action: "run disposition verification",
@@ -344,7 +359,7 @@ module Hive
           adapter_outcomes: outcomes, verification_outcome:,
           revision_required: !accepted.empty?,
           revision_complete: accepted.empty? || !record["candidate_plan_digest"].nil?,
-          verification_complete: true, verification_blockers:
+          verification_complete: true, verification_blockers:, candidate_plan_digest: record["candidate_plan_digest"]
         )
         terminal_args = {
           state: clearance.state, outcome: clearance.outcome,
@@ -387,6 +402,12 @@ module Hive
             "reviewer_routing" => Policy.reviewer_routing(@cfg)
           ), json: true
         )
+        artifacts = { "policy" => policy_ref }
+        if current&.decline_conflict && authorized_replacement?(current)
+          artifacts["decline_replacement"] = @store.write_review_artifact!(
+            review_id:, basename: "decline-replacement.json", content: @decline_replacement, json: true
+          )
+        end
         version = current ? current.version + 1 : 1
         projection = Record.new(
           manifest.to_h.merge(
@@ -397,7 +418,7 @@ module Hive
                                              level: policy.effective_level),
             "findings" => [], "decisions" => [],
             "routes" => [ planner_route(@planner_identity) ],
-            "artifacts" => { "policy" => policy_ref }, "blockers" => [],
+            "artifacts" => artifacts, "blockers" => [],
             "required_action" => policy.effective_level == "skip" ? nil : "start plan review",
             "degradation_reason" => nil, "execution_allowed" => false,
             "policy_reasons" => policy.matched_reasons,
@@ -853,8 +874,11 @@ module Hive
 
           attempt_id = Identity.attempt(record.review_id)
           revision_identity, fallback = planner_revision_identity(record)
+          declines = standing_declines(record)
+          decline_by_id = declines.to_h { |row| [ row.fetch("fingerprint"), row ] }
+          work = findings.map { |finding| decline_by_id.fetch(finding.fingerprint, finding) }
           revision = @planner_revision.call(
-            review_id: record.review_id, plan_bytes:, findings:,
+            review_id: record.review_id, plan_bytes:, findings: work, standing_declines: declines,
             planner_identity: revision_identity,
             planner_authority: planner_identity(record),
             pending_findings: pending_decision_findings(record).map(&:to_h),
@@ -880,8 +904,7 @@ module Hive
           attempts = attempts_in_current_run(record, role) + 1
           pending = TRANSIENT_OUTCOMES.include?(revision.outcome) && attempts < max_attempts
           state = pending ? "retry_scheduled" : "revising"
-          record = publish(
-            record,
+          attributes = {
             "state" => state, "outcome" => nil,
             "attempt_ids" => record["attempt_ids"] + [ attempt_id ],
             "current_attempt_id" => attempt_id,
@@ -889,7 +912,20 @@ module Hive
             "blockers" => [],
             "required_action" => pending ? "retry planner revision after #{retry_at}" : nil,
             "retry_at" => pending ? retry_at : nil, "execution_allowed" => false
-          )
+          }
+          if revision.outcome == "decline_alternative_conflict"
+            conflict = revision.conflict
+            target = conflict.fetch("finding_fingerprint")
+            decision_id = decline_by_id.fetch(target).fetch("decision_id")
+            blocker = { "owner" => "operator", "reason" => revision.outcome, "finding_fingerprint" => target,
+                        "diagnostic" => "#{conflict.fetch('requirement')} — #{conflict.fetch('explanation')}" }
+            stopped = terminal(
+              Record.new(record.to_h.merge(attributes)), state: "blocked", outcome: "blocked", blockers: [ blocker ],
+              required_action: DeclineRecovery.required_action(decision_id, linked_plan_command)
+            )
+            return [ stopped.record, revision, true ]
+          end
+          record = publish(record, attributes)
           if TRANSIENT_OUTCOMES.include?(revision.outcome) && !pending
             record, pending = schedule_transient_series_recovery(record, role, route)
             return [ record, nil, true ] if pending
@@ -1045,14 +1081,30 @@ module Hive
       def accepted_findings(record)
         record["findings"].map { |entry| Finding.new(entry) }.select do |finding|
           finding.classification == "safe_auto" && finding.lifecycle == "open" ||
-            %w[approved answered].include?(finding.lifecycle)
+            %w[approved answered].include?(finding.lifecycle) ||
+            finding.declined? && !finding["incorporated_at"]
         end
       end
 
-      def incorporate_findings(entries, accepted)
+      def standing_declines(record)
+        decisions = record["decisions"].to_h { |row| [ row.fetch("decision_id"), row ] }
+        record["findings"].filter_map do |finding|
+          next unless finding["lifecycle"] == "declined"
+          id = finding.fetch("decision_id")
+          finding.merge("decision" => decisions.fetch(id), "receipt" => record["artifacts"].fetch("decision_#{id}"))
+        end
+      end
+
+      def incorporate_findings(entries, accepted, candidate_digest)
         accepted_ids = accepted.map(&:fingerprint)
         entries.map do |entry|
           finding = Finding.new(entry)
+          if finding.declined?
+            row = finding.to_h
+            row = row.except("verified_at", "verified_candidate_digest") unless finding.verified_on?(candidate_digest)
+            row["incorporated_at"] ||= timestamp if accepted_ids.include?(finding.fingerprint)
+            next row
+          end
           next finding.to_h unless accepted_ids.include?(finding.fingerprint)
 
           finding.to_h.merge("lifecycle" => "incorporated", "incorporated_at" => timestamp)
@@ -1208,19 +1260,20 @@ module Hive
       # plan stage itself: the new planner run receives every operator
       # approval and answer from this review (Stages::Plan#carried_decisions_text)
       # and its review links to this one.
-      def replan_action
+      def linked_plan_command
         project = @task.respond_to?(:project_name) ? @task.project_name : File.basename(@task.project_root.to_s)
-        command = Shellwords.join([ "hive", "run", @task.slug.to_s, "--project", project.to_s ])
-        "start a new linked plan: #{command} (operator decisions carry forward)"
+        Shellwords.join([ "hive", "run", @task.slug.to_s, "--project", project.to_s ])
+      end
+
+      def replan_action
+        "start a new linked plan: #{linked_plan_command} (operator decisions carry forward)"
       end
 
       # Parks the review on the first open gated or manual finding. Accepted
       # findings stay accepted until the operator decides the rest.
       def await_operator_decision(record, pending)
         first = pending.first
-        action = first.classification == "manual" ?
-          "answer manual plan finding #{first.fingerprint}" :
-          "approve gated plan finding #{first.fingerprint}"
+        action = Clearance.action_for(first)
         Projection.new(publish_transition(
           record, state: "awaiting_decision", required_action: action,
           blockers: pending.map { |finding| Clearance.send(:finding_blocker, finding) }
@@ -1267,7 +1320,7 @@ module Hive
 
       def operator_decision?(finding)
         %w[gated_auto manual].include?(finding.classification) &&
-          %w[approved answered].include?(finding.lifecycle)
+          %w[approved answered declined].include?(finding.lifecycle)
       end
 
       def verification_revision_rounds(record)

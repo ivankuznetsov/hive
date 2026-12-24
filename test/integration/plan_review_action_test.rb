@@ -5,6 +5,8 @@ require "json_schemer"
 require "hive/commands/init"
 require "hive/commands/new"
 require "hive/commands/plan_review"
+require "hive/commands/plan_review_run"
+require "hive/commands/approve"
 require "hive/plan_review/orchestrator"
 
 class PlanReviewActionIntegrationTest < Minitest::Test
@@ -282,6 +284,81 @@ class PlanReviewActionIntegrationTest < Minitest::Test
         assert_equal "verified", Hive::PlanReview::Store.new(
           task_folder: folder
         ).current["findings"].last.fetch("lifecycle")
+      end
+    end
+  end
+
+  def test_conflicting_decline_keeps_automation_forward_approval_and_reviewer_recovery_parked
+    with_tmp_global_config do
+      with_tmp_git_repo do |dir|
+        capture_io do
+          Hive::Commands::Init.new(dir).call
+          Hive::Commands::New.new(File.basename(dir), "decline sidecar requirement").call
+        end
+        inbox = Dir[File.join(dir, ".hive-state", "stages", "1-inbox", "*")].first
+        folder = File.join(dir, ".hive-state", "stages", "3-plan", File.basename(inbox))
+        FileUtils.mkdir_p(File.dirname(folder))
+        FileUtils.mv(inbox, folder)
+        task = Hive::Task.new(folder)
+        requirement = "Existing read-only clients must remain connected."
+        original = lifecycle_plan.sub("# Plan", "# Plan\n#{requirement}")
+        File.write(task.state_file, original)
+        adapter = LifecycleAdapter.new(lifecycle_finding)
+        planner_calls = []
+        revision = lambda do |findings:, planner_identity:, **|
+          id = findings.first.fetch("fingerprint")
+          planner_calls << id
+          Hive::PlanReview::PlannerRevision::Result.new(
+            outcome: "decline_alternative_conflict", candidate_bytes: nil, candidate_digest: nil,
+            route_receipt: planner_identity, diagnostic: "", conflict: {
+              "finding_fingerprint" => id, "requirement" => requirement,
+              "explanation" => "Disconnecting every reader violates this requirement."
+            }
+          )
+        end
+        route_resolver = method(:lifecycle_route)
+        orchestrate = lambda do |task:, cfg:, planner_identity:, **|
+          Hive::PlanReview::Orchestrator.new(task:, cfg:, planner_identity:, adapter:,
+            planner_revision: revision, route_resolver:).advance!
+        end
+        current = orchestrate.call(task:, cfg: Hive::Config.load(dir), planner_identity: planner_identity).record
+        decision = Hive::PlanReview::DecisionService.new(task:).apply(
+          **command_arguments(current), action: "decline_finding", reason: "Keep the database online",
+          value: { "alternative" => "Disconnect all readers" }, origin: "cli", operator: "alice", authorized: true
+        ).decision
+
+        with_replaced_singleton_method(Hive::PlanReview::Orchestrator, :run!, orchestrate) do
+          run = -> { capture_io { Hive::Commands::PlanReviewRun.new(folder).call } }
+          run.call
+          store = Hive::PlanReview::Store.new(task_folder: folder)
+          blocked = store.current_validated
+          assert_equal "blocked", blocked.state
+          assert_match requirement, blocked.decline_conflict.fetch("diagnostic")
+          assert_includes blocked.required_action, decision.decision_id
+          assert_equal [ decision.target_fingerprint ], planner_calls
+          before = File.binread(store.current_path)
+          2.times do
+            run.call
+            assert_equal before, File.binread(store.current_path)
+          end
+          out, _, status = with_captured_exit { Hive::Commands::Approve.new(folder, force: true, json: true).call }
+          refute_equal 0, status
+          assert_equal "plan_review_blocked", JSON.parse(out).fetch("error_kind")
+          assert_equal before, File.binread(store.current_path)
+
+          args = {
+            review_id: blocked.review_id, task_generation: blocked.task_generation,
+            policy_fingerprint: blocked.policy_fingerprint,
+            expected_artifact_digest: Hive::PlanReview::Projection.new(blocked).observation_digest
+          }
+          out, _, status = with_captured_exit { Hive::Commands::PlanReview.new(folder, "request-review", **args, json: true).call }
+          assert_equal Hive::ExitCodes::USAGE, status
+          assert_equal blocked.required_action, JSON.parse(out).fetch("message")
+          assert_equal before, File.binread(store.current_path)
+          assert_equal [ decision.target_fingerprint ], planner_calls
+          assert_empty adapter.calls.select { |request| request.kind == "verification" }
+          assert_equal original.sub("<!-- COMPLETE -->", "<!-- WAITING -->"), File.read(task.state_file)
+        end
       end
     end
   end

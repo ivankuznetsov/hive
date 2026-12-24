@@ -403,6 +403,21 @@ class TaskActionTest < Minitest::Test
         approved["lifecycle"] = "approved"
         choice["lifecycle"] = "approved"
         assert_equal "plan_reviewing", classify.call, "with every choice decided the batch revision is runnable"
+
+        choice["lifecycle"] = "open"
+        approved.merge!("lifecycle" => "declined", "decision_id" => "prd-#{'f' * 64}")
+        assert_equal "plan_review_decision", classify.call, "a fresh decline and an incorporated fix wait for the open gate"
+        record["findings"].delete(safe)
+        approved["incorporated_at"] = "2026-11-01T11:00:00Z"
+        assert_equal "plan_reviewing", classify.call, "an incorporated decline needs verification"
+        record["candidate_plan_digest"] = "e" * 64
+        approved.merge!("verified_at" => "2026-11-01T12:00:00Z", "verified_candidate_digest" => record["candidate_plan_digest"])
+        assert_equal "plan_review_decision", classify.call, "the verified decline must not redispatch a waiting gate"
+        approved.delete("incorporated_at")
+        approved.delete("verified_at")
+        approved.delete("verified_candidate_digest")
+        record["findings"].delete(choice)
+        assert_equal "plan_reviewing", classify.call, "a fresh decline on its own needs revision"
       end
     end
   end
@@ -2495,6 +2510,31 @@ class TaskActionTest < Minitest::Test
           assert_equal "hive", summary.fetch("blocker_owner")
           assert_equal "plan_changed", summary.fetch("blocker_reason")
           refute summary.fetch("execution_allowed")
+        end
+      end
+    end
+  end
+
+  def test_decline_conflict_keeps_its_operator_remedy_after_inline_plan_feedback
+    Dir.mktmpdir do |root|
+      task = fake_task(stage_name: "plan", stage_index: 3, project_root: root)
+      FileUtils.mkdir_p(File.join(task.folder, Hive::PlanReview::Store::ROOT_BASENAME))
+      blocker = { "owner" => "operator", "reason" => "decline_alternative_conflict",
+                  "diagnostic" => "Reviewer configuration conflicts with the startup requirement." }
+      summary = {
+        "state" => "blocked", "blockers" => [ blocker ], "blocker_owner" => "operator",
+        "required_action" => "Enter replacement feedback for the reviewer configuration in plan.md.",
+        "routes" => [ { "role" => "adversarial", "outcome" => "unsupported" } ]
+      }
+      with_replaced_singleton_method(Hive::PlanReview::Projection, :load, ->(**) { Struct.new(:summary).new(summary) }) do
+        %w[current stale].each do |status|
+          with_replaced_singleton_method(Hive::PlanReview::TransitionGuard, :freshness, ->(**) { { "status" => status } }) do
+            action = Hive::TaskAction.for(task, marker(:waiting))
+            assert_equal "plan_review_blocked", action.key
+            assert_nil action.command
+            assert_equal "operator", action.plan_review.fetch("blocker_owner")
+            assert_equal summary["required_action"], action.plan_review.fetch("required_action")
+          end
         end
       end
     end

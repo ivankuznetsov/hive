@@ -30,7 +30,7 @@ class PlanReviewClearanceTest < Minitest::Test
     assert_match(/new linked plan/, result.required_action)
   end
 
-  def test_gated_finding_asks_for_approval_rather_than_an_answer
+  def test_open_gate_offers_approval_or_decline
     result = Hive::PlanReview::Clearance.evaluate(
       level: "standard", coverage: complete_coverage,
       findings: [ build_finding("gated_auto") ],
@@ -40,7 +40,23 @@ class PlanReviewClearanceTest < Minitest::Test
     )
 
     assert_equal "awaiting_decision", result.state
-    assert_match(/approve gated plan finding/, result.required_action)
+    assert_equal "approve or decline gated plan finding #{build_finding('gated_auto').fingerprint}", result.required_action
+  end
+
+  def test_decline_requires_incorporation_and_attestation_for_the_current_candidate
+    row = build_finding("gated_auto").to_h.merge("lifecycle" => "declined", "decision_id" => "prd-#{'a' * 64}")
+    digest = "a" * 64
+    options = {
+      level: "standard", coverage: complete_coverage, findings: [ row ], adapter_outcomes: %w[success success],
+      verification_outcome: "success", revision_required: false, revision_complete: true,
+      verification_complete: true, candidate_plan_digest: digest
+    }
+    assert_equal "revising", Hive::PlanReview::Clearance.evaluate(**options).state
+    row["incorporated_at"] = "2026-11-01T11:00:00Z"
+    assert_equal "verifying", Hive::PlanReview::Clearance.evaluate(**options).state
+    row.merge!("verified_at" => "2026-11-01T12:00:00Z", "verified_candidate_digest" => digest)
+    assert Hive::PlanReview::Clearance.evaluate(**options).execution_allowed
+    assert_equal "verifying", Hive::PlanReview::Clearance.evaluate(**options.merge(candidate_plan_digest: "b" * 64)).state
   end
 
   def test_required_revision_precedes_verification

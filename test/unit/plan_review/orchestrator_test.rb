@@ -123,6 +123,42 @@ class PlanReviewOrchestratorTest < Minitest::Test
     end
   end
 
+  def test_incompatible_decline_stops_all_subsequent_review_attempts
+    with_task(standard_plan) do |task, cfg|
+      adapter = success_adapter(primary_findings: [ finding("gated_auto", "Require an offline database") ])
+      revision = Object.new
+      revision.define_singleton_method(:call) do |standing_declines:, **options|
+        raise "duplicate conflict attempt" if @called
+        @called = true
+        decline = standing_declines.fetch(0)
+        decision = decline.fetch("decision")
+        raise "missing alternative" unless decision.dig("value", "alternative") == "Take all readers offline"
+        raise "missing receipt" unless decline.fetch("receipt").fetch("path").include?(decision.fetch("decision_id"))
+        report = { "finding_fingerprint" => decline.fetch("fingerprint"),
+                   "requirement" => "Continuous availability", "explanation" => "The reviewer configuration stops readers" }
+        Hive::PlanReview::PlannerRevision::Result.new(
+          outcome: "decline_alternative_conflict", conflict: report, candidate_bytes: nil,
+          candidate_digest: nil, diagnostic: nil, route_receipt: options.fetch(:planner_identity)
+        )
+      end
+      runner = orchestrator(task, cfg, adapter:, planner_revision: revision)
+      initial = runner.advance!.record
+      target = open_finding(initial, "gated_auto").fetch("fingerprint")
+      chosen = decide(task, initial, "decline_finding", target, reason: "Keep access", alternative: "Take all readers offline")
+      blocked = runner.advance!.record
+      assert_equal "blocked", blocked.state
+      refute blocked.execution_allowed?
+      assert_equal "decline_alternative_conflict", blocked["blockers"].first.fetch("reason")
+      assert_includes blocked["blockers"].first.fetch("diagnostic"), "Continuous availability"
+      assert_includes blocked.required_action, chosen["decisions"].last.fetch("decision_id")
+      assert_equal standard_plan, File.read(File.join(task.folder, "plan.md"))
+      assert_equal blocked.to_h, runner.advance!.record.to_h
+      File.open(File.join(task.folder, "plan.md"), "a") { |file| file.puts "Unrelated edit" }
+      assert_equal blocked.to_h, runner.advance!.record.to_h
+      assert_equal 1, blocked["routes"].count { |route| route["role"] == "planner_revision" }
+    end
+  end
+
   def test_skip_records_clearance_without_any_reviewer_call
     with_task(skip_plan) do |task, cfg|
       adapter = FakeAdapter.new { flunk "skip must not invoke a reviewer" }
@@ -598,13 +634,13 @@ class PlanReviewOrchestratorTest < Minitest::Test
       initial = advance.call
       assert_equal "awaiting_decision", initial.record.state
       first, second = open_findings(initial.record).map { |entry| entry.fetch("fingerprint") }
-      assert_equal "approve gated plan finding #{first}", initial.record.required_action
+      assert_equal "approve or decline gated plan finding #{first}", initial.record.required_action
 
       decide(task, initial.record, "approve_finding", first)
       waiting = advance.call
       assert_equal "awaiting_decision", waiting.record.state
       assert_empty revision.calls, "an approval with another gate still open must not spend a round"
-      assert_equal "approve gated plan finding #{second}", waiting.record.required_action
+      assert_equal "approve or decline gated plan finding #{second}", waiting.record.required_action
       assert_equal [ second ], waiting.record["blockers"].map { |blocker| blocker["finding_fingerprint"] }
       assert_equal "approved", waiting.record["findings"].find { |entry| entry["fingerprint"] == first }["lifecycle"]
       refute waiting.record.execution_allowed?
@@ -683,13 +719,13 @@ class PlanReviewOrchestratorTest < Minitest::Test
       safe = open_finding(initial.record, "safe_auto").fetch("fingerprint")
       gated = open_finding(initial.record, "gated_auto").fetch("fingerprint")
       manual = open_finding(initial.record, "manual").fetch("fingerprint")
-      assert_equal "approve gated plan finding #{gated}", initial.record.required_action
+      assert_equal "approve or decline gated plan finding #{gated}", initial.record.required_action
 
       decide(task, initial.record, "answer_finding", manual, answer: "Keep 30 days")
       waiting = advance.call
       assert_equal "awaiting_decision", waiting.record.state
       assert_empty revision.calls
-      assert_equal "approve gated plan finding #{gated}", waiting.record.required_action
+      assert_equal "approve or decline gated plan finding #{gated}", waiting.record.required_action
       assert_equal [ "gated_approval_required" ], waiting.record["blockers"].map { |blocker| blocker["reason"] }
 
       decide(task, waiting.record, "approve_finding", gated)
@@ -773,7 +809,7 @@ class PlanReviewOrchestratorTest < Minitest::Test
       assert_equal 1, revision.calls.size
       safe = open_finding(parked.record, "safe_auto").fetch("fingerprint")
       gate = open_finding(parked.record, "gated_auto").fetch("fingerprint")
-      assert_equal "approve gated plan finding #{gate}", parked.record.required_action
+      assert_equal "approve or decline gated plan finding #{gate}", parked.record.required_action
 
       decide(task, parked.record, "approve_finding", gate)
       cleared = advance.call
@@ -2656,7 +2692,7 @@ class PlanReviewOrchestratorTest < Minitest::Test
 
   # Applies an operator approval or answer the way `hive plan-review` does
   # and returns the resulting record.
-  def decide(task, record, action, fingerprint, answer: nil)
+  def decide(task, record, action, fingerprint, answer: nil, reason: nil, alternative: nil)
     service = Hive::PlanReview::DecisionService.new(
       task:, task_locker: ->(&block) { block.call }, commit_locker: ->(&block) { block.call },
       committer: ->(*) { }, freshness_checker: ->(*) { }
@@ -2665,7 +2701,8 @@ class PlanReviewOrchestratorTest < Minitest::Test
       action:, review_id: record.review_id, task_generation: record.task_generation,
       policy_fingerprint: record.policy_fingerprint,
       expected_artifact_digest: Hive::PlanReview::Projection.new(record).observation_digest,
-      target_fingerprint: fingerprint, value: answer && { "answer" => answer },
+      target_fingerprint: fingerprint, reason:,
+      value: Hive::PlanReview::DecisionService.action_value(action, answer:, alternative:),
       origin: "cli", operator: "test", authorized: true
     ).projection.record
   end

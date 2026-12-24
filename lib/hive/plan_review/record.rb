@@ -2,6 +2,7 @@ require "json"
 require "time"
 require "hive/plan_review"
 require "hive/plan_review/decision"
+require "hive/plan_review/decline_recovery"
 require "hive/plan_review/finding"
 require "hive/plan_review/identity"
 
@@ -62,6 +63,8 @@ module Hive
       def state = self["state"]
       def outcome = self["outcome"]
       def required_action = self["required_action"]
+      def decline_conflict = DeclineRecovery.conflict(self)
+
       def execution_allowed? = self["execution_allowed"] == true
 
       private

@@ -116,6 +116,17 @@
         "fingerprint", "source", "classification", "risk", "title", "description",
         "evidence", "lifecycle", "display_order"
       ],
+      "allOf": [{
+        "if": { "properties": { "lifecycle": { "const": "declined" } } },
+        "then": {
+          "required": ["decision_id"],
+          "properties": { "classification": { "const": "gated_auto" } },
+          "dependentRequired": {
+            "verified_at": ["incorporated_at", "verified_candidate_digest"],
+            "verified_candidate_digest": ["verified_at"]
+          }
+        }
+      }],
       "properties": {
         "fingerprint": { "$ref": "#/$defs/FindingId" },
         "source": { "$ref": "#/$defs/NonEmptyString" },
@@ -124,12 +135,13 @@
         "title": { "$ref": "#/$defs/NonEmptyString" },
         "description": { "$ref": "#/$defs/NonEmptyString" },
         "evidence": { "$ref": "#/$defs/Evidence" },
-        "lifecycle": { "enum": ["open", "approved", "answered", "incorporated", "verified", "resolved", "waived"] },
+        "lifecycle": { "enum": ["open", "approved", "answered", "declined", "incorporated", "verified", "resolved", "waived"] },
         "display_order": { "type": "integer", "minimum": 1 },
         "decision_id": { "$ref": "#/$defs/DecisionId" },
         "answer": { "type": "string", "maxLength": 16384 },
         "incorporated_at": { "type": "string", "format": "date-time" },
-        "verified_at": { "type": "string", "format": "date-time" }
+        "verified_at": { "type": "string", "format": "date-time" },
+        "verified_candidate_digest": { "$ref": "#/$defs/Digest" }
       }
     },
     "Coverage": {
@@ -149,6 +161,14 @@
     "Decision": {
       "type": "object",
       "additionalProperties": false,
+      "allOf": [{
+        "if": { "properties": { "action": { "const": "decline_finding" } } },
+        "then": { "properties": {
+          "reason": { "type": "string", "pattern": "\\S" },
+          "origin": { "enum": ["cli", "web", "operator"] },
+          "value": { "propertyNames": { "const": "alternative" } }
+        } }
+      }],
       "required": [
         "schema", "schema_version", "decision_id", "review_id", "task_generation",
         "policy_fingerprint", "expected_artifact_digest", "target_fingerprint",
@@ -166,7 +186,7 @@
         "target_fingerprint": { "$ref": "#/$defs/NonEmptyString" },
         "action": {
           "enum": [
-            "approve_finding", "answer_finding", "waive_coverage",
+            "approve_finding", "answer_finding", "decline_finding", "waive_coverage",
             "downgrade_level", "raise_level", "retry", "request_review", "restart"
           ]
         },
@@ -175,6 +195,7 @@
           "additionalProperties": false,
           "properties": {
             "answer": { "type": "string", "maxLength": 16384 },
+            "alternative": { "type": "string", "pattern": "\\S" },
             "coverage": { "$ref": "#/$defs/NonEmptyString" },
             "level": { "$ref": "#/$defs/Level" }
           }

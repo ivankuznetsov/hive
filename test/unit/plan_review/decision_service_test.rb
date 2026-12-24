@@ -23,6 +23,172 @@ class PlanReviewDecisionServiceTest < Minitest::Test
     end
   end
 
+  def test_decline_persists_operator_text_in_the_projection_and_receipt
+    with_service(finding: finding("gated_auto")) do |service, store, record|
+      args = decline_arguments(record).merge(
+        reason: "  Keep the reader alive.  ", value: { "alternative" => "Use TRUNCATE.\nRecord sidecars." }
+      )
+      decision = service.apply(**args).decision
+      persisted = store.current_validated
+      disposition = persisted["findings"].first
+      assert_equal "declined", disposition.fetch("lifecycle")
+      assert_equal decision.decision_id, disposition.fetch("decision_id")
+      assert_equal "Keep the reader alive.", decision["reason"]
+      assert_equal "Use TRUNCATE.\nRecord sidecars.", decision.value.fetch("alternative")
+      assert_equal decision.to_h, persisted["decisions"].first
+      receipt = persisted["artifacts"].fetch("decision_#{decision.decision_id}")
+      assert_equal decision.to_h, JSON.parse(store.read_reference(receipt))
+      refute persisted.execution_allowed?
+
+      snapshot = durable_state(store)
+      assert service.apply(**args).noop?
+      assert_equal snapshot, durable_state(store)
+      [ { task_generation: "other" }, { policy_fingerprint: "0" * 64 } ].each do |change|
+        assert_rejected_without_writes(store, Hive::PlanReview::StaleDecision) { service.apply(**args.merge(change)) }
+      end
+    end
+  end
+
+  def test_blank_alternative_is_absent_and_operator_text_is_redacted
+    with_service(finding: finding("gated_auto")) do |service, store, record|
+      args = decline_arguments(record).merge(reason: "Keep password=examplesecret out of the report")
+      decision = service.apply(**args.merge(value: { alternative: "  " })).decision
+      assert_empty decision.value
+      assert_includes decision["reason"], "[REDACTED:password_assignment]"
+      refute_includes durable_state(store).values.join, "examplesecret"
+      assert service.apply(**args).noop?
+    end
+  end
+
+  def test_decline_rejects_malformed_text_stale_observations_and_unauthorized_origins_without_writes
+    with_service(finding: finding("gated_auto")) do |service, store, record|
+      args = decline_arguments(record)
+      invalid = [ nil, " ", 1, false, [] ].map { |reason| { reason: } }
+      invalid.concat([ false, 1, [], {} ].map { |alternative| { value: { alternative: } } })
+      invalid.each do |change|
+        assert_rejected_without_writes(store, Hive::PlanReview::InvalidAction) { service.apply(**args.merge(change)) }
+      end
+
+      [ { authorized: false }, { origin: "policy" }, { origin: "daemon" } ].each do |change|
+        assert_rejected_without_writes(store, Hive::PlanReview::UnauthorizedAction) { service.apply(**args.merge(change)) }
+      end
+
+      stale = { review_id: "pr-#{'f' * 64}", task_generation: "other",
+                policy_fingerprint: "1" * 64, expected_artifact_digest: "2" * 64 }
+      stale.each do |key, changed|
+        assert_rejected_without_writes(store, Hive::PlanReview::StaleDecision) { service.apply(**args.merge(key => changed)) }
+      end
+    end
+  end
+
+  def test_current_plan_and_policy_are_rechecked_before_decline
+    with_task do |task|
+      task = Hive::Task.new(task.folder)
+      config = Marshal.load(Marshal.dump(Hive::Config::DEFAULTS))
+      path = File.join(task.folder, "plan.md")
+      plan = "# Original approach\n"
+      File.write(path, plan)
+      store = Hive::PlanReview::Store.new(task_folder: task.folder)
+      manifest = Hive::PlanReview::Record.new(manifest_record(level: "standard").to_h.merge(
+        "task_generation" => Hive::PlanReview::Identity.task_generation(task),
+        "plan_digest" => Digest::SHA256.hexdigest(plan)
+      ))
+      store.create_review!(manifest)
+      policy = store.write_review_artifact!(
+        review_id: manifest.review_id, basename: "policy.json", json: true,
+        content: { "configuration_fingerprint" => Hive::PlanReview::Policy.configuration_fingerprint(config) }
+      )
+      draft = projection_record(manifest, finding: finding("gated_auto"), routes: [], blockers: [])
+      record = store.publish_current!(
+        Hive::PlanReview::Record.new(draft.to_h.merge("artifacts" => { "policy" => policy })), expected_version: nil
+      )
+      service = Hive::PlanReview::DecisionService.new(
+        task:, task_locker: ->(&block) { block.call }, commit_locker: ->(&block) { block.call },
+        freshness_reader: lambda do |current|
+          Hive::PlanReview::TransitionGuard.freshness(task:, projection: Hive::PlanReview::Projection.new(current), config:)
+        end
+      )
+      args = decline_arguments(record)
+      File.write(path, "# External edit\n")
+      error = assert_rejected_without_writes(store, Hive::PlanReview::StaleDecision) { service.apply(**args) }
+      assert_includes error.message, "canonical plan changed"
+      File.write(path, plan)
+      config["plan_review"]["adapter"] = "new-adapter"
+      error = assert_rejected_without_writes(store, Hive::PlanReview::StaleDecision) { service.apply(**args) }
+      assert_includes error.message, "policy changed"
+    end
+  end
+
+  def test_decline_requires_an_open_gated_finding
+    [ finding("manual"), finding("safe_auto"), finding("fyi"),
+      Hive::PlanReview::Finding.new(finding("gated_auto").to_h.merge("lifecycle" => "resolved")) ].each do |entry|
+      with_service(finding: entry) do |service, store, record|
+        assert_rejected_without_writes(store, Hive::PlanReview::ConflictingDecision) do
+          service.apply(**decline_arguments(record))
+        end
+      end
+    end
+  end
+
+  def test_a_decline_conflicts_with_changed_reason_alternative_approval_and_answer
+    with_service(finding: finding("gated_auto")) do |service, store, record|
+      args = decline_arguments(record)
+      service.apply(**args)
+      [ { reason: "different reason" }, { value: { alternative: "Close the reader" } },
+        { action: "approve_finding" }, { action: "answer_finding", value: { answer: "yes" } } ].each do |change|
+        assert_rejected_without_writes(store, Hive::PlanReview::ConflictingDecision) { service.apply(**args.merge(change)) }
+      end
+    end
+    %w[approve_finding answer_finding].each do |action|
+      with_service(finding: finding("gated_auto")) do |service, store, record|
+        args = decline_arguments(record)
+        service.apply(**args.merge(action:, value: { answer: "yes" }))
+        assert_rejected_without_writes(store, Hive::PlanReview::ConflictingDecision) { service.apply(**args) }
+      end
+    end
+  end
+
+  def test_interrupted_decline_owns_the_target_and_replay_finishes_its_original_receipt
+    with_service(finding: finding("gated_auto")) do |service, store, record|
+      args = decline_arguments(record)
+      interrupted_store = service.instance_variable_get(:@store)
+      interrupted_store.define_singleton_method(:publish_current!) { |*, **| raise IOError, "simulated interruption" }
+      assert_raises(IOError) { service.apply(**args) }
+
+      assert_equal record.to_h, store.current.to_h
+      paths = Dir.glob(File.join(store.root, "reviews/*/decisions/*/*.json"))
+      assert_equal 1, paths.length
+      original_bytes = File.binread(paths.first)
+      original = JSON.parse(original_bytes)
+      service.instance_variable_set(:@clock, -> { Time.utc(2026, 8, 13) })
+      service.instance_variable_set(:@store, store)
+      assert_rejected_without_writes(store, Hive::PlanReview::ConflictingDecision) do
+        service.apply(**args.merge(action: "approve_finding"))
+      end
+      assert_equal original, service.apply(**args).decision.to_h
+      assert_equal original, store.current_validated["decisions"].fetch(0)
+      assert_equal original_bytes, File.binread(paths.first)
+      snapshot = durable_state(store)
+      assert service.apply(**args).noop?
+      assert_equal snapshot, durable_state(store)
+    end
+  end
+
+  def test_sanitized_projection_must_fit_before_a_new_receipt_is_written
+    with_service(finding: finding("gated_auto")) do |service, store, record|
+      # Grow an existing, valid finding so the new reason fits its own
+      # receipt but cannot fit in the projection alongside the finding.
+      rows = record["findings"].map { |entry| entry.merge("description" => "d" * (1024 * 1024)) }
+      full = Hive::PlanReview::Record.new(record.to_h.merge("version" => 2, "findings" => rows))
+      store.publish_current!(full, expected_version: 1)
+      args = decline_arguments(full).merge(reason: "r" * (1024 * 1024))
+      error = assert_rejected_without_writes(store, Hive::PlanReview::InvalidRecord) { service.apply(**args) }
+      assert_includes error.message, "size limit"
+      assert_operator error.message.bytesize, :<, 200
+      assert_equal full.to_h, store.current_validated.to_h
+    end
+  end
+
   def test_manual_answer_is_not_mistaken_for_verified_resolution
     with_service(finding: finding("manual")) do |service, store, record|
       result = service.apply(**decision_arguments(
@@ -408,6 +574,23 @@ class PlanReviewDecisionServiceTest < Minitest::Test
   end
 
   private
+
+  def decline_arguments(record)
+    decision_arguments(record, action: "decline_finding", target: record["findings"].first.fetch("fingerprint"),
+                       reason: "Long-lived readers can block quiesce indefinitely.")
+  end
+
+  def durable_state(store)
+    paths = [ store.current_path, *Dir.glob(File.join(store.root, "reviews/*/decisions/*/*.json")) ]
+    paths.to_h { |path| [ path, File.binread(path) ] }
+  end
+
+  def assert_rejected_without_writes(store, error, &block)
+    before = durable_state(store)
+    raised = assert_raises(error, &block)
+    assert_equal before, durable_state(store)
+    raised
+  end
 
   def with_service(level: "standard", finding: nil, routes: [], blockers: [], real_task_lock: false,
                    freshness_reader: nil)

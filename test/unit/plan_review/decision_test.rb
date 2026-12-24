@@ -43,6 +43,27 @@ class PlanReviewDecisionTest < Minitest::Test
     assert_match(/does not match its semantic action/, error.message)
   end
 
+  def test_decline_has_operator_authority_and_binds_both_reason_and_alternative
+    attributes = { "action" => "decline_finding", "reason" => "Keep the reader online." }
+    original = decision(attributes)
+    assert_predicate original, :authority_action?
+    assert_equal original.decision_id, decision(attributes.merge("decided_at" => "2026-08-13T12:00:00Z")).decision_id
+    refute_equal original.decision_id, decision(attributes.merge("reason" => "Another reason")).decision_id
+    refute_equal original.decision_id, decision(attributes.merge("value" => { "alternative" => "Checkpoint" })).decision_id
+
+    [ nil, " ", 123 ].each do |reason|
+      assert_raises(Hive::PlanReview::InvalidAction) { decision(attributes.merge("reason" => reason)) }
+    end
+    [ nil, "", " ", false, [], {} ].each do |alternative|
+      assert_raises(Hive::PlanReview::InvalidAction) do
+        decision(attributes.merge("value" => { "alternative" => alternative }))
+      end
+    end
+    [ "policy", "daemon" ].each do |origin|
+      assert_raises(Hive::PlanReview::UnauthorizedAction) { decision(attributes.merge("origin" => origin)) }
+    end
+  end
+
   def test_rejects_values_that_cannot_round_trip_through_json
     error = assert_raises(Hive::PlanReview::InvalidAction) do
       decision("value" => { "score" => Float::NAN })

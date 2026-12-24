@@ -18,14 +18,10 @@ module Hive
         "pra-#{Digest::SHA256.hexdigest([ review_id, SecureRandom.uuid ].join("\0"))}"
       end
 
-      def decision(review_id:, target_fingerprint:, action:, value:)
-        stable_id(
-          "prd",
-          review_id:,
-          target_fingerprint:,
-          action: action.to_s,
-          value: normalize(value)
-        )
+      def decision(review_id:, target_fingerprint:, action:, value:, reason: nil)
+        attributes = { review_id:, target_fingerprint:, action: action.to_s, value: normalize(value) }
+        attributes[:reason] = reason.to_s.strip if action.to_s == "decline_finding"
+        stable_id("prd", attributes)
       end
 
       def coverage(review_id:, name:, policy_fingerprint:)

@@ -42,6 +42,28 @@ class PlanReviewFindingTest < Minitest::Test
     assert_equal "plan.md", value["evidence"].fetch("path")
   end
 
+  def test_decline_closes_operator_gate_but_requires_digest_bound_progress
+    fields = { "lifecycle" => "declined", "decision_id" => "prd-#{'d' * 64}" }
+    initial = finding(fields)
+    refute initial.blocking?
+    refute initial.resolved?
+    time = "2026-11-01T12:04:00Z"
+    verified = finding(fields.merge("incorporated_at" => time, "verified_at" => time,
+                                    "verified_candidate_digest" => "a" * 64))
+    assert verified.verified_on?("a" * 64)
+    refute verified.verified_on?("b" * 64)
+    assert verified.resolved?
+    assert_equal initial.fingerprint, verified.fingerprint
+    [
+      { "decision_id" => nil }, { "classification" => "manual" },
+      { "verified_at" => time }, { "verified_candidate_digest" => "a" * 64 },
+      { "incorporated_at" => "soon" },
+      { "incorporated_at" => time, "verified_at" => time, "verified_candidate_digest" => "invalid" }
+    ].each do |invalid|
+      assert_raises(Hive::PlanReview::InvalidRecord) { finding(fields.merge(invalid)) }
+    end
+  end
+
   def test_symbol_and_array_attributes_are_stringified_not_rejected
     value = finding(answer: [ :approved, { note: :ok } ])
 

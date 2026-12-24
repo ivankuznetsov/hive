@@ -64,6 +64,21 @@ class WorkflowPackageRuntimePolicyTest < Minitest::Test
     end
   end
 
+  def test_bash_rejects_nul_and_internal_control_bytes_before_parsing_words
+    [ "\x00", "\x01", "\x7f" ].each do |byte|
+      [ "a#{byte}b", "'#{byte}'", "\"#{byte}\"", "\\#{byte}" ].each do |word|
+        assert_equal UNSUPPORTED_SHELL, bash_decision("git log #{word}"), word.inspect
+      end
+    end
+  end
+
+  def test_bash_checks_the_character_after_double_quoted_dollar_continuations
+    assert_equal UNSUPPORTED_SHELL, bash_decision("git log \"$\\\n(id)\"")
+    assert_equal UNSUPPORTED_SHELL, bash_decision("git log \"$\\\nHOME\"")
+    assert_equal UNSUPPORTED_SHELL, bash_decision("git log \"$\\\n\\\nHOME\"")
+    assert_equal SHELL_ALLOW, bash_decision("git log \"$\\\n x\"", commands: [ "git log '$ x'" ])
+  end
+
   def test_bash_requires_a_command_on_each_side_of_a_boundary_except_a_final_semicolon
     [ "", " \t", ";git", "&&git", "git;;git", "git; && git", "git &&;git", "git && \t", "git &&&& git" ].each do |command|
       assert_equal UNSUPPORTED_SHELL, bash_decision(command), command.inspect
@@ -80,12 +95,13 @@ class WorkflowPackageRuntimePolicyTest < Minitest::Test
     [ "|", ">", "&", "$(", "#", "||" ].each do |unsupported|
       assert_equal UNSUPPORTED_SHELL, bash_decision("git status #{unsupported} 'unfinished"), unsupported
     end
+    assert_equal UNSUPPORTED_SHELL, bash_decision("git status && ]] 'unfinished")
   end
 
   def test_bash_allows_declared_literal_simple_commands
     [
       "git commit -m 'a && b'", 'git log --format="%h|%s"', "git commit -m '$(id)'",
-      "git status && git diff", "git add a; git commit -m x",
+      "git status && git diff", "git add a; git commit -m x", "git log HEAD~1", "git log a#b",
       "git commit -m \"a\nb\"", "git commit -m 'a\nb'", 'git log "&|(){}<>"'
     ].each do |command|
       assert_equal SHELL_ALLOW, bash_decision(command), command
@@ -103,7 +119,8 @@ class WorkflowPackageRuntimePolicyTest < Minitest::Test
       "$CMD status", '"$CMD" status', "gi${suffix} status", "git status && gi${suffix} status",
       "git log $[1]", 'git log "$[1]"', "git log `id`", "git log ${HOME}", 'git log "${HOME}"',
       "*.bin status", "~/bin/git status", "git add file?.rb", "git add file[12]",
-      "git add p=~/x", "git add p=a:~/x"
+      "git add p=~/x", "git add p=a:~/x", "git log $5", 'git log "$@"',
+      "git log a(b", "git log a)b", "git log a{b", "git log a}b"
     ].each do |command|
       assert_equal UNSUPPORTED_SHELL, bash_decision(command), command.inspect
     end
@@ -178,6 +195,25 @@ class WorkflowPackageRuntimePolicyTest < Minitest::Test
       assert_equal UNSUPPORTED_SHELL, bash_decision(command, commands: [ "git *", "curl *" ], domains: domains)
     end
     assert_equal UNSUPPORTED_SHELL, bash_decision("curl https://evil.test; git add $HOME", commands: commands, domains: domains)
+  end
+
+  def test_bare_printf_rejects_variable_assignments_only_in_active_format_conversions
+    commands = [ "printf *" ]
+    [
+      "printf '%n' count", "printf -- '%n' count", "printf '%s%%%n' text count",
+      "printf '%-8.2ln' count", "printf '%(%Y)T%n' 0 count", %q(pr'int'f %'n' count)
+    ].each do |command|
+      assert_equal UNSUPPORTED_SHELL, bash_decision(command, commands: commands), command
+    end
+    [ "printf '%%n'", "printf -- '%s' '%n'", "printf '%(%Y (%n))T' 0" ].each do |command|
+      assert_equal SHELL_ALLOW, bash_decision(command, commands: commands), command
+    end
+  end
+
+  def test_bash_denies_non_string_commands
+    [ nil, 7, [], {} ].each do |command|
+      assert_equal [ "deny", "managed workflow policy evaluation failed" ], bash_decision(command)
+    end
   end
 
   def test_compiles_restrictive_claude_policy_and_materializes_hive_owned_settings
@@ -580,7 +616,8 @@ class WorkflowPackageRuntimePolicyTest < Minitest::Test
       assert_hook_subprocess argv, valid, SHELL_ALLOW
 
       failure = [ "deny", "managed workflow policy evaluation failed" ]
-      [ valid.b.sub("é".b, "\xff".b), '{"private":', '{"tool_name":"Bash","tool_input":null}' ].each do |input|
+      [ valid.b.sub("é".b, "\xff".b), '{"private":', '{"tool_name":"Bash","tool_input":null}',
+        '{"tool_name":"Bash","tool_input":{"command":null}}' ].each do |input|
         assert_hook_subprocess argv, input, failure
       end
       File.binwrite(policy.policy_path, JSON.generate(data).b.sub("é".b, "\xff".b))
@@ -2403,8 +2440,9 @@ class WorkflowPackageRuntimePolicyTest < Minitest::Test
   end
 
   def assert_hook_subprocess(argv, input, expected)
-    out, err, status = Open3.capture3({ "LANG" => nil, "LC_ALL" => nil }, *argv, stdin_data: input, binmode: true)
+    out, err, status = Open3.capture3({ "LANG" => nil, "LC_ALL" => nil, "LC_CTYPE" => nil }, *argv, stdin_data: input, binmode: true)
     assert_predicate status, :success?, err
+    assert_empty err
     assert_equal hook_response(expected), JSON.parse(out)
   end
 

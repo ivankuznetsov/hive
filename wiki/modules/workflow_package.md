@@ -234,11 +234,17 @@ The compiled policy's `PreToolUse` hook accepts literal simple commands joined
 by unquoted `&&` or `;`. It parses the whole input before checking each command's
 executable, exact argument list or declared prefix, and network domains. A final
 semicolon is valid. An empty command, an empty segment, or a final `&&` is denied.
-A terminal `*` in a declaration permits additional literal arguments.
+A terminal `*` in a declaration permits additional literal arguments. The hook
+no longer screens quoted argument text for shell operators. A declaration such
+as `bash -lc *` therefore authorizes any program text passed as a literal
+argument, including `bash -lc 'a | b'`. The launcher interprets that text
+under the managed sandbox.
 
 Only unquoted ASCII space and horizontal tab separate words. Vertical tab and
-form feed stay in the word. Ordinary quotes can be concatenated, and an empty
-quoted argument counts. Single quotes keep every enclosed character literal.
+form feed stay in the word. The hook rejects NUL (`0x00`), CTLESC (`0x01`)
+and CTLNUL (`0x7f`) anywhere in the command before tokenization because Bash
+can discard or reinterpret these bytes. Ordinary quotes can be concatenated,
+and an empty quoted argument counts. Single quotes keep enclosed text literal.
 Double quotes allow spaces, separators and literal CR/LF in an argument, as in
 `git commit -m "fix; bug"`. Within double quotes a backslash escapes a dollar,
 backtick, double quote or backslash. A backslash followed by LF contributes
@@ -265,8 +271,10 @@ Bash can select its builtins for bare `printf`, `test` and `[` even when the
 policy resolved external executable paths. Because their variable operations
 can evaluate subscripts, the hook rejects a decoded `-v` argument anywhere in
 these commands. For bare `printf` it also rejects arguments starting with
-`-v`. Quote removal happens before this check. Programs invoked with approved
-arguments still operate under their existing declarations and sandbox controls.
+`-v` and format conversions such as `%n` that write a count to a shell
+variable. The check reads the format after an optional `--` and permits
+`%%n`, date formatting within `%(...)T`, and `%n` passed as data to `%s`.
+Quote removal happens before these checks.
 
 The first unsupported construct yields `shell syntax is outside the declared
 command contract`. If the supported scan reaches end of input with an open

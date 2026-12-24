@@ -11,6 +11,10 @@ a quoted semicolon in a commit message as invalid quoting and allowed a
 partially escaped `&&` when both executables were declared. The fixed hook
 allows the literal message and denies the unsupported separator.
 
+The hook no longer screens quoted argument text for operators. A trailing
+wildcard on an interpreter or launcher such as `bash -lc *` permits any
+program text passed in that argument.
+
 `wiki/modules/workflow_package.md` describes the grammar and diagnostics.
 `.hive/verify/SKILL.md` and `.hive/verify/features/README.md` link to the
 repeatable JSON read-back in `.hive/verify/features/managed-bash-command-authorization.md`.

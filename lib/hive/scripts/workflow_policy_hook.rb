@@ -17,13 +17,16 @@ module Hive
 
         WORD_END = /[ \t;&]|\z/
         ASSIGNMENT = /[a-zA-Z_][a-zA-Z0-9_]*\+?=/
-        RESERVED = %w[if then elif else fi time for in until while do done case esac coproc select function !].freeze
+        PRINTF_MODIFIERS = /[-+ '#0-9.*hlLjztZ]*/
+        RESERVED = %w(if then elif else fi time for in until while do done case esac coproc select function ! ]]).freeze
 
         def initialize(command)
           @source = StringScanner.new(command)
         end
 
         def parse
+          # Bash can discard NUL or treat CTLESC and CTLNUL specially while lexing.
+          unsupported! if @source.string.match?(/[\x00\x01\x7f]/)
           commands = []
           loop do
             @source.skip(/[ \t]+/)
@@ -32,7 +35,9 @@ module Hive
               word = read_word(executable: words.empty?)
               # Bare builtins can evaluate variable subscripts in -v arguments.
               case words.first
-              when "printf" then unsupported! if word.start_with?("-v")
+              when "printf"
+                unsupported! if word.start_with?("-v")
+                check_printf_format(word) if words.length == 1 || words == [ "printf", "--" ]
               when "test", "[" then unsupported! if word == "-v"
               end
               words << word
@@ -49,6 +54,26 @@ module Hive
         end
 
         private
+
+        def check_printf_format(format)
+          return unless format.match?(/%#{PRINTF_MODIFIERS}n/o)
+
+          scanner = StringScanner.new(format)
+          while scanner.skip_until(/%/)
+            next if scanner.skip(/%/)
+            scanner.skip(PRINTF_MODIFIERS)
+            unsupported! if scanner.skip(/n/)
+            next unless scanner.skip(/\(/)
+
+            # A %(...)T conversion passes its entire balanced format to strftime.
+            depth = 1
+            until depth.zero?
+              unsupported! unless scanner.skip_until(/[()]/)
+              depth += scanner.matched == "(" ? 1 : -1
+            end
+            unsupported! unless scanner.skip(/T/)
+          end
+        end
 
         def read_word(executable:)
           assignment = @source.check(ASSIGNMENT)
@@ -161,6 +186,8 @@ module Hive
 
       def bash_denial(policy, input)
         command = input.fetch("command", "")
+        return denied("managed workflow policy evaluation failed") unless command.is_a?(String)
+
         BashCommandParser.new(command).parse.each do |actual|
           executable = actual.first
           resolved = policy.fetch("executables")[executable]

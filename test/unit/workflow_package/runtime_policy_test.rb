@@ -10,6 +10,78 @@ require "hive/commands/evidence"
 class WorkflowPackageRuntimePolicyTest < Minitest::Test
   include HiveTestHelper
 
+  SHELL_ALLOW = [ "allow", "declared by managed workflow policy" ].freeze
+  UNSUPPORTED_SHELL = [ "deny", "shell syntax is outside the declared command contract" ].freeze
+  INVALID_QUOTING = [ "deny", "shell command has invalid quoting" ].freeze
+
+  def test_quoted_separator_is_part_of_the_commit_message
+    assert_equal SHELL_ALLOW, bash_decision('git commit -m "fix; bug"')
+  end
+
+  def test_escaping_one_ampersand_leaves_the_second_unsupported
+    command = 'git status \&& printf X'
+    assert_equal UNSUPPORTED_SHELL, bash_decision(command, commands: [ "git *", "printf *" ])
+    assert_equal UNSUPPORTED_SHELL, bash_decision(command)
+  end
+
+  def test_bash_words_preserve_empty_arguments_quotes_and_literal_metacharacters
+    cases = {
+      %q(g"it" '' "" ab'cd'"ef") => [ [ "git", "", "", "abcdef" ] ],
+      %q(git log 'a && b; c' "%h|%s") => [ [ "git", "log", "a && b; c", "%h|%s" ] ],
+      'git log a\&\&b \;\(\)\{\}\<\>\|' => [ [ "git", "log", "a&&b", ";(){}<>|" ] ],
+      'git log "\$HOME \`x\` \"q\" \|"' => [ [ "git", "log", '$HOME `x` "q" \|' ] ],
+      "git log \"a\\\nb\nc\rd\"" => [ [ "git", "log", "ab\nc\rd" ] ],
+      "git log 'a\nb\rc'" => [ [ "git", "log", "a\nb\rc" ] ],
+      "git\tstatus;git diff&&git\t log; \t" => [ %w[git status], %w[git diff], %w[git log] ]
+    }
+    cases.each do |command, expected|
+      assert_equal expected, Hive::Scripts::WorkflowPolicyHook::BashCommandParser.new(command).parse, command
+    end
+  end
+
+  def test_bash_only_splits_unquoted_words_on_space_and_horizontal_tab
+    parser = Hive::Scripts::WorkflowPolicyHook::BashCommandParser
+    [ "\v", "\f" ].each do |control|
+      assert_equal [ [ "git#{control}foo", "status" ] ], parser.new("git#{control}foo status").parse
+      assert_equal [ [ "git", "log", "a#{control}b" ] ], parser.new("git log a#{control}b").parse
+      assert_equal [ "deny", "shell executable is not approved" ], bash_decision("git#{control}foo status")
+    end
+    assert_equal [ %w[git log a b] ], parser.new("git log a \tb").parse
+  end
+
+  def test_bash_backslashes_escape_one_character_at_a_time
+    parser = Hive::Scripts::WorkflowPolicyHook::BashCommandParser
+    [ 1, 2, 3 ].each do |count|
+      slashes = "\\" * count
+      literal = "\\" * (count / 2)
+      if count.even?
+        assert_equal [ [ "git", literal ], [ "git" ] ], parser.new("git #{slashes}&&git").parse
+        assert_equal [ [ "git", literal ], [ "git" ] ], parser.new("git #{slashes};git").parse
+      else
+        assert_equal UNSUPPORTED_SHELL, bash_decision("git #{slashes}&&git")
+        assert_equal [ [ "git", "#{literal};git" ] ], parser.new("git #{slashes};git").parse
+      end
+    end
+  end
+
+  def test_bash_requires_a_command_on_each_side_of_a_boundary_except_a_final_semicolon
+    [ "", " \t", ";git", "&&git", "git;;git", "git; && git", "git &&;git", "git && \t", "git &&&& git" ].each do |command|
+      assert_equal UNSUPPORTED_SHELL, bash_decision(command), command.inspect
+    end
+    assert_equal SHELL_ALLOW, bash_decision("git status ; \t")
+  end
+
+  def test_bash_reports_invalid_quoting_only_when_supported_input_ends_early
+    [ "'", '"', "\\", '"a\\' ].each do |unfinished|
+      [ "git log ", "git status && git log " ].each do |prefix|
+        assert_equal INVALID_QUOTING, bash_decision(prefix + unfinished), unfinished.inspect
+      end
+    end
+    [ "|", ">", "&", "$(", "#", "||" ].each do |unsupported|
+      assert_equal UNSUPPORTED_SHELL, bash_decision("git status #{unsupported} 'unfinished"), unsupported
+    end
+  end
+
   def test_compiles_restrictive_claude_policy_and_materializes_hive_owned_settings
     with_tmp_dir do |dir|
       task = File.join(dir, "task")
@@ -2150,6 +2222,15 @@ class WorkflowPackageRuntimePolicyTest < Minitest::Test
   end
 
   private
+
+  def bash_decision(command, commands: [ "git *" ], domains: [])
+    executables = commands.to_h do |declaration|
+      name = Shellwords.split(declaration).first
+      [ name, "/usr/bin/#{name}" ]
+    end
+    policy = { "allowed_tools" => [ "Bash" ], "commands" => commands, "executables" => executables, "domains" => domains }
+    Hive::Scripts::WorkflowPolicyHook.evaluate(policy, "tool_name" => "Bash", "tool_input" => { "command" => command })
+  end
 
   def compile_pi_evidence_actor(**options)
     Hive::AgentSupport::Pi::Runtime.compile_evidence_actor(

@@ -1,9 +1,13 @@
 ---
 name: hive-project-verification
-description: Verify a waiting Hive brainstorm and its durable answer through the shipped CLI and Hive Web.
+description: Verify managed Bash policy decisions through the Ruby hook or a durable brainstorm answer through the CLI and Hive Web.
 ---
 
 # Verify Hive
+
+For managed Bash policy changes, submit the JSON events in the
+[command authorization journey](features/managed-bash-command-authorization.md)
+and capture the decisions and reasons from the shipped hook's stdout.
 
 Use the [brainstorm lifecycle journey](features/task-status-and-brainstorm-lifecycle.md) to drive the seeded project. The controller starts Hive Web and supplies the browser origin. The fixture uses a disposable `HIVE_HOME`, a local Git project named `fixture-repo`, and an isolated service manager. Its daemon stays stopped. The journey makes zero GitHub API calls.
 

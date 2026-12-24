@@ -10,6 +10,212 @@ require "hive/commands/evidence"
 class WorkflowPackageRuntimePolicyTest < Minitest::Test
   include HiveTestHelper
 
+  SHELL_ALLOW = [ "allow", "declared by managed workflow policy" ].freeze
+  UNSUPPORTED_SHELL = [ "deny", "shell syntax is outside the declared command contract" ].freeze
+  INVALID_QUOTING = [ "deny", "shell command has invalid quoting" ].freeze
+
+  def test_quoted_separator_is_part_of_the_commit_message
+    assert_equal SHELL_ALLOW, bash_decision('git commit -m "fix; bug"')
+  end
+
+  def test_escaping_one_ampersand_leaves_the_second_unsupported
+    command = 'git status \&& printf X'
+    assert_equal UNSUPPORTED_SHELL, bash_decision(command, commands: [ "git *", "printf *" ])
+    assert_equal UNSUPPORTED_SHELL, bash_decision(command)
+  end
+
+  def test_bash_words_preserve_empty_arguments_quotes_and_literal_metacharacters
+    cases = {
+      %q(g"it" '' "" ab'cd'"ef") => [ [ "git", "", "", "abcdef" ] ],
+      %q(git log 'a && b; c' "%h|%s") => [ [ "git", "log", "a && b; c", "%h|%s" ] ],
+      'git log a\&\&b \;\(\)\{\}\<\>\|' => [ [ "git", "log", "a&&b", ";(){}<>|" ] ],
+      'git log "\$HOME \`x\` \"q\" \|"' => [ [ "git", "log", '$HOME `x` "q" \|' ] ],
+      "git log \"a\\\nb\nc\rd\"" => [ [ "git", "log", "ab\nc\rd" ] ],
+      "git log 'a\nb\rc'" => [ [ "git", "log", "a\nb\rc" ] ],
+      "git\tstatus;git diff&&git\t log; \t" => [ %w[git status], %w[git diff], %w[git log] ]
+    }
+    cases.each do |command, expected|
+      assert_equal expected, Hive::Scripts::WorkflowPolicyHook::BashCommandParser.new(command).parse, command
+    end
+  end
+
+  def test_bash_only_splits_unquoted_words_on_space_and_horizontal_tab
+    parser = Hive::Scripts::WorkflowPolicyHook::BashCommandParser
+    [ "\v", "\f" ].each do |control|
+      assert_equal [ [ "git#{control}foo", "status" ] ], parser.new("git#{control}foo status").parse
+      assert_equal [ [ "git", "log", "a#{control}b" ] ], parser.new("git log a#{control}b").parse
+      assert_equal [ "deny", "shell executable is not approved" ], bash_decision("git#{control}foo status")
+    end
+    assert_equal [ %w[git log a b] ], parser.new("git log a \tb").parse
+  end
+
+  def test_bash_backslashes_escape_one_character_at_a_time
+    parser = Hive::Scripts::WorkflowPolicyHook::BashCommandParser
+    [ 1, 2, 3 ].each do |count|
+      slashes = "\\" * count
+      literal = "\\" * (count / 2)
+      if count.even?
+        assert_equal [ [ "git", literal ], [ "git" ] ], parser.new("git #{slashes}&&git").parse
+        assert_equal [ [ "git", literal ], [ "git" ] ], parser.new("git #{slashes};git").parse
+      else
+        assert_equal UNSUPPORTED_SHELL, bash_decision("git #{slashes}&&git")
+        assert_equal [ [ "git", "#{literal};git" ] ], parser.new("git #{slashes};git").parse
+      end
+    end
+  end
+
+  def test_bash_rejects_nul_and_internal_control_bytes_before_parsing_words
+    [ "\x00", "\x01", "\x7f" ].each do |byte|
+      [ "a#{byte}b", "'#{byte}'", "\"#{byte}\"", "\\#{byte}" ].each do |word|
+        assert_equal UNSUPPORTED_SHELL, bash_decision("git log #{word}"), word.inspect
+      end
+    end
+  end
+
+  def test_bash_checks_the_character_after_double_quoted_dollar_continuations
+    assert_equal UNSUPPORTED_SHELL, bash_decision("git log \"$\\\n(id)\"")
+    assert_equal UNSUPPORTED_SHELL, bash_decision("git log \"$\\\nHOME\"")
+    assert_equal UNSUPPORTED_SHELL, bash_decision("git log \"$\\\n\\\nHOME\"")
+    assert_equal SHELL_ALLOW, bash_decision("git log \"$\\\n x\"", commands: [ "git log '$ x'" ])
+  end
+
+  def test_bash_requires_a_command_on_each_side_of_a_boundary_except_a_final_semicolon
+    [ "", " \t", ";git", "&&git", "git;;git", "git; && git", "git &&;git", "git && \t", "git &&&& git" ].each do |command|
+      assert_equal UNSUPPORTED_SHELL, bash_decision(command), command.inspect
+    end
+    assert_equal SHELL_ALLOW, bash_decision("git status ; \t")
+  end
+
+  def test_bash_reports_invalid_quoting_only_when_supported_input_ends_early
+    [ "'", '"', "\\", '"a\\' ].each do |unfinished|
+      [ "git log ", "git status && git log " ].each do |prefix|
+        assert_equal INVALID_QUOTING, bash_decision(prefix + unfinished), unfinished.inspect
+      end
+    end
+    [ "|", ">", "&", "$(", "#", "||" ].each do |unsupported|
+      assert_equal UNSUPPORTED_SHELL, bash_decision("git status #{unsupported} 'unfinished"), unsupported
+    end
+    assert_equal UNSUPPORTED_SHELL, bash_decision("git status && ]] 'unfinished")
+  end
+
+  def test_bash_allows_declared_literal_simple_commands
+    [
+      "git commit -m 'a && b'", 'git log --format="%h|%s"', "git commit -m '$(id)'",
+      "git status && git diff", "git add a; git commit -m x", "git log HEAD~1", "git log a#b",
+      "git commit -m \"a\nb\"", "git commit -m 'a\nb'", 'git log "&|(){}<>"'
+    ].each do |command|
+      assert_equal SHELL_ALLOW, bash_decision(command), command
+    end
+  end
+
+  def test_bash_denies_active_operators_substitutions_and_control_syntax
+    [
+      "git status & printf X", "git status | sh", "git status || git diff",
+      "git status; $(printf rm) -rf x", 'git commit -m "$(id)"', 'git commit -m "`id`"',
+      "(printf X)", "{ printf X; }", "git status > /tmp/x", "git log <(git diff)",
+      "git() { git status; }", "function git", "if git status", "time git status", "X=1 git status",
+      "git status\ngit diff", "git status\r", "git log \\\nx", "git log \\\rx",
+      "git log $'text'", 'git log $"text"', "git status # don't", "git status; git log <<EOF",
+      "$CMD status", '"$CMD" status', "gi${suffix} status", "git status && gi${suffix} status",
+      "git log $[1]", 'git log "$[1]"', "git log `id`", "git log ${HOME}", 'git log "${HOME}"',
+      "*.bin status", "~/bin/git status", "git add file?.rb", "git add file[12]",
+      "git add p=~/x", "git add p=a:~/x", "git log $5", 'git log "$@"',
+      "git log a(b", "git log a)b", "git log a{b", "git log a}b"
+    ].each do |command|
+      assert_equal UNSUPPORTED_SHELL, bash_decision(command), command.inspect
+    end
+  end
+
+  def test_bash_rejects_active_legacy_arithmetic_after_literal_subscripts
+    first = [ %q('a[$(printf X)]'), %q('a[$''(printf X)]') ]
+    later = [ "$[_]", "$[$_]", '"$[_]"' ]
+    first.product([ ";", "&&" ], later).each do |literal, separator, active|
+      command = "git log #{literal} #{separator} git status #{active}"
+      assert_equal UNSUPPORTED_SHELL, bash_decision(command), command
+    end
+  end
+
+  def test_bash_checks_concrete_arguments_after_quote_removal
+    [
+      [ "git add $HOME", "git add '$HOME'", 'git add \$HOME', "git add $HOME" ],
+      [ 'git add "$HOME"', "git add '$HOME'", 'git add "\$HOME"', "git add $HOME" ],
+      [ 'git commit -m "costs $5 $HOME"', "git commit -m 'costs $5 $HOME'", 'git commit -m "costs \$5 \$HOME"', "git commit -m 'costs $5 $HOME'" ],
+      [ "git log $_", "git log '$_'", 'git log \$_', "git log $_" ],
+      [ "git add *.rb", "git add '*.rb'", 'git add \*.rb', "git *" ],
+      [ "git add ~/x", "git add '~/x'", 'git add \~/x', "git add ~/x" ],
+      [ "git log $[1]", "git log '$[1]'", 'git log \$\[1]', "git log $[1]" ]
+    ].each do |active, quoted, escaped, declaration|
+      assert_equal UNSUPPORTED_SHELL, bash_decision(active), active
+      assert_equal SHELL_ALLOW, bash_decision(quoted, commands: [ declaration ]), quoted
+      assert_equal SHELL_ALLOW, bash_decision(escaped, commands: [ declaration ]), escaped
+    end
+    {
+      'git log --grep="^fix$"' => "git log --grep=^fix$",
+      "git log $" => "git log $",
+      %q(git log "$'") => %q(git log "$'"),
+      'git log "$\""' => %q(git log '$"'),
+      'git log "$"' => "git log $",
+      'git log "\`x\`"' => "git log '`x`'",
+      "git diff 'HEAD@{1}'" => "git diff HEAD@{1}"
+    }.each do |command, declaration|
+      assert_equal SHELL_ALLOW, bash_decision(command, commands: [ declaration ]), command
+    end
+    assert_equal UNSUPPORTED_SHELL, bash_decision("git diff HEAD@{1}")
+  end
+
+  def test_bash_limits_bare_builtins_that_can_reinterpret_variable_names
+    commands = [ "printf *", "test *", "[ *" ]
+    [
+      "printf -v 'a[$(printf X)]' x", "printf -va x", "test -v 'a[$(printf X)]'", "[ -v 'a[$(printf X)]' ]",
+      %q(pr"int"f x '-v' a), 't\est x \-v a', %q([ x "-"v a ]),
+      'printf -v b \'a[\044(printf X)]\' ; printf -v \'a[b]\' x'
+    ].each do |command|
+      assert_equal UNSUPPORTED_SHELL, bash_decision(command, commands: commands), command
+    end
+    [ "printf X", "test x", "[ x ]" ].each do |command|
+      assert_equal SHELL_ALLOW, bash_decision(command, commands: commands), command
+    end
+  end
+
+  def test_bash_authorizes_each_segment_after_the_complete_command_has_parsed
+    commands = [ "git status", "curl *" ]
+    domains = [ "*.example.com" ]
+    [ ";", "&&" ].each do |separator|
+      {
+        "printf X" => [ "deny", "shell executable is not approved" ],
+        "git diff" => [ "deny", "shell command is not declared by the managed workflow" ],
+        'curl "https://evil.test/a;b&&c"' => [ "deny", "shell network domain is not declared by the managed workflow" ],
+        'curl "https://api.example.com/a;b&&c"' => SHELL_ALLOW
+      }.each do |later, expected|
+        assert_equal expected, bash_decision("git status #{separator} #{later}", commands: commands, domains: domains), later
+      end
+    end
+    [ "https://$_.example.com/", '"https://$_.example.com/"' ].each do |url|
+      command = "git log evil.test/ ; curl #{url}"
+      assert_equal UNSUPPORTED_SHELL, bash_decision(command, commands: [ "git *", "curl *" ], domains: domains)
+    end
+    assert_equal UNSUPPORTED_SHELL, bash_decision("curl https://evil.test; git add $HOME", commands: commands, domains: domains)
+  end
+
+  def test_bare_printf_rejects_variable_assignments_only_in_active_format_conversions
+    commands = [ "printf *" ]
+    [
+      "printf '%n' count", "printf -- '%n' count", "printf '%s%%%n' text count",
+      "printf '%-8.2ln' count", "printf '%(%Y)T%n' 0 count", %q(pr'int'f %'n' count)
+    ].each do |command|
+      assert_equal UNSUPPORTED_SHELL, bash_decision(command, commands: commands), command
+    end
+    [ "printf '%%n'", "printf -- '%s' '%n'", "printf '%(%Y (%n))T' 0" ].each do |command|
+      assert_equal SHELL_ALLOW, bash_decision(command, commands: commands), command
+    end
+  end
+
+  def test_bash_denies_non_string_commands
+    [ nil, 7, [], {} ].each do |command|
+      assert_equal [ "deny", "managed workflow policy evaluation failed" ], bash_decision(command)
+    end
+  end
+
   def test_compiles_restrictive_claude_policy_and_materializes_hive_owned_settings
     with_tmp_dir do |dir|
       task = File.join(dir, "task")
@@ -359,6 +565,80 @@ class WorkflowPackageRuntimePolicyTest < Minitest::Test
 
       assert status.success?, err
       assert_equal "allow", JSON.parse(out).dig("hookSpecificOutput", "permissionDecision")
+    end
+  end
+
+  def test_compiled_policy_checks_quoted_braces_and_reports_unsupported_input_immediately
+    with_tmp_dir do |dir|
+      bin = File.join(dir, "bin")
+      task = File.join(dir, "task")
+      FileUtils.mkdir_p(task)
+      %w[gh git].each { |name| executable_fixture(File.join(bin, name)) }
+      policy = with_env("PATH" => bin) do
+        Hive::WorkflowPackage::RuntimePolicy.compile(
+          permissions.merge("commands" => [ "gh api repos/{owner}/{repo}/pulls", "git *" ]),
+          task_folder: task, profile: Hive::AgentProfiles.lookup(:claude), policy_dir: File.join(dir, "policy")
+        )
+      end
+      here_document = <<~'BASH'.chomp
+        git commit -m "$(cat <<'EOF'
+        fix 5" pipe
+        EOF
+        )"
+      BASH
+      {
+        "gh api 'repos/{owner}/{repo}/pulls'" => SHELL_ALLOW,
+        "gh api repos/{owner}/{repo}/pulls" => UNSUPPORTED_SHELL,
+        'git status | "unfinished' => UNSUPPORTED_SHELL,
+        "git status # don't" => UNSUPPORTED_SHELL,
+        here_document => UNSUPPORTED_SHELL
+      }.each do |command, expected|
+        assert_equal hook_response(expected), run_hook(policy, "Bash", { "command" => command }), command
+      end
+    end
+  end
+
+  def test_generated_hook_reads_utf8_without_a_locale_and_returns_json_denials_on_errors
+    with_tmp_dir do |dir|
+      policy = Hive::WorkflowPackage::RuntimePolicy.compile(
+        permissions.merge("commands" => [ "git *" ]), task_folder: dir, profile: Hive::AgentProfiles.lookup(:claude),
+        policy_dir: File.join(dir, "policy")
+      )
+      settings = JSON.parse(File.read(policy.settings_path))
+      argv = Shellwords.split(settings.dig("hooks", "PreToolUse", 0, "hooks", 0, "command"))
+      compound = JSON.generate("tool_name" => "Bash", "tool_input" => { "command" => "printf UNDECLARED; git commit -m é" })
+      assert_hook_subprocess argv, compound, [ "deny", "shell executable is not approved" ]
+
+      data = JSON.parse(File.binread(policy.policy_path))
+      data["commands"] = [ "git commit -m é" ]
+      File.binwrite(policy.policy_path, JSON.generate(data))
+      valid = JSON.generate("tool_name" => "Bash", "tool_input" => { "command" => "git commit -m é" })
+      assert_hook_subprocess argv, valid, SHELL_ALLOW
+
+      failure = [ "deny", "managed workflow policy evaluation failed" ]
+      [ valid.b.sub("é".b, "\xff".b), '{"private":', '{"tool_name":"Bash","tool_input":null}',
+        '{"tool_name":"Bash","tool_input":{"command":null}}' ].each do |input|
+        assert_hook_subprocess argv, input, failure
+      end
+      File.binwrite(policy.policy_path, JSON.generate(data).b.sub("é".b, "\xff".b))
+      assert_hook_subprocess argv, valid, failure
+      File.binwrite(policy.policy_path, '{"private":')
+      assert_hook_subprocess argv, valid, failure
+      File.unlink(policy.policy_path)
+      assert_hook_subprocess argv, valid, failure
+    end
+  end
+
+  def test_hook_contains_unexpected_parser_failures
+    with_tmp_dir do |dir|
+      policy = Hive::WorkflowPackage::RuntimePolicy.compile(
+        permissions, task_folder: dir, profile: Hive::AgentProfiles.lookup(:claude), policy_dir: dir + "/policy"
+      )
+      parser = Hive::Scripts::WorkflowPolicyHook::BashCommandParser
+      with_replaced_singleton_method(parser, :new, ->(*) { raise "private parser failure" }) do
+        response = run_hook(policy, "Bash", { "command" => "git private-input" })
+        assert_equal hook_response([ "deny", "managed workflow policy evaluation failed" ]), response
+      end
     end
   end
 
@@ -2150,6 +2430,30 @@ class WorkflowPackageRuntimePolicyTest < Minitest::Test
   end
 
   private
+
+  def hook_response(decision)
+    {
+      "hookSpecificOutput" => {
+        "hookEventName" => "PreToolUse", "permissionDecision" => decision.first, "permissionDecisionReason" => decision.last
+      }
+    }
+  end
+
+  def assert_hook_subprocess(argv, input, expected)
+    out, err, status = Open3.capture3({ "LANG" => nil, "LC_ALL" => nil, "LC_CTYPE" => nil }, *argv, stdin_data: input, binmode: true)
+    assert_predicate status, :success?, err
+    assert_empty err
+    assert_equal hook_response(expected), JSON.parse(out)
+  end
+
+  def bash_decision(command, commands: [ "git *" ], domains: [])
+    executables = commands.to_h do |declaration|
+      name = Shellwords.split(declaration).first
+      [ name, "/usr/bin/#{name}" ]
+    end
+    policy = { "allowed_tools" => [ "Bash" ], "commands" => commands, "executables" => executables, "domains" => domains }
+    Hive::Scripts::WorkflowPolicyHook.evaluate(policy, "tool_name" => "Bash", "tool_input" => { "command" => command })
+  end
 
   def compile_pi_evidence_actor(**options)
     Hive::AgentSupport::Pi::Runtime.compile_evidence_actor(

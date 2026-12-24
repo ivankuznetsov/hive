@@ -3,7 +3,7 @@ title: Hive::WorkflowPackage
 type: module
 source: lib/hive/workflow_package/
 created: 2026-08-13
-updated: 2026-11-26
+updated: 2026-12-24
 tags: [module, workflow-package, honeycomb, registry, permissions, disclosure, managed-store]
 ---
 
@@ -227,6 +227,63 @@ preset actor compilation is in-memory and does not create empty policy state.
 `gh` and `qmd` remain baseline Hive dependencies. New publication is v2-only:
 it does not detect, convert, resubmit, or bulk-migrate legacy registry layouts,
 and it exposes no separate public status or Hive web mutation route.
+
+## Managed Bash commands
+
+The compiled policy's `PreToolUse` hook accepts literal simple commands joined
+by unquoted `&&` or `;`. It parses the whole input before checking each command's
+executable, exact argument list or declared prefix, and network domains. A final
+semicolon is valid. An empty command, an empty segment, or a final `&&` is denied.
+A terminal `*` in a declaration permits additional literal arguments. The hook
+no longer screens quoted argument text for shell operators. A declaration such
+as `bash -lc *` therefore authorizes any program text passed as a literal
+argument, including `bash -lc 'a | b'`. The launcher interprets that text
+under the managed sandbox.
+
+Only unquoted ASCII space and horizontal tab separate words. Vertical tab and
+form feed stay in the word. The hook rejects NUL (`0x00`), CTLESC (`0x01`)
+and CTLNUL (`0x7f`) anywhere in the command before tokenization because Bash
+can discard or reinterpret these bytes. Ordinary quotes can be concatenated,
+and an empty quoted argument counts. Single quotes keep enclosed text literal.
+Double quotes allow spaces, separators and literal CR/LF in an argument, as in
+`git commit -m "fix; bug"`. Within double quotes a backslash escapes a dollar,
+backtick, double quote or backslash. A backslash followed by LF contributes
+neither character. Other backslashes in double quotes stay literal. An unquoted
+backslash protects one character, so escaping the first ampersand in `&&` leaves
+an unsupported lone ampersand. Unquoted LF and CR are denied even after a backslash.
+
+Active parameter expansions, including positional and special parameters, are
+denied in both executable and argument words. `git log --grep="^fix$"` uses a
+literal dollar. Single-quoted `'$(id)'` is literal too, while `"$(id)"` requests
+command substitution and is denied. Quote or escape pathname patterns and
+expanding tildes to pass them as text. The hook also denies pipes, `||`,
+background operators, grouping, redirections, here-documents, backticks used for
+substitution, and arithmetic forms including `$[...]`. Control structures,
+functions, leading assignments, comments and Bash's special quote forms are
+outside the supported grammar.
+
+Quote braces even when the declaration passes admission. For `git diff`, write
+`git diff 'HEAD@{1}'`. The exact declaration `gh api repos/{owner}/{repo}/pulls`
+matches the invocation `gh api 'repos/{owner}/{repo}/pulls'`. The hook denies
+both invocations when the braces are unquoted.
+
+Bash can select its builtins for bare `printf`, `test` and `[` even when the
+policy resolved external executable paths. Because their variable operations
+can evaluate subscripts, the hook rejects a decoded `-v` argument anywhere in
+these commands. For bare `printf` it also rejects arguments starting with
+`-v` and format conversions such as `%n` that write a count to a shell
+variable. The check reads the format after an optional `--` and permits
+`%%n`, date formatting within `%(...)T`, and `%n` passed as data to `%s`.
+Quote removal happens before these checks.
+
+The first unsupported construct yields `shell syntax is outside the declared
+command contract`. If the supported scan reaches end of input with an open
+quote or dangling backslash, the reason is `shell command has invalid quoting`.
+The hook reads both policy and event JSON as UTF-8 in every locale. Invalid
+bytes, JSON parse or read errors, and exceptions during evaluation produce a
+normal JSON denial with `managed workflow policy evaluation failed`. The reason
+omits the input and exception detail. Hook timeouts, failure to load the Ruby
+file, and failures writing the response fall outside this error handler.
 
 ## Manifest bytes and v1 compatibility
 

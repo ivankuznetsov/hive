@@ -2,6 +2,7 @@
 
 require "json"
 require "shellwords"
+require "strscan"
 require "uri"
 
 module Hive
@@ -9,12 +10,151 @@ module Hive
     module WorkflowPolicyHook
       NETWORK_CLIENTS = %w[curl wget].freeze
 
+      # Both command boundaries and policy arguments come from this restricted
+      # grammar. No expansion or shell execution takes place here.
+      class BashCommandParser
+        class ParseError < StandardError; end
+
+        WORD_END = /[ \t;&]|\z/
+        ASSIGNMENT = /[a-zA-Z_][a-zA-Z0-9_]*\+?=/
+        PRINTF_MODIFIERS = /[-+ '#0-9.*hlLjztZ]*/
+        RESERVED = %w(if then elif else fi time for in until while do done case esac coproc select function ! ]]).freeze
+
+        def initialize(command)
+          @source = StringScanner.new(command)
+        end
+
+        def parse
+          # Bash can discard NUL or treat CTLESC and CTLNUL specially while lexing.
+          unsupported! if @source.string.match?(/[\x00\x01\x7f]/)
+          commands = []
+          loop do
+            @source.skip(/[ \t]+/)
+            words = []
+            until @source.eos? || @source.check(/[;&]/)
+              word = read_word(executable: words.empty?)
+              # Bare builtins can evaluate variable subscripts in -v arguments.
+              case words.first
+              when "printf"
+                unsupported! if word.start_with?("-v")
+                check_printf_format(word) if words.length == 1 || words == [ "printf", "--" ]
+              when "test", "[" then unsupported! if word == "-v"
+              end
+              words << word
+              @source.skip(/[ \t]+/)
+            end
+            unsupported! if words.empty?
+            commands << words
+            break if @source.eos?
+
+            separator = @source.scan(/&&|;/) || unsupported!
+            break if separator == ";" && @source.check(/[ \t]*\z/)
+          end
+          commands
+        end
+
+        private
+
+        def check_printf_format(format)
+          return unless format.match?(/%#{PRINTF_MODIFIERS}n/o)
+
+          scanner = StringScanner.new(format)
+          while scanner.skip_until(/%/)
+            next if scanner.skip(/%/)
+            scanner.skip(PRINTF_MODIFIERS)
+            unsupported! if scanner.skip(/n/)
+            next unless scanner.skip(/\(/)
+
+            # A %(...)T conversion passes its entire balanced format to strftime.
+            depth = 1
+            until depth.zero?
+              unsupported! unless scanner.skip_until(/[()]/)
+              depth += scanner.matched == "(" ? 1 : -1
+            end
+            unsupported! unless scanner.skip(/T/)
+          end
+        end
+
+        def read_word(executable:)
+          assignment = @source.check(ASSIGNMENT)
+          unsupported! if executable && assignment
+          word = +""
+          start = @source.pos
+          quoted = false
+          until @source.check(WORD_END)
+            initial = @source.pos == start
+            char = @source.getch
+            case char
+            when "'"
+              quoted = true
+              word << @source.scan(/[^']*/)
+              invalid_quoting! unless @source.skip(/'/)
+            when '"'
+              quoted = true
+              read_double_quoted(word)
+            when "\\"
+              quoted = true
+              literal = @source.getch || invalid_quoting!
+              unsupported! if literal == "\n" || literal == "\r"
+              word << literal
+            when "$"
+              word << literal_dollar(double_quoted: false)
+            else
+              unsupported! if char == "#" && initial
+              unsupported! if char == "~" && (initial || (assignment && word.end_with?("=", ":")))
+              unsupported! if char == "[" && !@source.check(WORD_END)
+              unsupported! if char.match?(/[`|<>(){}*?\n\r]/)
+              word << char
+            end
+          end
+          unsupported! if executable && !quoted && RESERVED.include?(word)
+          word
+        end
+
+        def read_double_quoted(word)
+          loop do
+            char = @source.getch || invalid_quoting!
+            case char
+            when '"' then return
+            when "`" then unsupported!
+            when "$" then word << literal_dollar(double_quoted: true)
+            when "\\"
+              escaped = @source.getch || invalid_quoting!
+              next if escaped == "\n"
+              word << "\\" unless escaped.match?(/[$`"\\]/)
+              word << escaped
+            else
+              word << char
+            end
+          end
+        end
+
+        def literal_dollar(double_quoted:)
+          @source.skip(/(?:\\\n)+/) if double_quoted
+          unsupported! if @source.check(/[a-zA-Z0-9_@*#?$!\-({\[]/)
+          unsupported! if !double_quoted && @source.check(/['"]/)
+          "$"
+        end
+
+        def unsupported!
+          raise ParseError, "shell syntax is outside the declared command contract"
+        end
+
+        def invalid_quoting!
+          raise ParseError, "shell command has invalid quoting"
+        end
+      end
+
       module_function
 
       def run(policy_path, input: $stdin, output: $stdout)
-        policy = JSON.parse(File.read(policy_path))
-        event = JSON.parse(input.read)
-        decision, reason = evaluate(policy, event)
+        decision, reason = begin
+          policy = parse_json(File.binread(policy_path))
+          input.binmode if input.respond_to?(:binmode)
+          evaluate(policy, parse_json(input.read))
+        rescue StandardError
+          denied("managed workflow policy evaluation failed")
+        end
 
         output.puts JSON.generate(
           "hookSpecificOutput" => {
@@ -24,6 +164,14 @@ module Hive
           }
         )
       end
+
+      def parse_json(bytes)
+        text = bytes.dup.force_encoding(Encoding::UTF_8)
+        raise EncodingError unless text.valid_encoding?
+
+        JSON.parse(text)
+      end
+      private_class_method :parse_json
 
       def evaluate(policy, event)
         tool = event.fetch("tool_name", "")
@@ -37,24 +185,19 @@ module Hive
       end
 
       def bash_denial(policy, input)
-        command = input.fetch("command", "").to_s
-        return denied("shell syntax is outside the declared command contract") if unsafe_shell_syntax?(command)
+        command = input.fetch("command", "")
+        return denied("managed workflow policy evaluation failed") unless command.is_a?(String)
 
-        command.split(/\s*(?:&&|;)\s*/).each do |segment|
-          actual = Shellwords.shellsplit(segment)
+        BashCommandParser.new(command).parse.each do |actual|
           executable = actual.first
           resolved = policy.fetch("executables")[executable]
           return denied("shell executable is not approved") unless executable_approved?(executable, resolved)
           return denied("shell command is not declared by the managed workflow") unless command_declared?(policy, actual)
           return denied("shell network domain is not declared by the managed workflow") unless domains_declared?(policy, actual)
-        rescue ArgumentError
-          return denied("shell command has invalid quoting")
         end
         nil
-      end
-
-      def unsafe_shell_syntax?(command)
-        command.empty? || command.match?(/[|<>`\n\r]|(?<!&)&(?!&)|\$\(|\$\{/)
+      rescue BashCommandParser::ParseError => e
+        denied(e.message)
       end
 
       def executable_approved?(executable, resolved)

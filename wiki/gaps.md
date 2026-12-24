@@ -3,9 +3,17 @@ title: Gaps
 type: gaps
 source: wiki/* vs lib/, templates/, test/, bin/
 created: 2026-04-25
-updated: 2026-11-28
+updated: 2026-12-24
 tags: [gap, todo, release-proof, agent-skills, plan-review, opencode, runtime-database, json]
 ---
+
+## Shell selection for managed Bash commands (2026-12-24)
+
+The managed command hook assumes Bash syntax. `RuntimePolicy` omits the
+inherited `SHELL` from its sanitized environment, so Claude Code may select
+zsh on hosts where it is installed, including macOS. Some words the hook
+classifies as literal have expansion semantics in zsh. Shell selection on
+those hosts and whether Hive should explicitly require Bash remain open.
 
 ## Doctor v2 SQLite row vocabulary (2026-11-28)
 

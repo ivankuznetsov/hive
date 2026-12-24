@@ -123,9 +123,13 @@ module Hive
       module_function
 
       def run(policy_path, input: $stdin, output: $stdout)
-        policy = JSON.parse(File.read(policy_path))
-        event = JSON.parse(input.read)
-        decision, reason = evaluate(policy, event)
+        decision, reason = begin
+          policy = parse_json(File.binread(policy_path))
+          input.binmode if input.respond_to?(:binmode)
+          evaluate(policy, parse_json(input.read))
+        rescue StandardError
+          denied("managed workflow policy evaluation failed")
+        end
 
         output.puts JSON.generate(
           "hookSpecificOutput" => {
@@ -135,6 +139,14 @@ module Hive
           }
         )
       end
+
+      def parse_json(bytes)
+        text = bytes.dup.force_encoding(Encoding::UTF_8)
+        raise EncodingError unless text.valid_encoding?
+
+        JSON.parse(text)
+      end
+      private_class_method :parse_json
 
       def evaluate(policy, event)
         tool = event.fetch("tool_name", "")
@@ -148,7 +160,7 @@ module Hive
       end
 
       def bash_denial(policy, input)
-        command = input.fetch("command", "").to_s
+        command = input.fetch("command", "")
         BashCommandParser.new(command).parse.each do |actual|
           executable = actual.first
           resolved = policy.fetch("executables")[executable]

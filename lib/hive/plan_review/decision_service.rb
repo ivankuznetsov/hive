@@ -49,7 +49,7 @@ module Hive
         @commit_locker.call do
           @task_locker.call do
             current = @store.current_validated
-            raise InvalidAction, current.required_action if current.decline_conflict && action.to_s == "request_review"
+            raise InvalidAction, current.required_action if current.decline_conflict && %w[request_review restart].include?(action.to_s)
             if action.to_s == "restart"
               validate_restartable!(current)
             else
@@ -453,6 +453,8 @@ module Hive
         return if freshness.fetch("status") == "current"
 
         if freshness.fetch("status") == "stale"
+          raise StaleDecision, current.required_action if current.decline_conflict
+
           raise StaleDecision,
                 "plan review is stale (#{freshness['reason']}); run `hive plan-review #{@task.slug} restart` " \
                 "with the identities from `show` to start a linked review for the current generation"

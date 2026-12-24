@@ -163,7 +163,7 @@ module TaskMutations
 
   def plan_review_action!(action:, review_id:, task_generation:, policy_fingerprint:,
                           expected_artifact_digest:, target_fingerprint: nil,
-                          answer: nil, coverage: nil, level: nil, reason: nil,
+                          answer: nil, alternative: nil, coverage: nil, level: nil, reason: nil,
                           operator:, authorized:, service_factory: nil, resumer: nil)
     native = Hive::TaskResolver.new(folder, project_filter: project.name).resolve
     assert_current_plan_review!(native)
@@ -173,7 +173,7 @@ module TaskMutations
       action: normalized_action, review_id:, task_generation: task_generation.to_s,
       policy_fingerprint:, expected_artifact_digest:, target_fingerprint:,
       value: Hive::PlanReview::DecisionService.action_value(
-        normalized_action, answer:, coverage:, level:
+        normalized_action, answer:, alternative:, coverage:, level:
       ),
       reason:, origin: "web", operator:, authorized:
     )

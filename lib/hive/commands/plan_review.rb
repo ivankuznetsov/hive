@@ -15,7 +15,7 @@ module Hive
       include Hive::Schemas::EnvelopeEmitter
 
       SUCCESS_KEYS = %w[
-        schema schema_version ok applied noop action decision_id target_fingerprint
+        schema schema_version ok applied noop action decision decision_id target_fingerprint
         review_id current_review_id task_generation policy_fingerprint state outcome
         execution_allowed required_action observation_digest slug task_folder
       ].freeze
@@ -48,7 +48,7 @@ module Hive
       end
 
       def initialize(target, action, review_id:, task_generation:, policy_fingerprint:,
-                     expected_artifact_digest:, target_fingerprint: nil, answer: nil,
+                     expected_artifact_digest:, target_fingerprint: nil, answer: nil, alternative: nil,
                      coverage: nil, level: nil, reason: nil, project: nil,
                      json: false, operator: nil, resolver: nil,
                      service_factory: nil, resumer: nil)
@@ -60,6 +60,7 @@ module Hive
         @expected_artifact_digest = expected_artifact_digest
         @target_fingerprint = target_fingerprint
         @answer = answer
+        @alternative = alternative
         @coverage = coverage
         @level = level
         @reason = reason
@@ -109,7 +110,7 @@ module Hive
           expected_artifact_digest: @expected_artifact_digest,
           target_fingerprint: @target_fingerprint,
           value: Hive::PlanReview::DecisionService.action_value(
-            @action, answer: @answer, coverage: @coverage, level: @level
+            @action, answer: @answer, alternative: @alternative, coverage: @coverage, level: @level
           ),
           reason: @reason, origin: "cli", operator: @operator,
           # ADR-008's local same-user boundary treats an intentional direct CLI
@@ -160,6 +161,7 @@ module Hive
           "schema_version" => Hive::Schemas::SCHEMA_VERSIONS.fetch(envelope_schema),
           "ok" => true, "applied" => result.applied, "noop" => result.noop?,
           "action" => result.decision.action,
+          "decision" => result.decision.to_h,
           "decision_id" => result.decision.decision_id,
           "target_fingerprint" => result.decision.target_fingerprint,
           "review_id" => result.decision["review_id"],

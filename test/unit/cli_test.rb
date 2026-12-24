@@ -1498,7 +1498,7 @@ class HiveCliTest < Minitest::Test
           review_id: "pr-#{'a' * 64}", task_generation: "generation-1",
           policy_fingerprint: "b" * 64, expected_artifact_digest: "c" * 64,
           target_fingerprint: "prf-#{'d' * 64}", answer: "Use the export path",
-          coverage: nil, level: nil, reason: "operator response",
+          alternative: nil, coverage: nil, level: nil, reason: "operator response",
           project: "demo", json: true
         },
         calls.first.fetch(:kwargs)
@@ -1534,6 +1534,19 @@ class HiveCliTest < Minitest::Test
       assert_equal [ "demo:task" ], calls.first.fetch(:args)
       assert_equal({ project: "demo", json: true }, calls.first.fetch(:kwargs))
       assert_equal :call, calls.last
+    end
+  end
+
+  def test_cli_parses_decline_and_optional_alternative_alongside_the_guarded_observation
+    with_command_new_stub(Hive::Commands::PlanReview) do |calls|
+      Hive::CLI.start([ "plan-review", "demo:task", "decline-finding",
+        "--review-id", "pr-1", "--task-generation", "gen", "--policy-fingerprint", "policy",
+        "--expected-artifact-digest", "digest", "--target-fingerprint", "finding",
+        "--reason", "Readers may hang.", "--alternative", "Record the checkpoint.", "--json" ])
+      assert_equal [ "demo:task", "decline-finding" ], calls.first.fetch(:args)
+      assert_equal [ "pr-1", "gen", "policy", "digest", "finding", "Readers may hang.", "Record the checkpoint." ],
+        calls.first.fetch(:kwargs).values_at(:review_id, :task_generation, :policy_fingerprint,
+          :expected_artifact_digest, :target_fingerprint, :reason, :alternative)
     end
   end
 

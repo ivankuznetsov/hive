@@ -407,12 +407,73 @@ class TasksTest < ActionDispatch::IntegrationTest
     assert_select "form[action=?] input[name=review_id][value=?]",
                   "/tasks/#{@project}/#{@slug}/plan-review", "pr-#{'a' * 64}", minimum: 4
     assert_select "input[name=review_action][value=approve_finding]", 1
+    assert_select "input[name=review_action][value=decline_finding]", 1
     assert_select "input[name=review_action][value=answer_finding]", 1
     assert_select "input[name=review_action][value=waive_coverage]", 1
     assert_select "input[name=review_action][value=downgrade_level]", 1
     assert_select ".plan-review-artifact", text: /current critique/
     assert_select ".advanced form[action=?] button",
                   "/tasks/#{@project}/#{@slug}/approve", text: "Force approve", count: 0
+  end
+
+  test "a guarded web decline persists its reason and alternative and rejects stale or competing posts" do
+    move_task_to_plan!
+    store = seed_gated_review!
+    task_url = task_path(@project, @slug)
+    path = task_plan_review_action_path(@project, @slug)
+    get task_url
+    form = css_select("form:has(input[value=decline_finding])").first
+    assert form, "an open gated finding offers a decline"
+    assert_select ".plan-review-required-action", text: /approve or decline gated plan finding/
+    assert_select form, "textarea[name=reason][required]"
+    assert_select form, "textarea[name=alternative]:not([required])"
+    fields = form.css("input[type=hidden][name]").to_h { |node| [ node["name"], node["value"] ] }.except("authenticity_token")
+    assert_equal %w[expected_artifact_digest policy_fingerprint review_action review_id target_fingerprint task_generation],
+                 fields.keys.sort
+    before = File.binread(store.current_path)
+    post path, params: fields.merge(reason: " ")
+    assert_response :unprocessable_entity
+    assert_match(/nonblank text reason/, response.body)
+    assert_equal before, File.binread(store.current_path)
+
+    reason = "A long-lived <reader> can block quiesce indefinitely."
+    alternative = "Run a TRUNCATE checkpoint & record the sidecar state."
+    post path, params: fields.merge(reason:, alternative:, expected_artifact_digest: "0" * 64)
+    assert_redirected_to task_url
+    assert_match(/review changed/i, flash[:alert])
+    assert_equal before, File.binread(store.current_path)
+
+    with_replaced_singleton_method(Hive::PlanReview::Automation, :run!, ->(task:) {
+      Hive::PlanReview::Projection.load(task_folder: task.folder)
+    }) do
+      post path, params: fields.merge(reason:, alternative:)
+    end
+    assert_redirected_to task_url
+    follow_redirect!
+    assert_response :success
+    current = store.current_validated
+    assert_equal "declined", current["findings"].first["lifecycle"]
+    decision = current["decisions"].sole
+    assert_equal "web", decision["origin"]
+    assert_equal "alice", decision["operator"]
+    assert_equal reason, decision["reason"]
+    assert_equal alternative, decision.dig("value", "alternative")
+    assert_select ".plan-review-findings li", text: /declined/
+    assert_select ".plan-review-findings dd", text: reason
+    assert_select ".plan-review-findings dd", text: alternative
+    assert_includes response.body, "&lt;reader&gt;"
+    assert_select ".plan-review-findings reader", 0
+    assert_select "input[value=decline_finding]", count: 0
+    unchanged = File.binread(store.current_path)
+    post path, params: fields.merge(reason: "A different decision", alternative:)
+    assert_redirected_to task_url
+    assert_match(/review changed/i, flash[:alert])
+    assert_equal unchanged, File.binread(store.current_path)
+
+    post "/logout"
+    post path, params: fields.merge(reason:, alternative:)
+    assert_redirected_to "/login"
+    assert_equal unchanged, File.binread(store.current_path)
   end
 
   test "an actionable plan critique precedes the long plan; settled critique stays below" do
@@ -438,6 +499,7 @@ class TasksTest < ActionDispatch::IntegrationTest
     assert_equal(-1, order.call(->(summary) { summary["freshness"] = { "status" => "stale", "reason" => "plan changed" } }),
                  "stale awaiting decision keeps its reload warning above the plan")
     assert_select "input[name=review_action][value=answer_finding]", 0
+    assert_select "input[name=review_action][value=decline_finding]", 0
 
     assert_equal(1, order.call(lambda do |summary|
       summary["state"] = "running"
@@ -463,8 +525,31 @@ class TasksTest < ActionDispatch::IntegrationTest
 
     assert_response :success
     assert_select "input[name=review_action][value=approve_finding]", 0
+    assert_select "input[name=review_action][value=decline_finding]", 0
     assert_select "input[name=review_action][value=answer_finding]", 0
     assert_select ".plan-review-required-action", text: /start a new linked plan/
+  end
+
+  test "decline conflict displays its escaped requirement and linked-plan remedy together" do
+    move_task_to_plan!
+    details = plan_review_details_fixture
+    id = "prd-#{'5' * 64}"
+    instruction = Hive::PlanReview::DeclineRecovery.required_action(id, "hive run #{@slug} --project #{@project}")
+    diagnostic = "The <reviewer> requirement conflicts with this alternative."
+    details.fetch("summary").merge!(
+      "state" => "blocked", "required_action" => instruction,
+      "blockers" => [ { "owner" => "operator", "reason" => "decline_alternative_conflict", "diagnostic" => diagnostic } ]
+    )
+    with_replaced_instance_method(Task, :plan_review_details, -> { details }) do
+      get task_path(@project, @slug)
+    end
+    assert_response :success
+    assert_select ".plan-review-required-action" do
+      assert_select "p", text: diagnostic
+      assert_select "span", text: instruction
+      assert_select "reviewer", 0
+    end
+    assert_select ".plan-review form", 0
   end
 
   test "review retry uses the current attempt identity without historical routes" do
@@ -1869,6 +1954,35 @@ class TasksTest < ActionDispatch::IntegrationTest
     destination.join("plan.md").write("# Plan\n\n## Tests\n\nRun focused tests.\n\n<!-- WAITING -->\n")
   end
 
+  def seed_gated_review!
+    folder = stage_dir(@project, "3-plan").join(@slug)
+    native = Hive::Task.new(folder.to_s)
+    plan = File.read(native.state_file)
+    store = Hive::PlanReview::Store.new(task_folder: native.folder)
+    manifest = store.create_review!(Hive::PlanReview::Record.new(
+      "schema" => "hive-plan-review", "schema_version" => 1, "kind" => "manifest",
+      "review_id" => "pr-#{'a' * 64}", "prior_review_id" => nil, "task_id" => native.id.to_s,
+      "task_generation" => Hive::PlanReview::Identity.task_generation(native),
+      "plan_digest" => Digest::SHA256.hexdigest(plan), "policy_fingerprint" => "b" * 64,
+      "computed_level" => "standard", "effective_level" => "standard", "created_at" => Time.current.iso8601
+    ))
+    cfg = Hive::Config.load(native.project_root)
+    policy = store.write_review_artifact!(review_id: manifest.review_id, basename: "policy.json", json: true,
+      content: { "configuration_fingerprint" => Hive::PlanReview::Policy.configuration_fingerprint(cfg) })
+    input = store.write_review_artifact!(review_id: manifest.review_id, basename: "input-plan.md", content: plan)
+    finding = Hive::PlanReview::Finding.new(plan_review_finding("gated_auto", "Require absent sidecars", 1, "1").except("fingerprint"))
+    record = manifest.to_h.merge(
+      "kind" => "projection", "version" => 1, "candidate_plan_digest" => nil,
+      "state" => "awaiting_decision", "outcome" => nil, "attempt_ids" => [], "current_attempt_id" => nil,
+      "coverage" => [], "findings" => [ finding.to_h ], "decisions" => [], "routes" => [], "blockers" => [],
+      "artifacts" => { "policy" => policy, "primary_input" => input },
+      "required_action" => Hive::PlanReview::Clearance.action_for(finding), "degradation_reason" => nil,
+      "execution_allowed" => false, "updated_at" => manifest["created_at"]
+    )
+    store.publish_current!(record, expected_version: nil)
+    store
+  end
+
   def plan_review_details_fixture
     summary = {
       "applicable" => true, "review_id" => "pr-#{'a' * 64}", "version" => 4,
@@ -1884,7 +1998,7 @@ class TasksTest < ActionDispatch::IntegrationTest
       },
       "finding_counts" => {
         "open" => 2, "approved" => 0, "answered" => 0, "incorporated" => 0,
-        "verified" => 0, "resolved" => 0, "waived" => 0, "total" => 2,
+        "verified" => 0, "resolved" => 0, "waived" => 0, "declined" => 0, "total" => 2,
         "open_gated" => 1, "open_manual" => 1, "fyi" => 0
       },
       "blockers" => [ { "owner" => "operator", "reason" => "manual finding" } ],

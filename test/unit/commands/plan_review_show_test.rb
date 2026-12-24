@@ -22,7 +22,7 @@ class PlanReviewShowCommandTest < Minitest::Test
       { "fingerprint" => "prf-3", "classification" => "safe_auto", "risk" => "low",
         "lifecycle" => "resolved", "title" => "done", "display_order" => 3 }
     ]
-    FakeProjection.new(summary, { "findings" => findings, "blockers" => @blockers })
+    FakeProjection.new(summary, { "findings" => findings, "blockers" => @blockers, "decisions" => [] })
   end
 
   def run_show(json:, freshness: { "status" => "current", "reason" => nil })

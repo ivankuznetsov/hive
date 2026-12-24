@@ -1,6 +1,7 @@
 <% summary = plan_review.fetch("summary") %>
 <% current = summary.dig("freshness", "status") == "current" %>
-<% mutations_enabled = status_fresh && current && summary["observation_digest"].present? &&
+<% conflict = Hive::PlanReview::DeclineRecovery.conflict(summary) %>
+<% mutations_enabled = status_fresh && current && !conflict && summary["observation_digest"].present? &&
      task["stage"] == "3-plan" %>
 <% decision_mutations_enabled = mutations_enabled && summary["state"] == "awaiting_decision" %>
 <% identity = {
@@ -38,6 +39,7 @@
   <% if summary["required_action"].present? %>
     <div class="state-banner plan-review-required-action" role="status">
       <strong>Required action</strong>
+      <% if conflict %><p><%= conflict["diagnostic"] %></p><% end %>
       <span><%= summary["required_action"].is_a?(Hash) ? summary["required_action"].to_json : summary["required_action"] %></span>
     </div>
   <% elsif summary["degraded"] %>
@@ -56,7 +58,7 @@
     <div><dt>Review</dt><dd><code><%= summary["review_id"] || "not initialized" %></code></dd></div>
     <div><dt>Policy</dt><dd><%= summary["computed_level"] || "—" %> computed / <%= summary["effective_level"] || "—" %> effective</dd></div>
     <div><dt>Coverage</dt><dd><%= summary.dig("coverage_counts", "completed") %> complete · <%= summary.dig("coverage_counts", "failed") %> failed · <%= summary.dig("coverage_counts", "unsupported") %> unsupported · <%= summary.dig("coverage_counts", "waived") %> waived</dd></div>
-    <div><dt>Findings</dt><dd><%= summary.dig("finding_counts", "total") %> total · <%= summary.dig("finding_counts", "open_gated") %> gated · <%= summary.dig("finding_counts", "open_manual") %> manual</dd></div>
+    <div><dt>Findings</dt><dd><%= summary.dig("finding_counts", "total") %> total · <%= summary.dig("finding_counts", "open_gated") %> gated · <%= summary.dig("finding_counts", "open_manual") %> manual · <%= summary.dig("finding_counts", "declined").to_i %> declined</dd></div>
     <div><dt>Attempts</dt><dd><%= summary["attempt_count"] %><%= " · retry #{summary['retry_at']}" if summary["retry_at"].present? %></dd></div>
   </dl>
   </details>
@@ -74,7 +76,7 @@
               <td><%= coverage.fetch("status").tr("_", " ") %></td>
               <td><%= coverage["reason"].presence || "—" %></td>
             </tr>
-            <% if summary["effective_level"] == "mandatory" &&
+            <% if !conflict && summary["effective_level"] == "mandatory" &&
                   %w[failed unsupported].include?(coverage.fetch("status")) %>
               <tr class="plan-review-action-row">
                 <td colspan="4">
@@ -120,6 +122,15 @@
             <pre><%= finding.dig("evidence", "excerpt") %></pre>
           <% end %>
 
+          <% if finding["lifecycle"] == "declined" %>
+            <% decision = finding.fetch("decision") %>
+            <dl>
+              <dt>Reason for declining</dt><dd><%= decision.fetch("reason") %></dd>
+              <% if decision.dig("value", "alternative").present? %>
+                <dt>Alternative</dt><dd><%= decision.dig("value", "alternative") %></dd>
+              <% end %>
+            </dl>
+          <% end %>
           <% if decision_mutations_enabled && finding_blocks &&
                 finding["classification"] == "gated_auto" %>
             <%= form_with url: task_plan_review_action_path(
@@ -130,6 +141,20 @@
               <%= hidden_field_tag :target_fingerprint, finding.fetch("fingerprint") %>
               <%= form.submit "Approve exact finding", disabled: !mutations_enabled,
                     data: { turbo_confirm: "Approve this gated finding for the current review?" } %>
+            <% end %>
+            <%= form_with url: task_plan_review_action_path(
+                  task.project.name, task.slug, source: task_source
+                ), class: "plan-review-inline-form" do |form| %>
+              <% identity.each do |name, value| %><%= hidden_field_tag name, value %><% end %>
+              <%= hidden_field_tag :review_action, "decline_finding" %>
+              <%= hidden_field_tag :target_fingerprint, finding.fetch("fingerprint") %>
+              <% reason_id = "decline-reason-#{finding.fetch('fingerprint')}" %>
+              <% alternative_id = "decline-alternative-#{finding.fetch('fingerprint')}" %>
+              <%= label_tag reason_id, "Reason for declining" %>
+              <%= text_area_tag :reason, nil, id: reason_id, required: true %>
+              <%= label_tag alternative_id, "Alternative (optional)" %>
+              <%= text_area_tag :alternative, nil, id: alternative_id %>
+              <%= form.submit "Decline finding" %>
             <% end %>
           <% elsif decision_mutations_enabled && finding_blocks &&
                    finding["classification"] == "manual" %>

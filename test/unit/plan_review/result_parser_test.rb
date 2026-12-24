@@ -149,6 +149,63 @@ class PlanReviewResultParserTest < Minitest::Test
     assert_nil round_tripped.fetch("retry_at")
   end
 
+  def test_intake_requires_open_findings_without_controller_fields
+    finding = valid_result.fetch("findings").first
+    [ { "lifecycle" => "declined" }, { "lifecycle" => "approved" }, { "answer" => "ok" },
+      { "decision_id" => nil }, { "incorporated_at" => "yesterday" }, { "verified_at" => nil },
+      { "verified_candidate_digest" => nil } ].each do |fields|
+      assert_raises(Hive::PlanReview::InvalidRecord) do
+        Hive::PlanReview::ResultParser.parse(JSON.generate(valid_result.merge("findings" => [ finding.merge(fields) ])))
+      end
+    end
+  end
+
+  def test_decline_relations_distinguish_anchored_new_evidence_from_repetition
+    old_text = "Require WAL-sidecar absence."
+    delta = "Delete the main database before the checkpoint."
+    candidate = "#{old_text}\nDisposition note\n#{old_text}\n#{delta}\n"
+    finding = valid_result.fetch("findings").first
+    evidence = lambda do |line, quote|
+      { "path" => "plan.md", "start_line" => line, "end_line" => line,
+        "anchor_digest" => Digest::SHA256.hexdigest(quote) }
+    end
+    old = Hive::PlanReview::Finding.new(finding.merge("evidence" => evidence.call(1, old_text)))
+    prior = old.to_h.merge("baseline" => { "text" => "#{old_text}\n" })
+    relation = { "finding_fingerprint" => old.fingerprint }
+    shifted = finding.merge("evidence" => evidence.call(3, old_text), "title" => "Rephrased",
+                            "source" => "adversarial", "risk" => "low", "classification" => "manual",
+                            "decline_relation" => relation)
+    distinct = finding.merge("evidence" => evidence.call(4, delta), "decline_relation" => relation.merge("evidence_delta" => delta))
+    parse = lambda do |row|
+      Hive::PlanReview::ResultParser.parse(JSON.generate(valid_result.merge("findings" => [ row ])),
+        snapshot_bytes: candidate, standing_declines: [ prior ])
+    end
+    assert_empty parse.call(shifted).findings
+    assert_empty parse.call(old.to_h.merge("decline_relation" => "unrelated")).findings
+    assert_empty parse.call(shifted.merge("decline_relation" => relation.merge("evidence_delta" => old_text))).findings
+    assert_equal distinct["decline_relation"], parse.call(distinct).findings.first["decline_relation"]
+    assert_equal "unrelated", parse.call(distinct.merge("decline_relation" => "unrelated")).findings.first["decline_relation"]
+    [ distinct.except("decline_relation"), distinct.merge("decline_relation" => { "finding_fingerprint" => "prf-#{'e' * 64}" }),
+      distinct.merge("decline_relation" => relation.merge("evidence_delta" => "absent")),
+      distinct.merge("evidence" => evidence.call(4, "absent")),
+      old.to_h.merge("decline_relation" => relation.merge("evidence_delta" => old_text)) ].each do |invalid|
+      assert_raises(Hive::PlanReview::InvalidRecord) { parse.call(invalid) }
+    end
+  end
+
+  def test_not_followed_evidence_is_scoped_to_a_decline_in_a_verification_request
+    id = "prf-#{'9' * 64}"
+    row = { "finding_fingerprint" => id, "status" => "not_followed", "evidence" => "Line 3 still requires closure." }
+    bytes = JSON.generate(valid_result.merge("findings" => [], "residual_evidence" => [ row ]))
+    declines = [ { "fingerprint" => id } ]
+    assert_equal [ row ], Hive::PlanReview::ResultParser.parse(bytes, standing_declines: declines, kind: "verification").residual_evidence
+    [ [ [], "verification" ], [ declines, "primary" ], [ declines, "adversarial" ] ].each do |supplied, kind|
+      assert_raises(Hive::PlanReview::InvalidRecord) do
+        Hive::PlanReview::ResultParser.parse(bytes, standing_declines: supplied, kind:)
+      end
+    end
+  end
+
   def test_rejects_malformed_envelope_identity_and_scalar_fields
     {
       /invalid plan review adapter result envelope/ => { "schema_version" => 2 },

@@ -42,6 +42,67 @@ class PlanReviewLifecycleIntegrationTest < Minitest::Test
     end
   end
 
+  # The provider fixture reads the immutable input for each round. Its
+  # single-line anchors intentionally carry no excerpt.
+  class SQLiteReviewer < FakeAdapter
+    RECOMMENDATION = "Wait until the WAL sidecar disappears."
+    REGRESSION = "Discard uncheckpointed pages."
+    attr_accessor :linked_regression
+
+    def initialize
+      super("success")
+    end
+
+    def call(request)
+      result = super
+      plan = File.read(request.plan_path)
+      case request.kind
+      when "primary"
+        decline = request.standing_declines.first
+        gate = finding_at(plan, RECOMMENDATION, decline ? "Wait for absent sidecars" : "Require WAL-sidecar absence")
+        if decline
+          relation = { "finding_fingerprint" => decline.fetch("fingerprint") }
+          gate["decline_relation"] = relation
+          gate["source"] = "linked-reviewer"
+          gate["risk"] = "critical"
+          if linked_regression
+            new_finding = finding_at(plan, REGRESSION, "Data loss before checkpoint")
+            new_finding["decline_relation"] = relation.merge("evidence_delta" => REGRESSION)
+            return result.with(findings: [ gate, new_finding ])
+          end
+        end
+        result.with(findings: [ gate ])
+      when "decision_triage"
+        assessments = request.pending_findings.map do |finding|
+          { "sources" => [ finding.fetch("fingerprint") ], "classification" => "gated_auto",
+            "title" => finding.fetch("title"), "disposition" => finding.fetch("description"),
+            "rationale" => "Operator must choose how readers quiesce.",
+            "boundary" => { "requirement" => "Bound the wait", "change" => "Wait for all readers",
+                            "alternatives" => [ "Require sidecar absence", "Record checkpoint state" ] } }
+        end
+        result.with(decision_assessments: assessments)
+      when "verification"
+        evidence = request.verification_findings.map do |row|
+          reason = row.fetch("decision").fetch("reason")
+          { "finding_fingerprint" => row.fetch("fingerprint"), "status" => "verified",
+            "evidence" => plan.lines.find { |line| line.include?(reason) }.to_s.strip }
+        end
+        result.with(residual_evidence: evidence)
+      else result
+      end
+    end
+
+    private
+
+    def finding_at(plan, text, title)
+      line = plan.lines(chomp: true).index(text) + 1
+      { "source" => "whole_document", "classification" => "gated_auto", "risk" => "high",
+        "title" => title, "description" => text, "lifecycle" => "open", "display_order" => line,
+        "evidence" => { "path" => "plan.md", "start_line" => line, "end_line" => line,
+                        "anchor_digest" => Digest::SHA256.hexdigest(text) } }
+    end
+  end
+
   def setup
     @previous_claude = ENV["HIVE_CLAUDE_BIN"]
     @previous_codex = ENV["HIVE_CODEX_BIN"]
@@ -325,6 +386,52 @@ class PlanReviewLifecycleIntegrationTest < Minitest::Test
     assert_equal "review_unavailable", outcomes.dig("degraded_cleared", "degradation_reason")
   end
 
+  def test_linked_reviews_keep_the_original_decline_baseline_and_admit_only_distinct_evidence
+    [ false, true ].each do |regression|
+      plan = standard_plan.sub("## Test scenarios", "#{SQLiteReviewer::RECOMMENDATION}\n## Test scenarios")
+      with_plan_task(plan) do |_dir, task|
+        adapter = SQLiteReviewer.new
+        reason = "A long-lived read-only connection can block quiesce indefinitely."
+        revision = lambda do |plan_bytes:, standing_declines:, planner_identity:, **|
+          choice = standing_declines.fetch(0)
+          candidate = plan_bytes.include?(reason) ? plan_bytes : plan_bytes.sub("# Plan", "# Plan\nDeclined: #{reason}")
+          assert_equal plan, choice.dig("baseline", "text")
+          Hive::PlanReview::PlannerRevision::Result.new(
+            outcome: "success", candidate_bytes: candidate, candidate_digest: Digest::SHA256.hexdigest(candidate),
+            route_receipt: planner_identity, diagnostic: nil
+          )
+        end
+        runner = orchestrator(task, adapter, planner_revision: revision)
+        first = runner.advance!
+        target = first.record["findings"].find { |row| row["lifecycle"] == "open" }.fetch("fingerprint")
+        decision = Hive::PlanReview::DecisionService.new(task:).apply(
+          action: "decline_finding", review_id: first.record.review_id, task_generation: first.record.task_generation,
+          policy_fingerprint: first.record.policy_fingerprint, expected_artifact_digest: first.observation_digest,
+          target_fingerprint: target, reason:, origin: "cli", operator: "alice", authorized: true
+        ).decision
+        assert_equal "cleared", runner.advance!.record.state
+        linked_plan = File.read(task.state_file).sub("# Plan", "# Plan\nLinked edition.\n#{SQLiteReviewer::REGRESSION}")
+        File.write(task.state_file, linked_plan)
+        adapter.linked_regression = regression
+        linked = runner.advance!.record
+        assert_equal first.record.review_id, linked.prior_review_id
+        assert_equal regression ? "awaiting_decision" : "cleared", linked.state
+        assert_equal [ decision.to_h ], linked["decisions"]
+        decline = linked["findings"].find { |row| row["decision_id"] == decision.decision_id }
+        assert_equal "declined", decline.fetch("lifecycle")
+        primary = adapter.calls.select { |request| request.kind == "primary" }.last
+        assert_equal plan, primary.standing_declines.first.dig("baseline", "text")
+        assert_equal Digest::SHA256.hexdigest(plan), primary.standing_declines.first.dig("baseline", "sha256")
+        open = linked["findings"].select { |row| row["lifecycle"] == "open" }
+        assert_equal regression ? 1 : 0, open.length
+        if regression
+          refute_equal target, open.first.fetch("fingerprint")
+          assert_equal target, open.first.dig("decline_relation", "finding_fingerprint")
+        end
+      end
+    end
+  end
+
   private
 
   def with_plan_task(plan)
@@ -345,11 +452,11 @@ class PlanReviewLifecycleIntegrationTest < Minitest::Test
     end
   end
 
-  def orchestrator(task, adapter)
+  def orchestrator(task, adapter, **options)
     Hive::PlanReview::Orchestrator.new(
       task:, cfg: Hive::Config.load(task.project_root),
       planner_identity: planner_identity, adapter:,
-      route_resolver: method(:resolve_route),
+      route_resolver: method(:resolve_route), **options,
       clock: -> { Time.utc(2026, 8, 12, 12) }
     )
   end

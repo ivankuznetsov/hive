@@ -135,6 +135,18 @@
         "title": { "$ref": "#/$defs/NonEmptyString" },
         "description": { "$ref": "#/$defs/NonEmptyString" },
         "evidence": { "$ref": "#/$defs/Evidence" },
+        "decline_relation": {
+          "oneOf": [
+            { "const": "unrelated" },
+            {
+              "type": "object", "additionalProperties": false, "required": ["finding_fingerprint"],
+              "properties": {
+                "finding_fingerprint": { "$ref": "#/$defs/FindingId" },
+                "evidence_delta": { "type": "string" }
+              }
+            }
+          ]
+        },
         "lifecycle": { "enum": ["open", "approved", "answered", "declined", "incorporated", "verified", "resolved", "waived"] },
         "display_order": { "type": "integer", "minimum": 1 },
         "decision_id": { "$ref": "#/$defs/DecisionId" },

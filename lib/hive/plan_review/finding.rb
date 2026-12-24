@@ -13,7 +13,7 @@ module Hive
       RISKS = %w[low medium high critical].freeze
       KEYS = %w[
         fingerprint source classification risk title description evidence lifecycle display_order
-        decision_id answer incorporated_at verified_at verified_candidate_digest
+        decision_id answer incorporated_at verified_at verified_candidate_digest decline_relation
       ].freeze
       EVIDENCE_KEYS = %w[path start_line end_line anchor_digest excerpt].freeze
 
@@ -93,6 +93,17 @@ module Hive
         end
         validate_disposition!
         validate_evidence!
+        validate_decline_relation! if data.key?("decline_relation")
+      end
+
+      def validate_decline_relation!
+        relation = data["decline_relation"]
+        return if relation == "unrelated"
+        unless relation.is_a?(Hash) && (relation.keys - %w[finding_fingerprint evidence_delta]).empty? &&
+               relation["finding_fingerprint"].to_s.match?(/\Aprf-[0-9a-f]{64}\z/) &&
+               (!relation.key?("evidence_delta") || relation["evidence_delta"].is_a?(String))
+          raise InvalidRecord, "invalid decline_relation: supply unrelated or a declined fingerprint with optional evidence_delta"
+        end
       end
 
       def validate_disposition!

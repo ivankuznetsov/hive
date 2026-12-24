@@ -181,7 +181,7 @@ module Hive
           unless standing_declines.empty?
             # Edit-only planner profiles need an existing file to publish a report.
             conflict_path = File.join(workspace, "decline-conflict-#{SecureRandom.hex(8)}.json")
-            File.open(conflict_path, "wx", 0o600) {}
+            File.open(conflict_path, "wx", 0o600) { }
           end
           expected_opt_out = Hive::Verify::OptOut.read_content(plan_bytes)
           redacted_plan = Hive::SecretPatterns.redact(plan_bytes.to_s)
@@ -251,6 +251,7 @@ module Hive
         end
         return if bytes.empty?
         raise InvalidRecord, "decline conflict report exceeds the size limit" if bytes.bytesize > MAX_CONFLICT_BYTES
+        raise InvalidRecord, "decline conflict report must be UTF-8" unless bytes.force_encoding(Encoding::UTF_8).valid_encoding?
         report = JSON.parse(bytes)
         unless report.is_a?(Hash) && report.keys.sort == %w[explanation finding_fingerprint requirement] &&
                report.values.all? { |value| value.is_a?(String) && !value.strip.empty? }

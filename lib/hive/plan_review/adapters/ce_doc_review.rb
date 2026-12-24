@@ -284,7 +284,7 @@ module Hive
                 "plan_digest" => request.plan_digest,
                 "policy_fingerprint" => request.policy_fingerprint
               },
-              snapshot_bytes:
+              snapshot_bytes:, standing_declines: request.standing_declines, kind: request.kind
             )
             if request.kind == "decision_triage" && Base::SUCCESS_OUTCOMES.include?(parsed.outcome)
               DecisionTriage.validate!(parsed.decision_assessments, request.pending_findings)
@@ -391,7 +391,15 @@ module Hive
           when "decision_triage" then "plan_review_decision_triage_prompt.md.erb"
           else "plan_review_prompt.md.erb"
           end
-          source = File.read(File.expand_path("../../../../templates/#{template}", __dir__))
+          templates = File.expand_path("../../../../templates", __dir__)
+          source = File.read(File.join(templates, template))
+          unless request.standing_declines.empty? || request.kind == "decision_triage"
+            source << File.read(File.join(templates, "plan_review_declines.md.erb"))
+          end
+          # Declines appear below in full alongside their receipts and original
+          # snapshots; keep the verifier's other accepted dispositions separate.
+          decline_ids = request.standing_declines.map { |row| row["fingerprint"] }
+          other_targets = request.verification_findings.reject { |row| decline_ids.include?(row["fingerprint"]) }
           ERB.new(source, trim_mode: "-").result_with_hash(
             skill_invocation: %w[adversarial decision_triage].include?(request.kind) ? nil : capability.fetch("invocation"),
             nonce: SecureRandom.hex(24),
@@ -404,7 +412,9 @@ module Hive
             plan_digest: request.plan_digest,
             policy_fingerprint: request.policy_fingerprint,
             pending_findings_json: JSON.pretty_generate(request.pending_findings),
-            verification_findings_json: JSON.pretty_generate(request.verification_findings)
+            verification_findings_json: JSON.pretty_generate(other_targets),
+            standing_declines_json: JSON.pretty_generate(request.standing_declines),
+            verification: request.kind == "verification"
           )
         end
 

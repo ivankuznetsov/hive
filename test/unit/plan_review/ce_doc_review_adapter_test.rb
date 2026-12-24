@@ -937,6 +937,42 @@ class PlanReviewCeDocReviewAdapterTest < Minitest::Test
     end
   end
 
+  def test_decline_requests_render_the_original_plan_and_repair_forged_authority_on_intake
+    with_request do |request, _plan_path|
+      row = valid_result(request).fetch("findings").first
+      fingerprint = Hive::PlanReview::Finding.new(row).fingerprint
+      decline = row.merge("fingerprint" => fingerprint, "baseline" => { "text" => "# Original SQLite plan" },
+                          "decision" => { "reason" => "Keep the reader online." })
+      changes = { "decline_relation" => { "finding_fingerprint" => fingerprint } }
+      runner = lambda do |prompt:, output_path:, request:, **|
+        assert_includes prompt, "# Original SQLite plan"
+        assert_includes prompt, "Keep the reader online."
+        assert_includes prompt, "evidence_delta"
+        assert_includes prompt, "not_followed" if request.kind == "verification"
+        response = valid_result(request).merge("findings" => [ row.merge(changes) ])
+        File.write(output_path, JSON.generate(response))
+        { "status" => "ok", "actual_route" => request.reviewer }
+      end
+      adapter = adapter_for(runner)
+      %w[primary adversarial verification].each do |kind|
+        scoped = request.with(kind:, standing_declines: [ decline ])
+        repeated = adapter.call(scoped)
+        assert_equal "success", repeated.outcome
+        assert_empty repeated.findings
+        [ { "decision_id" => "prd-#{'d' * 64}" }, { "lifecycle" => "declined" },
+          { "verified_at" => nil }, { "decline_relation" => nil } ].each do |malformed|
+          valid = changes.dup
+          changes.merge!(malformed)
+          refused = adapter.call(scoped)
+          assert_equal "retryable_failure", refused.outcome
+          assert_equal "parser", refused.route_receipt.fetch("diagnostic_source")
+          assert refused.rejected_output
+          changes.replace(valid)
+        end
+      end
+    end
+  end
+
   def test_unpublished_and_escaping_results_are_terminal
     with_request do |request, _plan_path|
       adapter = adapter_for(->(**) { { "status" => "ok" } })

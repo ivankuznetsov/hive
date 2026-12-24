@@ -1650,9 +1650,8 @@ class PlanReviewOrchestratorTest < Minitest::Test
     )
     runner = Hive::PlanReview::Orchestrator.allocate
 
-    findings, = runner.send(
-      :apply_verification, [ accepted.to_h ], [ existing.to_h ], "success", []
-    )
+    record = { "findings" => [ accepted.to_h ], "decisions" => [ { "action" => "approve_finding", "decision_id" => accepted["decision_id"] } ] }
+    findings, = runner.send(:apply_verification, record, [ existing.to_h ], "success", [])
 
     assert_equal "approved", findings.first.fetch("lifecycle")
     assert_equal "prd-#{'a' * 64}", findings.first.fetch("decision_id")
@@ -1662,7 +1661,7 @@ class PlanReviewOrchestratorTest < Minitest::Test
     fyi = finding("fyi", "FYI residual", line: 4)
     gated = finding("gated_auto", "Undecided residual", line: 5)
     reopened = [ safe, manual, fyi, gated ].map do |finding|
-      runner.send(:reopen_verification_finding, finding, finding)
+      runner.send(:reopen_verification_finding, finding, finding, nil)
     end
     assert_equal %w[open open open open], reopened.map { |finding| finding.fetch("lifecycle") }
 
@@ -1670,7 +1669,7 @@ class PlanReviewOrchestratorTest < Minitest::Test
       "lifecycle" => "incorporated", "decision_id" => "prd-#{'b' * 64}",
       "answer" => "Decline; keep the hold."
     ))
-    reopened = runner.send(:reopen_verification_finding, declined, existing)
+    reopened = runner.send(:reopen_verification_finding, declined, existing, { "action" => "answer_finding" })
     assert_equal "answered", reopened.fetch("lifecycle")
     assert_equal "Decline; keep the hold.", reopened.fetch("answer")
   end
@@ -2205,6 +2204,143 @@ class PlanReviewOrchestratorTest < Minitest::Test
     end
   end
 
+  def test_a_decline_is_attested_again_after_each_candidate_change
+    original = standard_plan.sub("# Plan", "# Plan\nKeep the database reader online.")
+    reason = "Offline readers interrupt service."
+    first = original.sub("## Test scenarios", "Declined: #{reason}\nSkip the backup check.\n## Test scenarios")
+    incorrect = first.sub("Skip the backup check.", "Run the backup check.").sub("Keep the database reader online.", "Stop all readers.")
+    corrected = incorrect.sub("Stop all readers.", "Keep the database reader online.")
+    gate = anchored_finding("gated_auto", "Stop every reader", original, "Keep the database reader online.")
+    regression = anchored_finding("safe_auto", "Restore the backup check", first, "Skip the backup check.", "unrelated")
+    with_task(original) do |task, cfg|
+      adapter = FakeAdapter.new do |request|
+        if request.kind == "verification"
+          target = request.verification_findings.find { |row| row["lifecycle"] == "declined" }
+          assert target, "each verification must include the standing decline"
+          candidate = File.read(request.plan_path)
+          findings = if candidate == first
+            [ regression ]
+          elsif candidate == corrected
+            # Repeat the exact declined fingerprint on the verified candidate.
+            repeat = gate.to_h.merge("source" => target.fetch("source"),
+                                     "decline_relation" => { "finding_fingerprint" => target.fetch("fingerprint") })
+            [ Hive::PlanReview::Finding.new(repeat.except("fingerprint")) ]
+          else []
+          end
+          result = successful_result(request, findings:)
+          if candidate == incorrect
+            evidence = result.residual_evidence.map do |row|
+              next row unless row["finding_fingerprint"] == target.fetch("fingerprint")
+
+              row.merge("status" => "not_followed", "evidence" => "The note records the reason, but line 7 stops all readers.")
+            end
+            result = Hive::PlanReview::Adapters::Base::Result.new(**result.to_h.merge(residual_evidence: evidence).transform_keys(&:to_sym))
+          end
+          result
+        else
+          successful_result(request, findings: request.kind == "primary" ? [ gate ] : [])
+        end
+      end
+      revision = SequencedRevision.new(first, incorrect, corrected)
+      advance = -> { orchestrator(task, cfg, adapter:, planner_revision: revision).advance! }
+      initial = advance.call.record
+      fingerprint = open_finding(initial, "gated_auto").fetch("fingerprint")
+      decided = decide(task, initial, "decline_finding", fingerprint, reason:)
+      receipt = decided["decisions"].last
+      first_check = advance.call.record
+      assert_equal "revising", first_check.state
+      row = first_check["findings"].find { |entry| entry["fingerprint"] == fingerprint }
+      assert_equal Digest::SHA256.hexdigest(first), row.fetch("verified_candidate_digest")
+      assert_equal original, File.read(File.join(task.folder, "plan.md"))
+      correction = advance.call.record
+      assert_equal "revising", correction.state
+      row = correction["findings"].find { |entry| entry["fingerprint"] == fingerprint }
+      assert_equal "declined", row.fetch("lifecycle")
+      assert_nil row["incorporated_at"]
+      assert_nil row["verified_at"]
+      assert_nil row["verified_candidate_digest"]
+      refute correction.execution_allowed?
+      assert_equal original, File.read(File.join(task.folder, "plan.md"))
+
+      assert advance.call.record.execution_allowed?
+      cleared = Hive::PlanReview::Projection.load(task_folder: task.folder)
+      assert_equal "cleared", cleared.record.state
+      row = cleared.record["findings"].find { |entry| entry["fingerprint"] == fingerprint }
+      assert_equal "declined", row.fetch("lifecycle")
+      assert_equal receipt.fetch("decision_id"), row.fetch("decision_id")
+      assert_equal Digest::SHA256.hexdigest(corrected), row.fetch("verified_candidate_digest")
+      assert_equal 1, cleared.summary.dig("finding_counts", "declined")
+      assert_equal [ receipt ], cleared.record["decisions"]
+      assert_equal corrected, File.read(File.join(task.folder, "plan.md"))
+      assert_equal [ [ fingerprint ], [ regression.fingerprint ], [ fingerprint ] ],
+                   revision.calls.map { |args| args.fetch(:findings).map { |row| row["fingerprint"] } }
+    end
+  end
+
+  def test_not_followed_remains_closed_at_the_corrective_revision_limit
+    original = standard_plan
+    gate = anchored_finding("gated_auto", "Replace the plan", original, "# Plan")
+    with_task(original) do |task, cfg|
+      cfg["plan_review"]["max_revision_rounds"] = { "standard" => 1, "mandatory" => 1 }
+      adapter = FakeAdapter.new do |request|
+        result = successful_result(request, findings: request.kind == "primary" ? [ gate ] : [])
+        next result unless request.kind == "verification"
+
+        rows = result.residual_evidence.map do |row|
+          row.merge("status" => "not_followed", "evidence" => "The candidate fails to record why this finding was declined.")
+        end
+        Hive::PlanReview::Adapters::Base::Result.new(**result.to_h.merge(residual_evidence: rows).transform_keys(&:to_sym))
+      end
+      revision = FakeRevision.new(original)
+      advance = -> { orchestrator(task, cfg, adapter:, planner_revision: revision).advance!.record }
+      initial = advance.call
+      target = open_finding(initial, "gated_auto").fetch("fingerprint")
+      decide(task, initial, "decline_finding", target, reason: "Preserve online access.")
+      assert_equal "revising", advance.call.state
+      stopped = advance.call
+      assert_equal "blocked", stopped.state
+      assert_equal "revision_round_limit", stopped["blockers"].first.fetch("reason")
+      assert_equal stopped.to_h, advance.call.to_h
+      assert_equal 2, revision.calls.length
+      assert_equal 1, stopped["decisions"].size
+      assert_equal "declined", stopped["findings"].find { |row| row["fingerprint"] == target }.fetch("lifecycle")
+      refute stopped.execution_allowed?
+    end
+  end
+
+  def test_a_repeated_decline_without_attestation_retries_verification_to_the_bound
+    original = standard_plan
+    gate = anchored_finding("gated_auto", "Replace the plan", original, "# Plan")
+    with_task(original) do |task, cfg|
+      cfg["plan_review"]["attempts"]["max_transient"] = 1
+      adapter = FakeAdapter.new do |request|
+        result = successful_result(request, findings: request.kind == "primary" ? [ gate ] : [])
+        next result unless request.kind == "verification"
+
+        prior = request.verification_findings.fetch(0)
+        repeat = anchored_finding("gated_auto", "Try replacing the plan again", File.read(request.plan_path), "# Plan",
+                                  { "finding_fingerprint" => prior.fetch("fingerprint") })
+        Hive::PlanReview::Adapters::Base::Result.new(
+          **result.to_h.merge(findings: [ repeat ], residual_evidence: []).transform_keys(&:to_sym)
+        )
+      end
+      revision = FakeRevision.new(original.sub("## Test scenarios", "Operator retained this approach.\n## Test scenarios"))
+      advance = -> { orchestrator(task, cfg, adapter:, planner_revision: revision).advance!.record }
+      initial = advance.call
+      target = open_finding(initial, "gated_auto").fetch("fingerprint")
+      decided = decide(task, initial, "decline_finding", target, reason: "Retain the existing approach.")
+      assert_equal "verifying", advance.call.state
+      exhausted = advance.call
+      assert_equal "blocked", exhausted.state
+      assert_equal [ "disposition_verification_missing" ], exhausted["blockers"].map { |row| row["reason"] }
+      assert_equal [ "declined" ], exhausted["findings"].select { |row| row["fingerprint"] == target }.map { |row| row["lifecycle"] }
+      assert_equal decided["decisions"], exhausted["decisions"]
+      assert_equal 1, revision.calls.length
+      assert_equal 2, adapter.calls.count { |request| request.kind == "verification" }
+      refute exhausted.execution_allowed?
+    end
+  end
+
   def test_incomplete_successful_verification_retries_only_missing_dispositions
     revised = standard_plan.sub("# Plan", "# Revised")
     with_task(standard_plan) do |task, cfg|
@@ -2308,12 +2444,12 @@ class PlanReviewOrchestratorTest < Minitest::Test
 
       incorporated = finding("safe_auto", "Disposition").to_h.merge("lifecycle" => "incorporated")
       unchanged, blockers = runner.send(
-        :apply_verification, [ incorporated ], [], "success", []
+        :apply_verification, record.to_h.merge("findings" => [ incorporated ]), [], "success", []
       )
       assert_equal "incorporated", unchanged.first.fetch("lifecycle")
       assert_equal "disposition_verification_missing", blockers.first.fetch("reason")
       _unchanged, failed_blockers = runner.send(
-        :apply_verification, [ incorporated ], [], "terminal_failure", []
+        :apply_verification, record.to_h.merge("findings" => [ incorporated ]), [], "terminal_failure", []
       )
       assert_empty failed_blockers
 
@@ -2830,6 +2966,14 @@ class PlanReviewOrchestratorTest < Minitest::Test
           "independence_verified" => true
         }
       )
+  end
+
+  def anchored_finding(classification, title, bytes, anchor, relation = nil)
+    line = bytes.lines(chomp: true).index(anchor) + 1
+    row = finding(classification, title, line:).to_h.except("fingerprint")
+    row["evidence"]["anchor_digest"] = Digest::SHA256.hexdigest(anchor)
+    row["decline_relation"] = relation if relation
+    Hive::PlanReview::Finding.new(row)
   end
 
   def finding(classification, title, line: 1)

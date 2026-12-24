@@ -18,6 +18,7 @@ module Hive
       # Keys Hive writes on its own coverage rows (Record::COVERAGE_KEYS) that
       # a reviewer never owns.
       COVERAGE_REQUEST_KEYS = (Record::COVERAGE_KEYS - COVERAGE_RESULT_KEYS).freeze
+      CONTROLLER_FINDING_KEYS = %w[decision_id answer incorporated_at verified_at verified_candidate_digest].freeze
       KEYS = %w[
         schema schema_version attempt_id plan_digest policy_fingerprint outcome findings coverage
         selected_lenses residual_evidence diagnostic retry_at decision_assessments
@@ -48,7 +49,7 @@ module Hive
 
       module_function
 
-      def parse(bytes, expected: nil, snapshot_bytes: nil)
+      def parse(bytes, expected: nil, snapshot_bytes: nil, standing_declines: [], kind: nil)
         raw = bytes.to_s
         raise InvalidRecord, "plan review result exceeds the size limit" if raw.bytesize > MAX_BYTES
         raise InvalidRecord, "plan review result is not valid UTF-8" unless raw.dup.force_encoding(Encoding::UTF_8).valid_encoding?
@@ -69,11 +70,10 @@ module Hive
         validate_identity!(data)
         validate_expected!(data, expected) if expected
 
-        findings = Array(data["findings"]).map { |entry| Finding.build(entry) }
-        validate_finding_anchors!(findings, snapshot_bytes) if snapshot_bytes
+        findings = reconcile_findings(data["findings"], standing_declines, snapshot_bytes)
         coverage = validate_coverage!(data["coverage"])
         lenses = validate_names!(data["selected_lenses"], "selected_lenses")
-        residual = validate_residual_evidence!(data["residual_evidence"])
+        residual = validate_residual_evidence!(data["residual_evidence"], standing_declines:, kind:)
         unless data.fetch("decision_assessments", []).is_a?(Array)
           raise InvalidRecord, "decision_assessments must be an Array"
         end
@@ -117,27 +117,65 @@ module Hive
         end
       end
 
-      def validate_finding_anchors!(findings, snapshot_bytes)
+      def reconcile_findings(rows, declines, snapshot_bytes)
+        raise InvalidRecord, "plan review findings must be an Array" unless rows.is_a?(Array)
+
+        prior = declines.to_h { |decline| [ decline.fetch("fingerprint"), decline ] }
+        lines = snapshot_lines(snapshot_bytes) if snapshot_bytes
+        rows.filter_map do |row|
+          data = row.is_a?(Finding) ? row.to_h : row
+          unless data.is_a?(Hash) && data["lifecycle"] == "open" && (data.keys & CONTROLLER_FINDING_KEYS).empty?
+            raise InvalidRecord, "new findings must be open and cannot include decision or disposition progress"
+          end
+          finding = Finding.build(data)
+          anchor = anchored_text!(finding["evidence"], lines) if lines
+          relation = finding["decline_relation"]
+          if relation.nil?
+            raise InvalidRecord, "a decline_relation is required on every new finding" unless prior.empty?
+            next finding
+          end
+          if relation == "unrelated"
+            next prior.key?(finding.fingerprint) ? nil : finding
+          end
+          decline = prior[relation.fetch("finding_fingerprint")]
+          raise InvalidRecord, "decline_relation must reference a supplied decline" unless decline
+
+          delta = relation["evidence_delta"]
+          next if delta.to_s.strip.empty?
+          if prior.key?(finding.fingerprint)
+            raise InvalidRecord, "new evidence collides with a declined fingerprint; supply its distinct primary anchor"
+          end
+          unless anchor&.include?(delta)
+            raise InvalidRecord, "evidence_delta must quote the finding's primary candidate anchor"
+          end
+          baseline = decline.dig("baseline", "text")
+          raise InvalidRecord, "decline evidence requires its original snapshot" unless baseline
+
+          previous = anchored_text!(decline.fetch("evidence"), snapshot_lines(baseline))
+          finding unless previous.include?(delta)
+        end
+      end
+
+      def snapshot_lines(snapshot_bytes)
         text = snapshot_bytes.to_s.dup.force_encoding(Encoding::UTF_8)
         raise InvalidRecord, "plan review snapshot is not valid UTF-8" unless text.valid_encoding?
 
-        lines = text.lines(chomp: true)
-        findings.each do |finding|
-          evidence = finding["evidence"]
-          unless evidence.fetch("path") == "plan.md"
-            raise InvalidRecord, "finding evidence path must reference the immutable plan snapshot"
-          end
-          start_line = evidence.fetch("start_line")
-          end_line = evidence.fetch("end_line")
-          anchored = lines[(start_line - 1)..(end_line - 1)]
-          if anchored.nil? || anchored.length != end_line - start_line + 1
-            raise InvalidRecord, "finding evidence line range is outside the immutable plan snapshot"
-          end
-          digest = Digest::SHA256.hexdigest(anchored.join("\n").b)
-          unless digest == evidence.fetch("anchor_digest")
-            raise InvalidRecord, "finding evidence anchor does not match the immutable plan snapshot"
-          end
+        text.lines(chomp: true)
+      end
+
+      def anchored_text!(evidence, lines)
+        unless evidence.fetch("path") == "plan.md"
+          raise InvalidRecord, "finding evidence path must reference the immutable plan snapshot"
         end
+        first = evidence.fetch("start_line")
+        last = evidence.fetch("end_line")
+        raise InvalidRecord, "finding evidence line range is outside the immutable plan snapshot" if last > lines.length
+
+        text = lines[(first - 1)..(last - 1)].join("\n")
+        unless Digest::SHA256.hexdigest(text.b) == evidence.fetch("anchor_digest")
+          raise InvalidRecord, "finding evidence anchor does not match the immutable plan snapshot"
+        end
+        text
       end
 
       def validate_coverage!(value)
@@ -185,7 +223,7 @@ module Hive
         value.uniq
       end
 
-      def validate_residual_evidence!(value)
+      def validate_residual_evidence!(value, standing_declines: [], kind: nil)
         raise InvalidRecord, "residual_evidence must be an Array" unless value.is_a?(Array)
 
         seen = Set.new
@@ -193,7 +231,9 @@ module Hive
           unless entry.is_a?(Hash) &&
                  entry.keys.sort == %w[evidence finding_fingerprint status] &&
                  entry["finding_fingerprint"].to_s.match?(Record::FINDING_ID) &&
-                 entry["status"] == "verified" &&
+                 (entry["status"] == "verified" ||
+                  entry["status"] == "not_followed" && kind == "verification" &&
+                  standing_declines.any? { |row| row["fingerprint"] == entry["finding_fingerprint"] }) &&
                  entry["evidence"].is_a?(String) && !entry["evidence"].strip.empty?
             raise InvalidRecord, "invalid plan review residual evidence entry"
           end

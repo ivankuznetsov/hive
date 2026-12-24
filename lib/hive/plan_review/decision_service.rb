@@ -164,6 +164,11 @@ module Hive
         updated = apply_to_record(current, decision)
         ref = @store.decision_reference(**receipt_args)
         updated["artifacts"]["decision_#{decision.decision_id}"] = ref
+        if decision.action == "decline_finding"
+          artifacts = updated.fetch("artifacts")
+          baseline = artifacts["candidate_plan"] || artifacts["primary_input"]
+          artifacts["decline_baseline_#{decision.decision_id}"] = baseline if baseline
+        end
         updated["decisions"] << decision.to_h
         updated["version"] = current.version + 1
         updated["updated_at"] = timestamp

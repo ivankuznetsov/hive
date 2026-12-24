@@ -33,6 +33,7 @@ class PlanReviewProjectionTest < Minitest::Test
 
     assert_equal 1, summary.dig("finding_counts", "open_gated")
     assert_equal 0, summary.dig("finding_counts", "open_manual")
+    assert_equal 0, summary.dig("finding_counts", "declined"), "older projections carry no decline data"
     assert_equal 1, summary.dig("coverage_counts", "completed")
     assert_equal 1, summary.dig("coverage_counts", "failed")
     assert_equal "none", summary.fetch("blocker_owner")
@@ -42,6 +43,33 @@ class PlanReviewProjectionTest < Minitest::Test
       Hive::PlanReview::Record.new(data)
     ).observation_digest, summary.fetch("observation_digest")
     assert_equal "unknown", summary.dig("freshness", "status")
+  end
+
+  def test_counts_declined_separately_from_approved_waived_and_resolved
+    gate = finding("gated_auto", "open")
+    data = record.to_h
+    decision = Hive::PlanReview::Decision.new(
+      data.slice("review_id", "task_generation", "policy_fingerprint").merge(
+        "schema" => "hive-plan-review-decision", "schema_version" => 1,
+        "target_fingerprint" => gate.fetch("fingerprint"), "action" => "decline_finding",
+        "reason" => "Keep the reader online.", "value" => {}, "expected_artifact_digest" => "e" * 64,
+        "origin" => "cli", "operator" => "operator", "decided_at" => data.fetch("updated_at")
+      )
+    )
+    id = decision.decision_id
+    data.merge!(
+      "state" => "revising", "outcome" => nil, "execution_allowed" => false,
+      "findings" => [ gate.merge("lifecycle" => "declined", "decision_id" => id),
+                      finding("safe_auto", "approved"), finding("fyi", "waived"), finding("manual", "resolved") ],
+      "decisions" => [ decision.to_h ],
+      "artifacts" => { "decision_#{id}" => {
+        "path" => "reviews/#{record.review_id}/decisions/#{gate.fetch('fingerprint')}/#{id}.json",
+        "sha256" => "f" * 64, "bytes" => 1
+      } }
+    )
+    counts = Hive::PlanReview::Projection.new(data).summary.fetch("finding_counts")
+    assert_equal [ 4, 1, 1, 1, 1, 0, 0, 0 ], counts.values_at("total", "declined", "approved", "waived",
+      "resolved", "verified", "open_gated", "open_manual")
   end
 
   def test_empty_summary_has_the_complete_status_shape
@@ -54,6 +82,9 @@ class PlanReviewProjectionTest < Minitest::Test
     assert_nil summary.fetch("observation_digest")
     assert_equal 0, summary.dig("coverage_counts", "completed")
     assert_equal 0, summary.dig("finding_counts", "open_manual")
+    assert_equal 0, summary.dig("finding_counts", "declined")
+    stale = Hive::PlanReview::Projection.empty_summary(state: "blocked", freshness_status: "stale")
+    assert_equal 0, stale.dig("finding_counts", "declined")
     assert_equal "not_initialized", summary.dig("freshness", "status")
     refute summary.fetch("execution_allowed")
   end

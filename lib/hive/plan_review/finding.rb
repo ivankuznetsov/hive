@@ -1,5 +1,6 @@
 require "digest"
 require "json"
+require "time"
 require "hive/plan_review"
 require "hive/plan_review/identity"
 
@@ -7,12 +8,12 @@ module Hive
   module PlanReview
     class Finding
       CLASSIFICATIONS = %w[safe_auto gated_auto manual fyi].freeze
-      LIFECYCLES = %w[open approved answered incorporated verified resolved waived].freeze
+      LIFECYCLES = %w[open approved answered declined incorporated verified resolved waived].freeze
       RESOLVED_LIFECYCLES = %w[verified resolved waived].freeze
       RISKS = %w[low medium high critical].freeze
       KEYS = %w[
         fingerprint source classification risk title description evidence lifecycle display_order
-        decision_id answer incorporated_at verified_at
+        decision_id answer incorporated_at verified_at verified_candidate_digest decline_relation
       ].freeze
       EVIDENCE_KEYS = %w[path start_line end_line anchor_digest excerpt].freeze
 
@@ -38,7 +39,9 @@ module Hive
       def fingerprint = data.fetch("fingerprint")
       def classification = data.fetch("classification")
       def lifecycle = data.fetch("lifecycle")
-      def resolved? = RESOLVED_LIFECYCLES.include?(lifecycle)
+      def declined? = lifecycle == "declined"
+      def resolved? = RESOLVED_LIFECYCLES.include?(lifecycle) || (declined? && !self["verified_at"].nil?)
+      def verified_on?(digest) = !self["verified_at"].nil? && self["verified_candidate_digest"] == digest
       # A decision blocker is narrower than an unresolved finding: approved,
       # answered, and incorporated findings still need revision/verification,
       # but no longer await operator authority.
@@ -88,7 +91,40 @@ module Hive
         unless data["display_order"].is_a?(Integer) && data["display_order"].positive?
           raise InvalidRecord, "finding display_order must be a positive integer"
         end
+        validate_disposition!
         validate_evidence!
+        validate_decline_relation! if data.key?("decline_relation")
+      end
+
+      def validate_decline_relation!
+        relation = data["decline_relation"]
+        return if relation == "unrelated"
+        unless relation.is_a?(Hash) && (relation.keys - %w[finding_fingerprint evidence_delta]).empty? &&
+               relation["finding_fingerprint"].to_s.match?(/\Aprf-[0-9a-f]{64}\z/) &&
+               (!relation.key?("evidence_delta") || relation["evidence_delta"].is_a?(String))
+          raise InvalidRecord, "invalid decline_relation: supply unrelated or a declined fingerprint with optional evidence_delta"
+        end
+      end
+
+      def validate_disposition!
+        if !declined?
+          raise InvalidRecord, "only a decline carries an attested digest" if data.key?("verified_candidate_digest")
+          return
+        end
+        unless classification == "gated_auto" && self["decision_id"].to_s.match?(/\Aprd-[0-9a-f]{64}\z/)
+          raise InvalidRecord, "a declined gated finding requires a decision id"
+        end
+        %w[incorporated_at verified_at].each do |key|
+          Time.iso8601(data[key]) if data.key?(key)
+        rescue ArgumentError, TypeError
+          raise InvalidRecord, "decline #{key} must be ISO-8601"
+        end
+        return unless data.key?("verified_at") || data.key?("verified_candidate_digest")
+
+        unless self["incorporated_at"] && self["verified_at"] &&
+               self["verified_candidate_digest"].is_a?(String) && self["verified_candidate_digest"].match?(/\A[0-9a-f]{64}\z/)
+          raise InvalidRecord, "decline attestation requires incorporation, verification time and a candidate digest"
+        end
       end
 
       def validate_evidence!

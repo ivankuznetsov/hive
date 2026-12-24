@@ -103,6 +103,94 @@ class PlanReviewPlannerRevisionTest < Minitest::Test
     end
   end
 
+  def test_decline_report_precedes_complete_candidate_and_remains_bound_to_a_supplied_alternative
+    with_tmp_git_repo do |root|
+      task = Task.new(folder: root, project_root: root)
+      fingerprint = "prf-#{'9' * 64}"
+      decision = { "action" => "decline_finding", "reason" => "Keep the reader available.",
+                   "value" => { "alternative" => "Close all readers." } }
+      decline = { "fingerprint" => fingerprint, "receipt" => { "path" => "decisions/original.json" },
+                  "decision" => decision }
+      requirement = "Readers must remain online."
+      report = { "finding_fingerprint" => fingerprint, "requirement" => requirement,
+                 "explanation" => "Closing a reader interrupts its session." }
+      read_back = nil
+      run = lambda do |report_bytes, declines|
+        runner = lambda do |prompt:, conflict_path:, output_path:, **|
+          read_back = prompt
+          File.write(output_path, "# Candidate\n<!-- COMPLETE -->\n")
+          File.write(conflict_path, report_bytes)
+          { "status" => "success" }
+        end
+        Hive::PlanReview::PlannerRevision.new(task:, cfg: {}, runner:).call(
+          review_id: "pr-#{'3' * 64}", plan_bytes: "# Plan\n#{requirement}\n",
+          findings: [], standing_declines: declines, planner_identity:, timeout_sec: 60
+        )
+      end
+
+      conflict = run.call(JSON.generate(report), [ decline ])
+      assert_equal "decline_alternative_conflict", conflict.outcome
+      assert_nil conflict.candidate_bytes
+      assert_equal report, conflict.to_h.fetch("conflict")
+      assert_includes read_back, "Keep the reader available."
+      assert_includes read_back, "Close all readers."
+      assert_includes read_back, "decisions/original.json"
+      assert_includes read_back, "preserve the existing approach"
+      assert_includes read_back, "trivially compatible clarification"
+
+      [ "{}", "{", "x" * 20_000,
+        JSON.generate(report.merge("requirement" => "Invented requirement.")),
+        JSON.generate(report.merge("finding_fingerprint" => "prf-#{'8' * 64}")),
+        JSON.generate(report.merge("explanation" => " ")) ].each do |invalid|
+        result = run.call(invalid, [ decline ])
+        assert_equal "terminal_failure", result.outcome
+        assert_nil result.candidate_bytes
+      end
+      no_alternative = decline.merge("decision" => decision.merge("value" => {}))
+      assert_equal "terminal_failure", run.call(JSON.generate(report), [ no_alternative ]).outcome
+      assert run.call("", [ no_alternative ]).success?
+    end
+  end
+
+  def test_production_conflict_output_requires_clean_custody_even_with_a_complete_candidate
+    with_tmp_git_repo do |root|
+      meta = File.join(root, "meta.yml")
+      File.write(meta, "id: demo\n")
+      task = RunnerTask.new(folder: root, meta_yml_path: meta)
+      runner = Hive::PlanReview::PlannerRevision::HiveRunner.new(task:, cfg: Hive::Config::DEFAULTS)
+      workspace = File.join(root, "workspace")
+      FileUtils.mkdir_p(workspace)
+      File.write(File.join(workspace, "input-plan.md"), "# Plan\n")
+      output_path = File.join(workspace, "candidate-output.md")
+      conflict_path = File.join(workspace, "conflict.json")
+      make_report = lambda do |_task, agent_custody:, **|
+        agent_custody.call do
+          File.write(output_path, "# Candidate without terminal marker\n")
+          File.write(conflict_path, JSON.generate("finding_fingerprint" => "example"))
+          { status: :timeout, timed_out: true, usage: { model: "served-model" } }
+        end
+      end
+      with_replaced_singleton_method(Hive::Stages::Base, :spawn_agent, make_report) do
+        result = runner.call(prompt: "revise", workspace:, output_path:, conflict_path:, planner_identity:, timeout_sec: 10)
+        assert_equal "success", result.fetch("status"), "accepted report must reach semantic validation after timeout"
+        assert_equal "served-model", result.dig("actual_route", "model")
+      end
+      File.unlink(conflict_path)
+      substitute = lambda do |_task, agent_custody:, **|
+        agent_custody.call do
+          File.write(output_path, "# Candidate\n<!-- COMPLETE -->\n")
+          File.symlink(meta, conflict_path)
+          { status: :ok }
+        end
+      end
+      with_replaced_singleton_method(Hive::Stages::Base, :spawn_agent, substitute) do
+        result = runner.call(prompt: "revise", workspace:, output_path:, conflict_path:, planner_identity:, timeout_sec: 10)
+        assert_equal "terminal_failure", result.fetch("status")
+        assert_includes result.fetch("diagnostic"), "symlink"
+      end
+    end
+  end
+
   def test_rejects_candidate_before_allocating_more_than_the_byte_limit
     Dir.mktmpdir("hive-plan-revision") do |root|
       initialize_repository(root)

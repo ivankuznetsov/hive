@@ -276,6 +276,29 @@ class SchemaFilesTest < Minitest::Test
                  success.dig("properties", "action", "enum").sort
   end
 
+  def test_plan_review_status_schemas_count_declines_and_accept_a_terminal_planner_conflict
+    fingerprint = "prf-#{'c' * 64}"
+    empty = Hive::PlanReview::Projection.empty_summary(state: "uninitialized", freshness_status: "not_initialized")
+    route = {
+      "role" => "planner_revision", "outcome" => "decline_alternative_conflict",
+      "independence_verified" => false, "requested" => {}, "actual" => {},
+      "planner_revision_contract_version" => 3
+    }
+    blocked = empty.merge("state" => "blocked", "outcome" => "blocked", "routes" => [ route ],
+      "blocker_owner" => "operator", "blockers" => [ { "owner" => "operator", "reason" => route.fetch("outcome"),
+        "finding_fingerprint" => fingerprint, "diagnostic" => "Readers must stay online." } ],
+      "finding_counts" => empty.fetch("finding_counts").merge("declined" => 1, "total" => 1))
+    %w[hive-status hive-operational-status].each do |name|
+      doc = JSON.parse(File.read(Hive::Schemas.schema_path(name)))
+      schema = JSONSchemer.schema(doc.slice("$schema", "$defs").merge("$ref" => "#/$defs/PlanReviewSummary"))
+      assert_empty schema.validate(empty).to_a
+      assert_empty schema.validate(blocked).to_a
+      refute schema.valid?(blocked.merge("routes" => [ route.merge("role" => "verification") ]))
+      refute schema.valid?(blocked.merge("finding_counts" => blocked.fetch("finding_counts").except("declined")))
+      refute schema.valid?(blocked.merge("finding_counts" => blocked.fetch("finding_counts").merge("declined" => -1)))
+    end
+  end
+
   def test_provider_routing_exclusion_reason_vocabularies_do_not_drift
     expected = Hive::ProviderRouting::EXCLUSION_REASONS.sort
     %w[

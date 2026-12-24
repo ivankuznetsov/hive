@@ -5,6 +5,7 @@ require "hive/plan_review/identity"
 require "hive/plan_review/projection"
 require "hive/plan_review/transition_guard"
 require "hive/task_resolver"
+require "hive/terminal_text"
 
 module Hive
   module Commands
@@ -76,8 +77,9 @@ module Hive
           "task_generation" => summary["task_generation"].to_s,
           "current_task_generation" => Hive::PlanReview::Identity.task_generation(task),
           "freshness" => freshness,
-          "next_action" => freshness["status"] == "stale" ? "restart" : nil,
+          "next_action" => freshness["status"] == "stale" && !Hive::PlanReview::DeclineRecovery.conflict(summary) ? "restart" : nil,
           "blockers" => Array(projection.record["blockers"]),
+          "decisions" => projection.record["decisions"],
           "open_findings" => open.sort_by { |finding| finding["display_order"].to_i }
                                  .map { |finding| FINDING_KEYS.to_h { |key| [ key, finding[key] ] } }
         }
@@ -88,7 +90,7 @@ module Hive
         puts "  task_generation: #{payload['task_generation']}"
         puts "  policy_fingerprint: #{payload['policy_fingerprint']}"
         puts "  observation_digest: #{payload['observation_digest']}"
-        puts "  required_action: #{payload['required_action']}" if payload["required_action"]
+        puts "  required_action: #{Hive::TerminalText.escape(payload['required_action'])}" if payload["required_action"]
         freshness = payload["freshness"]
         unless freshness["status"] == "current"
           puts "  freshness: #{freshness['status']} (#{freshness['reason']}); decisions need a linked review first"
@@ -101,7 +103,15 @@ module Hive
         payload["blockers"].each do |blocker|
           next unless blocker.is_a?(Hash) && blocker["diagnostic"]
 
-          puts "  blocker: #{blocker['reason']}: #{blocker['diagnostic']}"
+          puts Hive::TerminalText.escape("  blocker: #{blocker['reason']}: #{blocker['diagnostic']}")
+        end
+        payload["decisions"].each do |decision|
+          next unless decision["action"] == "decline_finding"
+
+          puts "  declined #{decision['target_fingerprint']} (#{decision['decision_id']})"
+          puts "    reason: #{Hive::TerminalText.escape(decision['reason'])}"
+          alternative = decision.dig("value", "alternative")
+          puts "    alternative: #{Hive::TerminalText.escape(alternative)}" if alternative
         end
         payload["open_findings"].each do |finding|
           puts "  - #{finding['fingerprint']} [#{finding['classification']}, #{finding['risk']}] #{finding['title']}"

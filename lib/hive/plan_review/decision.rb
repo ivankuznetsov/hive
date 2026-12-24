@@ -9,11 +9,11 @@ module Hive
       SCHEMA = "hive-plan-review-decision".freeze
       SCHEMA_VERSION = 1
       ACTIONS = %w[
-        approve_finding answer_finding waive_coverage downgrade_level
+        approve_finding answer_finding decline_finding waive_coverage downgrade_level
         raise_level retry request_review restart
       ].freeze
       AUTHORITY_ACTIONS = %w[
-        approve_finding answer_finding waive_coverage downgrade_level
+        approve_finding answer_finding decline_finding waive_coverage downgrade_level
       ].freeze
       ORIGINS = %w[cli web operator policy daemon].freeze
       POLICY_RECEIPT_KEYS = %w[
@@ -35,7 +35,7 @@ module Hive
           review_id: @data.fetch("review_id"),
           target_fingerprint: @data.fetch("target_fingerprint"),
           action: @data.fetch("action"),
-          value: @data.fetch("value")
+          value: @data.fetch("value"), reason: @data["reason"]
         )
         supplied = @data["decision_id"]
         if supplied && supplied != expected
@@ -86,10 +86,22 @@ module Hive
           raise InvalidAction, "plan review decision operator must be non-empty"
         end
         raise InvalidAction, "plan review decision value must be a mapping" unless data["value"].is_a?(Hash)
+        validate_decline! if action == "decline_finding"
         validate_policy_receipt!
         Time.iso8601(data.fetch("decided_at"))
       rescue ArgumentError, TypeError
         raise InvalidAction, "plan review decision decided_at must be ISO-8601"
+      end
+
+      def validate_decline!
+        unless %w[cli web operator].include?(data["origin"])
+          raise UnauthorizedAction, "declining a finding requires operator authority"
+        end
+        raise InvalidAction, "a decline requires a reason" if data["reason"].to_s.strip.empty?
+        return if value.empty?
+        unless value.keys == [ "alternative" ] && value["alternative"].is_a?(String) && !value["alternative"].strip.empty?
+          raise InvalidAction, "a decline value may contain only a nonblank text alternative"
+        end
       end
 
       def validate_policy_receipt!

@@ -2,6 +2,7 @@ require "json"
 require "time"
 require "hive/plan_review"
 require "hive/plan_review/decision"
+require "hive/plan_review/decline_recovery"
 require "hive/plan_review/finding"
 require "hive/plan_review/identity"
 
@@ -62,6 +63,8 @@ module Hive
       def state = self["state"]
       def outcome = self["outcome"]
       def required_action = self["required_action"]
+      def decline_conflict = DeclineRecovery.conflict(self)
+
       def execution_allowed? = self["execution_allowed"] == true
 
       private
@@ -119,8 +122,8 @@ module Hive
         if self["degradation_reason"] && !DEGRADATION_REASONS.include?(self["degradation_reason"])
           raise InvalidRecord, "unknown plan review degradation reason #{self['degradation_reason'].inspect}"
         end
-        validate_arrays!
         validate_artifacts!
+        validate_arrays!
         validate_optional_projection_fields!
         parse_time!(self["updated_at"], "updated_at")
 
@@ -142,12 +145,33 @@ module Hive
           raise InvalidRecord, "current attempt must belong to attempt_ids"
         end
         self["coverage"].each { |entry| validate_coverage!(entry) }
-        self["findings"].each { |entry| Finding.new(entry) }
-        self["decisions"].each do |entry|
+        findings = self["findings"].map { |entry| Finding.new(entry) }
+        decisions = self["decisions"].map do |entry|
           Decision.new(entry)
-        rescue InvalidAction => e
+        rescue InvalidAction, UnauthorizedAction => e
           raise InvalidRecord, "invalid plan review decision: #{e.message}"
         end
+        validate_declines!(findings, decisions)
+      end
+
+      def validate_declines!(findings, decisions)
+        receipts = decisions.select { |decision| decision.action == "decline_finding" }
+                            .to_h { |decision| [ decision.decision_id, decision ] }
+        findings.select(&:declined?).each do |finding|
+          id = finding["decision_id"]
+          decision = receipts.delete(id)
+          unless decision && decision.target_fingerprint == finding.fingerprint
+            raise InvalidRecord, "declined finding must link to its operator decision"
+          end
+          path = "reviews/#{decision['review_id']}/decisions/#{finding.fingerprint}/#{id}.json"
+          unless self["artifacts"].dig("decision_#{id}", "path") == path
+            raise InvalidRecord, "declined finding must reference its original receipt"
+          end
+          if (execution_allowed? || finding["verified_at"]) && !finding.verified_on?(self["candidate_plan_digest"])
+            raise InvalidRecord, "decline attestation must match the current candidate"
+          end
+        end
+        raise InvalidRecord, "decline decision requires its declined finding" unless receipts.empty?
       end
 
       def validate_coverage!(entry)

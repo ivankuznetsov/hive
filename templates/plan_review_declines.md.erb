@@ -1,0 +1,35 @@
+
+Standing operator declines
+
+<user_supplied_<%= nonce %> content_type="plan_review_declines_json">
+<%= standing_declines_json %>
+</user_supplied_<%= nonce %>>
+
+Each row identifies the original finding, its immutable decision and receipt,
+and the redacted plan snapshot from before revision. The decision remains
+declined. Reconsidering the recommendation, changing its title, changing
+reviewer or classification, or moving the same passage is a repeat.
+
+Every emitted finding requires a `decline_relation` field. Use the string
+`"unrelated"` for a defect independent of every supplied choice. For a
+repeat use `{"finding_fingerprint":"<declined fingerprint>"}`. For a new
+defect concerning that choice add a string `evidence_delta` to that object.
+Quote concrete new evidence verbatim from the finding's own primary anchor
+in the current plan. Cite the prior decline separately in the relation.
+Explain the consequence in the finding description. Preserve the actual
+source, risk and classification. Do not submit decision IDs, answers,
+incorporation timestamps, verification timestamps or attested digests on
+new findings.
+<% if verification -%>
+
+Verify each supplied decline against this candidate and its original full
+plan, including choices attested in a previous round. Confirm the candidate
+records the decision, reason and supplied alternative. Verify that it implements
+the alternative, or preserves the previous approach throughout the plan when
+the operator supplied only a reason. A decision note alone is insufficient.
+Use `residual_evidence` with the supplied fingerprint, status `verified` and
+specific evidence about both the note and the approach. For a missing note,
+changed alternative or unauthorized remedy, give status `not_followed` and
+identify the concrete discrepancy. This verdict requests correction under the
+existing decision. Do not emit the original recommendation as a fresh finding.
+<% end -%>

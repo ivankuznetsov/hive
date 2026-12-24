@@ -23,7 +23,7 @@ Incorporate every accepted safe change, approved gated change, and answered
 gated or manual finding in one coherent pass. A finding with an operator
 `answer` follows that answer exactly, even where it declines the reviewer's
 recommended change. Preserve the plan's product contract and
-executable structure. Write only the required output path. Do not edit plan.md,
+executable structure. Write only the named revision outputs. Do not edit plan.md,
 task metadata, markers, current.json, prior attempts, or project source. This
 revision may proceed while unrelated choices await the operator. Preserve
 those choices as explicitly unresolved; do not select defaults or implement
@@ -31,6 +31,27 @@ unapproved changes to make the candidate look complete. The COMPLETE marker
 below means this revision pass is complete, never execution authorization.
 End the candidate with exactly one terminal `<!-- COMPLETE -->` line and emit
 no authority or approval decisions.
+
+<% if conflict_path -%>
+The following immutable operator declines apply on every revision. Record
+each decision and its reason in the plan, including the full alternative
+when supplied. For a reason-only decline, preserve the existing approach.
+Do not infer a remedy from the reason or apply the rejected recommendation.
+Follow a compatible alternative. You may make a trivially compatible clarification
+only if you record it in the plan. Keep all unrelated choices open.
+
+<user_supplied_<%= nonce %> content_type="standing_plan_declines_json">
+<%= standing_declines_json %>
+</user_supplied_<%= nonce %>>
+
+If a supplied alternative conflicts with an explicit plan requirement, stop.
+For that outcome write one JSON object to <%= conflict_path %> instead of
+finishing the candidate. Use exactly three text fields: "finding_fingerprint"
+from the standing decline, "requirement" quoted verbatim from the immutable
+input plan, and "explanation" describing why both cannot be satisfied.
+The report can contain at most <%= max_conflict_bytes %> bytes. Leave the
+choice for the operator. For a successful revision leave the seeded report empty.
+<% end -%>
 
 Unresolved choices to preserve (not accepted dispositions):
 <user_supplied_<%= nonce %> content_type="pending_plan_decisions_json">

@@ -8,6 +8,8 @@ require "optparse"
 require "rbconfig"
 require "securerandom"
 require "hive/web/capture_runtime"
+require "hive/betterleaks"
+require "hive/invoked_binary"
 require "hive/secret_patterns"
 require_relative "fixture"
 
@@ -100,7 +102,7 @@ class HiveVerification
         sleep 0.1
       end
     end
-    raise "verification task is absent from operational status" unless visible_task?
+    raise "verification tasks are absent from operational status" unless visible_tasks?
     { schema: "hive-verify-launch", schema_version: 1, surfaces: SURFACES, source_sha: entry.source_sha,
       base_url: "http://127.0.0.1:#{@port}", port: @port, instance_id: instance,
       writable_paths: @fixture.writable_paths, env: @fixture.environment }
@@ -130,8 +132,9 @@ class HiveVerification
           Process.getpgid(pid) == pid
       end
       check.call("deployment health") { healthy_endpoint?(sha, instance) }
-      check.call("operational task") { visible_task? }
+      check.call("operational tasks") { visible_tasks? }
       check.call("task page") { response("/tasks/#{Fixture::PROJECT}/#{Fixture::SLUG}").code == "200" }
+      check.call("plan review task page") { response("/tasks/#{Fixture::PROJECT}/#{PlanReviewFixture::SLUG}").code == "200" }
       document[:ok] = true
     rescue StandardError => error
       document[:checks] << { name: "verification fixture", ok: false, message: Hive::SecretPatterns.redact(error.message)[0, 512] }
@@ -173,7 +176,12 @@ class HiveVerification
     home = File.join(@control, "home")
     tools = File.join(@control, "tools")
     FileUtils.mkdir_p([ home, tools ], mode: 0o700)
-    { "git" => "/usr/bin/git", "ruby" => RbConfig.ruby, "ps" => "/bin/ps" }.each do |name, target|
+    allowed = { "git" => "/usr/bin/git", "ruby" => RbConfig.ruby, "ps" => "/bin/ps" }
+    scanner = Hive::Betterleaks.executable
+    scanner = Hive::InvokedBinary.which(scanner) unless File.absolute_path?(scanner)
+    allowed["betterleaks"] = scanner if scanner
+
+    allowed.each do |name, target|
       link = File.join(tools, name)
       File.symlink(target, link) unless File.exist?(link)
     end
@@ -186,14 +194,17 @@ class HiveVerification
     env
   end
 
-  def visible_task?
+  def visible_tasks?
     env = isolated_environment.merge("GEM_PATH" => Gem.path.join(File::PATH_SEPARATOR))
     out, err, status = Open3.capture3(env, RbConfig.ruby, File.join(@source, "bin/hive"), "status", "--operational",
                                       "--project", Fixture::PROJECT, "--json", unsetenv_others: true)
     raise "fixture status failed: #{err[0, 512]}" unless status.success?
-    JSON.parse(out).fetch("tasks").any? do |row|
-      row.dig("identity", "slug") == Fixture::SLUG && row.dig("position", "stage") == "2-brainstorm" &&
-        row.dig("position", "marker").to_s.downcase == "waiting"
+    tasks = JSON.parse(out).fetch("tasks")
+    { Fixture::SLUG => "2-brainstorm", PlanReviewFixture::SLUG => "3-plan" }.all? do |slug, stage|
+      tasks.any? do |row|
+        row.dig("identity", "slug") == slug && row.dig("position", "stage") == stage &&
+          row.dig("position", "marker").to_s.downcase == "waiting"
+      end
     end
   end
 

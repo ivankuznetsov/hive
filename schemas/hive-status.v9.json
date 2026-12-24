@@ -429,12 +429,13 @@
     "PlanReviewFindingCounts": {
       "type": "object", "additionalProperties": false,
       "required": [
-        "open", "approved", "answered", "incorporated", "verified", "resolved", "waived",
+        "open", "approved", "answered", "declined", "incorporated", "verified", "resolved", "waived",
         "total", "open_gated", "open_manual", "fyi"
       ],
       "properties": {
         "open": { "type": "integer", "minimum": 0 },
         "approved": { "type": "integer", "minimum": 0 },
+        "declined": { "type": "integer", "minimum": 0 },
         "answered": { "type": "integer", "minimum": 0 },
         "incorporated": { "type": "integer", "minimum": 0 },
         "verified": { "type": "integer", "minimum": 0 },
@@ -473,6 +474,8 @@
     "PlanReviewRoute": {
       "type": "object", "additionalProperties": false,
       "required": ["role", "requested", "actual", "independence_verified"],
+      "if": { "required": ["outcome"], "properties": { "outcome": { "const": "decline_alternative_conflict" } } },
+      "then": { "properties": { "role": { "const": "planner_revision" } } },
       "properties": {
         "role": { "type": "string" },
         "requested": { "$ref": "#/$defs/PlanReviewRouteIdentity" },
@@ -484,7 +487,7 @@
         "independence_reason": { "type": ["string", "null"] },
         "attempt_id": { "type": ["string", "null"], "pattern": "^pra-[0-9a-f]{64}$" },
         "outcome": {
-          "enum": ["success", "partial_coverage", "unsupported", "provider_limit", "timeout", "retryable_failure", "terminal_failure", null]
+          "enum": ["success", "partial_coverage", "unsupported", "provider_limit", "timeout", "retryable_failure", "terminal_failure", "decline_alternative_conflict", null]
         },
         "retry_at": { "type": ["string", "null"], "format": "date-time" },
         "recovery_reset": { "type": "boolean" },
@@ -497,6 +500,23 @@
         "residual_evidence_contract_recovery": { "type": "boolean" },
         "residual_evidence_contract_version": { "type": "integer", "minimum": 1 },
         "planner_revision_contract_version": { "type": "integer", "minimum": 1 },
+        "planner_revision_fallback": { "type": "boolean" },
+        "planner_authority": { "$ref": "#/$defs/PlanReviewRouteIdentity" },
+        "fallback_reason": { "type": "string" },
+        "triage_version": { "type": "integer", "minimum": 1 },
+        "triage_output_exhausted": { "type": "boolean" },
+        "triage_input_fingerprints": { "type": "array", "items": { "type": "string", "pattern": "^prf-[0-9a-f]{64}$" } },
+        "assessed_fingerprints": { "type": "array", "items": { "type": "string", "pattern": "^prf-[0-9a-f]{64}$" } },
+        "usage": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "input": { "type": "integer", "minimum": 0 }, "output": { "type": "integer", "minimum": 0 },
+            "cached": { "type": "integer", "minimum": 0 }, "reasoning": { "type": "integer", "minimum": 0 },
+            "cache_read": { "type": "integer", "minimum": 0 }, "cache_write": { "type": "integer", "minimum": 0 },
+            "input_includes_cache_read": { "type": "boolean" }, "input_includes_cache_write": { "type": "boolean" },
+            "output_includes_reasoning": { "type": "boolean" }
+          }
+        },
         "contract_upgrade_recovery": { "type": "boolean" },
         "transient_series_recovery": { "type": "boolean" },
         "transient_series": { "type": "integer", "minimum": 1 },

@@ -14,12 +14,12 @@ module Hive
         Request = Data.define(
           :plan_path, :plan_digest, :document_type, :level, :required_coverage,
           :policy_fingerprint, :planner_identity, :reviewer, :output_directory,
-          :timeout_sec, :attempt_id, :kind, :project_root, :verification_findings, :pending_findings
+          :timeout_sec, :attempt_id, :kind, :project_root, :verification_findings, :pending_findings, :standing_declines
         ) do
           def initialize(plan_path:, plan_digest:, document_type:, level:, required_coverage:,
                          policy_fingerprint:, planner_identity:, reviewer:, output_directory:,
                          timeout_sec:, attempt_id:, kind: "primary", project_root: nil,
-                         verification_findings: [], pending_findings: [])
+                         verification_findings: [], pending_findings: [], standing_declines: [])
             normalized_level = Hive::PlanReview.level!(level)
             normalized_kind = kind.to_s
             raise ArgumentError, "unknown plan review adapter kind #{kind.inspect}" unless KINDS.include?(normalized_kind)
@@ -46,6 +46,7 @@ module Hive
               kind: normalized_kind.freeze,
               project_root: project_root && File.expand_path(project_root),
               pending_findings: freeze_findings(pending_findings),
+              standing_declines: freeze_findings(standing_declines),
               verification_findings: freeze_findings(verification_findings)
             )
             freeze

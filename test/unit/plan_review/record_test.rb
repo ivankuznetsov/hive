@@ -65,6 +65,30 @@ class PlanReviewRecordTest < Minitest::Test
     assert_raises(FrozenError) { value["routes"].first["role"] = "verification" }
   end
 
+  def test_decline_links_original_authority_to_finding_and_attested_candidate
+    original = decline_projection
+    loaded = Hive::PlanReview::Record.new(JSON.parse(JSON.generate(original)))
+    assert loaded.execution_allowed?
+    assert_equal "declined", loaded["findings"].first["lifecycle"]
+    assert_empty JSONSchemer.schema(JSON.parse(File.read(Hive::Schemas.schema_path("hive-plan-review"))))
+                           .validate(loaded.to_h).to_a
+
+    [
+      ->(v) { v["findings"].clear },
+      ->(v) { v["decisions"].clear },
+      ->(v) { v["artifacts"].clear },
+      ->(v) { v["artifacts"].values.first["path"] = "other.json" },
+      ->(v) { v["findings"].first["decision_id"] = "prd-#{'d' * 64}" },
+      ->(v) { v["findings"].first["lifecycle"] = "approved" },
+      ->(v) { v["candidate_plan_digest"] = "0" * 64 },
+      ->(v) { v["findings"].first.delete("verified_at"); v["findings"].first.delete("verified_candidate_digest") }
+    ].each do |mutate|
+      invalid = loaded.to_h
+      mutate.call(invalid)
+      assert_raises(Hive::PlanReview::InvalidRecord) { Hive::PlanReview::Record.new(invalid) }
+    end
+  end
+
   def test_projection_rejects_wrong_identifier_prefixes_and_degradation_reason
     [
       projection.merge("review_id" => "pra-#{'a' * 64}"),
@@ -165,6 +189,34 @@ class PlanReviewRecordTest < Minitest::Test
   end
 
   private
+
+  def decline_projection
+    values = projection
+    finding = Hive::PlanReview::Finding.new(
+      "source" => "primary", "title" => "No sidecars", "description" => "Wait for sidecar absence",
+      "evidence" => { "path" => "plan.md", "start_line" => 1, "end_line" => 1, "anchor_digest" => "a" * 64 },
+      "lifecycle" => "open", "classification" => "gated_auto", "risk" => "high", "display_order" => 1
+    )
+    decision = Hive::PlanReview::Decision.new(
+      values.slice("review_id", "task_generation", "policy_fingerprint").merge(
+        "schema" => "hive-plan-review-decision", "schema_version" => 1, "expected_artifact_digest" => "e" * 64,
+        "target_fingerprint" => finding.fingerprint, "action" => "decline_finding", "reason" => "Keep readers online",
+        "value" => {}, "origin" => "cli", "operator" => "alice", "decided_at" => values["created_at"], "policy_receipt" => nil
+      )
+    )
+    id = decision.decision_id
+    values.merge(
+      "candidate_plan_digest" => "c" * 64,
+      "findings" => [ finding.to_h.merge("decision_id" => id, "lifecycle" => "declined",
+                                        "incorporated_at" => values["created_at"], "verified_at" => values["created_at"],
+                                        "verified_candidate_digest" => "c" * 64) ],
+      "decisions" => [ decision.to_h ],
+      "artifacts" => { "decision_#{id}" => {
+        "path" => "reviews/#{values['review_id']}/decisions/#{finding.fingerprint}/#{id}.json",
+        "sha256" => "d" * 64, "bytes" => 123
+      } }
+    )
+  end
 
   def coverage_entry(overrides = {})
     {

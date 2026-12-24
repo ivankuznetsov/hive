@@ -87,6 +87,7 @@ class PlanReviewCommandTest < Minitest::Test
   def test_human_success_output_reports_applied_review_and_required_action
     task = Struct.new(:slug, :folder).new("demo-task", "/tmp/demo-task")
     decision = Object.new
+    decision.define_singleton_method(:to_h) { { "action" => "approve_finding" } }
     {
       action: "approve_finding", decision_id: "prd-#{'d' * 64}",
       target_fingerprint: "prf-#{'f' * 64}"

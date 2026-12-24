@@ -3701,12 +3701,14 @@ class CommandsStatusTest < Minitest::Test
                  cmd.send(:error_kind_for, Hive::Error.new("generic"))
 
     assert_equal "", cmd.send(:operational_plan_review_token, nil)
-    assert_equal " · review deep/awaiting_decision coverage=2/3 open=3",
-                 cmd.send(:operational_plan_review_token, {
-                   "effective_level" => "deep", "state" => "awaiting_decision",
-                   "coverage_counts" => { "completed" => 2, "pending" => 1 },
-                   "finding_counts" => { "open_gated" => 1, "open_manual" => 2 }
-                 })
+    review = {
+      "effective_level" => "deep", "state" => "awaiting_decision",
+      "coverage_counts" => { "completed" => 2, "pending" => 1 },
+      "finding_counts" => { "open_gated" => 1, "open_manual" => 2, "declined" => 4 }
+    }
+    assert_equal " · review deep/awaiting_decision coverage=2/3 open=3 declined=4",
+                 cmd.send(:operational_plan_review_token, review)
+    assert_equal "review=deep/awaiting_decision cov=2/3 open=3 declined=4", cmd.send(:plan_review_status_token, review)
     # No effective level yet: fall back to the computed one, then to "pending".
     assert_equal " · review standard/unknown coverage=0/0 open=0",
                  cmd.send(:operational_plan_review_token, { "computed_level" => "standard" })

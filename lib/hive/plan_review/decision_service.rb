@@ -48,7 +48,8 @@ module Hive
         outcome = nil
         @commit_locker.call do
           @task_locker.call do
-            current = @store.current
+            current = @store.current_validated
+            raise InvalidAction, current.required_action if current.decline_conflict && %w[request_review restart].include?(action.to_s)
             if action.to_s == "restart"
               validate_restartable!(current)
             else
@@ -61,40 +62,33 @@ module Hive
               reason:, origin:, operator:
             )
             authorize!(decision, authorized:)
-            if (existing = current["decisions"].find do |entry|
-              entry["decision_id"] == decision.decision_id
-            end)
+            if (existing = current["decisions"].find { |row| row["decision_id"] == decision.decision_id })
+              # The original observation naturally predates our publication.
+              # Replay may ignore that digest, but never a different lineage.
+              validate_observation!(current, decision, check_digest: false)
               outcome = Result.new(
                 applied: false, decision: Decision.new(existing),
                 projection: Projection.new(current)
               ).freeze
               next
             end
-            conflicting = current["decisions"].find do |entry|
-              entry["target_fingerprint"] == decision.target_fingerprint &&
-                entry["decision_id"] != decision.decision_id
-            end
-            if conflicting
-              raise ConflictingDecision,
-                    "plan review target already has decision #{conflicting.fetch('decision_id')}"
-            end
+            raise InvalidAction, current.required_action if current.decline_conflict
+            conflicting = current["decisions"].find { |row| row["target_fingerprint"] == target }
+            raise ConflictingDecision, "plan review target already has decision #{conflicting.fetch('decision_id')}" if conflicting
+
             validate_observation!(current, decision)
-            updated = apply_to_record(current, decision)
-            reference = @store.write_decision!(
-              review_id: current.review_id,
-              target_fingerprint: decision.target_fingerprint,
-              decision_id: decision.decision_id,
-              data: decision.to_h
-            )
-            updated["artifacts"] = updated.fetch("artifacts").merge(
-              "decision_#{decision.decision_id}" => reference
-            )
-            updated["decisions"] = updated.fetch("decisions") + [ decision.to_h ]
-            updated["version"] = current.version + 1
-            updated["updated_at"] = timestamp
-            projection = @store.publish_current!(
-              Record.new(updated), expected_version: current.version
-            )
+            # Receipt publication can survive an interruption before current.json
+            # advances. Preserve the first operator, timestamp, and observation.
+            receipt = @store.decision_for_target(review_id: current.review_id, target_fingerprint: target)
+            if receipt
+              unless receipt.decision_id == decision.decision_id
+                raise ConflictingDecision, "plan review target already has decision #{receipt.decision_id}"
+              end
+              validate_observation!(current, receipt)
+              decision = receipt
+            end
+            projection = publish_decision!(current, decision, receipt_exists: !receipt.nil?)
+            decision = Decision.new(projection["decisions"].last)
             outcome = Result.new(
               applied: true, decision:, projection: Projection.new(projection)
             ).freeze
@@ -119,9 +113,10 @@ module Hive
         end
       end
 
-      def self.action_value(action, answer: nil, coverage: nil, level: nil)
+      def self.action_value(action, answer: nil, alternative: nil, coverage: nil, level: nil)
         case action.to_s.tr("-", "_")
         when "answer_finding" then { "answer" => answer }
+        when "decline_finding" then { "alternative" => alternative }
         when "waive_coverage" then { "coverage" => coverage }
         when "downgrade_level", "raise_level" then { "level" => level }
         else {}
@@ -161,9 +156,43 @@ module Hive
 
       private
 
+      def publish_decision!(current, decision, receipt_exists:)
+        receipt_args = {
+          review_id: current.review_id, target_fingerprint: decision.target_fingerprint,
+          decision_id: decision.decision_id, data: decision.to_h
+        }
+        updated = apply_to_record(current, decision)
+        ref = @store.decision_reference(**receipt_args)
+        updated["artifacts"]["decision_#{decision.decision_id}"] = ref
+        if decision.action == "decline_finding"
+          artifacts = updated.fetch("artifacts")
+          baseline = artifacts["candidate_plan"] || artifacts["primary_input"]
+          artifacts["decline_baseline_#{decision.decision_id}"] = baseline if baseline
+        end
+        updated["decisions"] << decision.to_h
+        updated["version"] = current.version + 1
+        updated["updated_at"] = timestamp
+        prepared = Record.new(updated)
+        @store.preflight_current!(prepared)
+        if decision.action == "raise_level"
+          self.class.send(
+            :write_raise_receipt!, task: @task, path: File.join(@store.root, "level.json"),
+            level: decision.value.fetch("level"), operator: decision["operator"], reason: decision["reason"], clock: @clock
+          )
+        end
+        @store.write_decision!(**receipt_args) unless receipt_exists
+        @store.publish_current!(prepared, expected_version: current.version)
+      end
+
       def build_decision(action:, review_id:, task_generation:, policy_fingerprint:,
                          expected_artifact_digest:, target_fingerprint:, value:,
                          reason:, origin:, operator:)
+        if action.to_s == "decline_finding"
+          unless reason.is_a?(String) && !reason.strip.empty?
+            raise InvalidAction, "decline_finding requires a nonblank text reason"
+          end
+          reason = reason.strip
+        end
         normalized_value = normalize_value(action, value)
         Decision.new(
           "schema" => Decision::SCHEMA, "schema_version" => Decision::SCHEMA_VERSION,
@@ -182,6 +211,14 @@ module Hive
         case action.to_s
         when "approve_finding", "retry", "request_review", "restart"
           {}
+        when "decline_finding"
+          alternative = value.is_a?(Hash) ? value.fetch("alternative") { value[:alternative] } : value
+          unless alternative.nil? || alternative.is_a?(String)
+            raise InvalidAction, "decline_finding alternative must be text"
+          end
+          return {} if alternative.to_s.strip.empty?
+
+          { "alternative" => Hive::SecretPatterns.redact(alternative.strip) }
         when "answer_finding"
           answer = value.is_a?(Hash) ? value["answer"] || value[:answer] : value
           raise InvalidAction, "answer_finding requires a non-empty answer" if answer.to_s.strip.empty?
@@ -231,14 +268,15 @@ module Hive
         end
       end
 
-      def validate_observation!(current, decision)
-        projection = Projection.new(current)
+      def validate_observation!(current, decision, check_digest: true)
         checks = {
           "review id" => [ current.review_id, decision["review_id"] ],
           "task generation" => [ current.task_generation.to_s, decision["task_generation"].to_s ],
-          "policy fingerprint" => [ current.policy_fingerprint, decision["policy_fingerprint"] ],
-          "artifact digest" => [ projection.observation_digest, decision["expected_artifact_digest"] ]
+          "policy fingerprint" => [ current.policy_fingerprint, decision["policy_fingerprint"] ]
         }
+        if check_digest
+          checks["artifact digest"] = [ Projection.new(current).observation_digest, decision["expected_artifact_digest"] ]
+        end
         mismatch = checks.find { |_label, values| values.first != values.last }
         return unless mismatch
 
@@ -259,14 +297,14 @@ module Hive
       def apply_to_record(current, decision)
         data = current.to_h
         case decision.action
-        when "approve_finding", "answer_finding"
+        when "approve_finding", "answer_finding", "decline_finding"
           data["findings"] = update_finding(current, decision)
         when "waive_coverage"
           data["coverage"] = waive_coverage(current, decision)
         when "downgrade_level"
           data["effective_level"] = downgraded_level(current, decision)
         when "raise_level"
-          raised_level(current, decision)
+          validate_raise!(current, decision)
         when "retry"
           validate_retry!(current, decision)
           data["routes"] = append_recovery_reset(current, latest_review_route(current))
@@ -289,12 +327,13 @@ module Hive
           next finding.to_h unless finding.fingerprint == decision.target_fingerprint
 
           found = true
-          if decision.action == "approve_finding"
+          if %w[approve_finding decline_finding].include?(decision.action)
             unless finding.classification == "gated_auto" && finding.blocking?
               raise ConflictingDecision, "finding is not an open gated finding"
             end
             finding.to_h.merge(
-              "lifecycle" => "approved", "decision_id" => decision.decision_id
+              "lifecycle" => decision.action == "decline_finding" ? "declined" : "approved",
+              "decision_id" => decision.decision_id
             )
           else
             # Decision triage gives every gated finding operator-facing
@@ -345,16 +384,11 @@ module Hive
         desired
       end
 
-      def raised_level(current, decision)
+      def validate_raise!(current, decision)
         desired = decision.value.fetch("level")
         unless LEVEL_RANK.fetch(desired) > LEVEL_RANK.fetch(current.effective_level)
           raise InvalidAction, "raise_level must increase the current effective level"
         end
-        path = File.join(@store.root, "level.json")
-        self.class.send(
-          :write_raise_receipt!, task: @task, path:, level: desired,
-          operator: decision["operator"], reason: decision["reason"], clock: @clock
-        )
       end
 
       def validate_retry!(current, decision)
@@ -419,6 +453,8 @@ module Hive
         return if freshness.fetch("status") == "current"
 
         if freshness.fetch("status") == "stale"
+          raise StaleDecision, current.required_action if current.decline_conflict
+
           raise StaleDecision,
                 "plan review is stale (#{freshness['reason']}); run `hive plan-review #{@task.slug} restart` " \
                 "with the identities from `show` to start a linked review for the current generation"

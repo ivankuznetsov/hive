@@ -8,7 +8,7 @@ module Tasks
         policy_fingerprint: params.require(:policy_fingerprint),
         expected_artifact_digest: params.require(:expected_artifact_digest),
         target_fingerprint: params[:target_fingerprint].presence,
-        answer: params[:answer], coverage: params[:coverage], level: params[:level],
+        answer: params[:answer], alternative: params[:alternative], coverage: params[:coverage], level: params[:level],
         reason: params[:reason], operator: operator_label, authorized: operator_access?
       )
       state = result.fetch(:projection).record.state.tr("_", " ")

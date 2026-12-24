@@ -186,9 +186,15 @@ class Task
             "task status and plan review evidence identify different observations"
     end
 
+    declines = current["decisions"].select { |row| row["action"] == "decline_finding" }.index_by { |row| row["decision_id"] }
+    findings = current["findings"].sort_by { |finding| finding["display_order"] }.map do |finding|
+      next finding unless finding["lifecycle"] == "declined"
+
+      finding.merge("decision" => declines.fetch(finding.fetch("decision_id")))
+    end
     details.merge(
       "coverage" => current["coverage"],
-      "findings" => current["findings"].sort_by { |finding| finding["display_order"] },
+      "findings" => findings,
       "artifacts" => safe_plan_review_artifacts(store, current["artifacts"])
     )
   rescue Hive::PlanReview::Error, JSON::ParserError, SystemCallError, IOError => error

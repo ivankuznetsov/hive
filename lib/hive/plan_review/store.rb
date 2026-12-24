@@ -87,20 +87,61 @@ module Hive
 
       def write_decision!(review_id:, target_fingerprint:, decision_id:, data:)
         ensure_review!(review_id)
-        safe_segment!(target_fingerprint, "decision target")
-        safe_segment!(decision_id, "decision id")
-        path = File.join(
-          review_root(review_id), "decisions", target_fingerprint, "#{decision_id}.json"
-        )
+        path = decision_path(review_id, target_fingerprint, decision_id)
+        if (prior = decision_for_target(review_id:, target_fingerprint:)) && prior.decision_id != decision_id
+          raise ConflictingDecision, "plan review target already has decision #{prior.decision_id}"
+        end
         write_immutable(path, canonical_json(sanitize(data)), json: true)
+      end
+
+      # The reference itself contributes to the serialized size of current.json.
+      def decision_reference(review_id:, target_fingerprint:, decision_id:, data:)
+        path = decision_path(review_id, target_fingerprint, decision_id)
+        bytes = canonical_json(sanitize(data))
+        check_json_size!(bytes)
+        reference_for(path, bytes)
+      end
+
+      # Called under the decision locks. A receipt can own the target even
+      # when a crash prevented publication of the projection that names it.
+      def decision_for_target(review_id:, target_fingerprint:)
+        directory = decision_directory(review_id, target_fingerprint)
+        return unless existing_directory?(directory)
+
+        receipts = Dir.each_child(directory).lazy.select { |name| name.end_with?(".json") }.first(2)
+        return if receipts.empty?
+        raise InvalidRecord, "multiple receipts for plan review target" unless receipts.one?
+
+        filename = receipts.first
+        path = File.join(directory, filename)
+        validate_regular_file!(path, "decision receipt")
+        bytes = File.binread(path, MAX_JSON_BYTES + 1)
+        check_json_size!(bytes)
+        data = JSON.parse(bytes)
+        raise InvalidRecord, "invalid plan review decision receipt" unless data.is_a?(Hash)
+
+        decision = Decision.new(data)
+        unless decision["review_id"] == review_id && decision.target_fingerprint == target_fingerprint &&
+               filename == "#{decision.decision_id}.json" && canonical_json(decision.to_h) == bytes
+          raise InvalidRecord, "plan review decision receipt does not match its target or identity"
+        end
+        decision
+      rescue InvalidAction, UnauthorizedAction, JSON::ParserError, SystemCallError, IOError
+        raise InvalidRecord, "invalid plan review decision receipt"
+      end
+
+      def preflight_current!(record)
+        sanitized = coerce_record(sanitize(coerce_record(record, kind: "projection").to_h), kind: "projection")
+        bytes = canonical_json(sanitized.to_h)
+        check_json_size!(bytes)
+        [ sanitized, bytes ]
       end
 
       def publish_current!(record, expected_version:)
         with_current_lock do
           observed = current(optional: true)
           verify_cas!(observed, expected_version)
-          sanitized = coerce_record(sanitize(coerce_record(record, kind: "projection").to_h),
-                                    kind: "projection")
+          sanitized, bytes = preflight_current!(record)
           next_version = observed ? observed.version + 1 : 1
           unless sanitized.version == next_version
             raise StaleObservation,
@@ -109,7 +150,7 @@ module Hive
           verify_lineage!(observed, sanitized)
           sanitized["artifacts"].each_value { |reference| validate_reference!(reference) }
 
-          Hive::AtomicFile.write(current_path, canonical_json(sanitized.to_h), mode: 0o600)
+          Hive::AtomicFile.write(current_path, bytes, mode: 0o600)
           File.chmod(0o600, current_path)
           Hive::AtomicFile.fsync_directory(root)
           sanitized
@@ -212,6 +253,30 @@ module Hive
         File.join(root, "reviews", review_id)
       end
 
+      def decision_directory(review_id, target)
+        safe_segment!(target, "decision target")
+        File.join(review_root(review_id), "decisions", target)
+      end
+
+      def decision_path(review_id, target, id)
+        safe_segment!(id, "decision id")
+        File.join(decision_directory(review_id, target), "#{id}.json")
+      end
+
+      def existing_directory?(directory)
+        Pathname.new(directory).ascend.take_while { |path| path.to_s != task_folder }.reverse_each do |path|
+          status = optional_lstat(path)
+          return false unless status
+
+          validate_directory_status!(path, status)
+        end
+        true
+      end
+
+      def check_json_size!(bytes)
+        raise InvalidRecord, "plan review JSON artifact exceeds the size limit" if bytes.bytesize > MAX_JSON_BYTES
+      end
+
       def ensure_review!(review_id)
         path = File.join(review_root(review_id), "manifest.json")
         validate_regular_file!(path, "review manifest")
@@ -222,9 +287,7 @@ module Hive
 
       def write_immutable(path, bytes, json:)
         bytes = bytes.to_s
-        if json && bytes.bytesize > MAX_JSON_BYTES
-          raise InvalidRecord, "plan review JSON artifact exceeds the size limit"
-        end
+        check_json_size!(bytes) if json
         ensure_directory!(File.dirname(path))
         if (status = optional_lstat(path))
           validate_regular_file!(path, "plan review artifact", status:)

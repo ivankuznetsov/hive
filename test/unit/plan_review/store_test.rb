@@ -284,6 +284,61 @@ class PlanReviewStoreTest < Minitest::Test
     end
   end
 
+  def test_receipt_reference_preflight_agrees_with_the_durable_receipt
+    with_store do |store|
+      manifest = manifest_record
+      store.create_review!(manifest)
+      decision = approval(manifest)
+      target = { review_id: manifest.review_id, target_fingerprint: decision.target_fingerprint }
+      args = target.merge(decision_id: decision.decision_id, data: decision.to_h)
+      assert_nil store.decision_for_target(**target)
+      reference = store.decision_reference(**args)
+      refute File.exist?(File.join(store.root, reference.fetch("path")))
+
+      assert_equal reference, store.write_decision!(**args)
+      assert_equal decision.to_h, store.decision_for_target(**target).to_h
+      directory = File.dirname(File.join(store.root, reference.fetch("path")))
+      assert_raises(Hive::PlanReview::ConflictingDecision) do
+        store.write_decision!(**args.merge(decision_id: "prd-#{'b' * 64}"))
+      end
+      assert_equal [ "#{decision.decision_id}.json" ], Dir.children(directory)
+      File.write(File.join(directory, "another.json"), "{}")
+      assert_raises(Hive::PlanReview::InvalidRecord) { store.decision_for_target(**target) }
+    end
+  end
+
+  def test_receipt_lookup_rejects_a_misdirected_record_and_symlinked_parent
+    with_store do |store, task_folder|
+      manifest = manifest_record
+      store.create_review!(manifest)
+      decision = approval(manifest)
+      target = { review_id: manifest.review_id, target_fingerprint: "another-target" }
+      reference = store.write_decision!(**target, decision_id: decision.decision_id, data: decision.to_h)
+      assert_raises(Hive::PlanReview::InvalidRecord) { store.decision_for_target(**target) }
+
+      directory = File.dirname(File.join(store.root, reference.fetch("path")))
+      moved = File.join(task_folder, "moved")
+      File.rename(directory, moved)
+      File.symlink(moved, directory)
+      assert_raises(Hive::PlanReview::InvalidRecord) { store.decision_for_target(**target) }
+    end
+  end
+
+  def test_preflight_and_publish_reject_an_oversized_projection_without_changing_current
+    with_store do |store|
+      manifest = manifest_record
+      store.create_review!(manifest)
+      current = store.publish_current!(projection_record(manifest), expected_version: nil)
+      before = File.binread(store.current_path)
+      huge = projection_record(manifest, version: 2, required_action: "x" * Hive::PlanReview::Store::MAX_JSON_BYTES)
+
+      assert_raises(Hive::PlanReview::InvalidRecord) { store.preflight_current!(huge) }
+      assert_raises(Hive::PlanReview::InvalidRecord) { store.publish_current!(huge, expected_version: 1) }
+      assert_equal before, File.binread(store.current_path)
+      assert_equal current.to_h, store.current.to_h
+    end
+  end
+
   def test_unsafe_segments_are_rejected_and_symbols_are_stringified
     with_store do |store|
       manifest = manifest_record
@@ -376,6 +431,17 @@ class PlanReviewStoreTest < Minitest::Test
   end
 
   private
+
+  def approval(manifest)
+    Hive::PlanReview::Decision.new(
+      "schema" => "hive-plan-review-decision", "schema_version" => 1,
+      "review_id" => manifest.review_id, "task_generation" => manifest.task_generation,
+      "policy_fingerprint" => manifest.policy_fingerprint, "expected_artifact_digest" => "d" * 64,
+      "target_fingerprint" => "prf-#{'e' * 64}", "action" => "approve_finding",
+      "value" => {}, "reason" => nil, "origin" => "operator", "operator" => "operator",
+      "decided_at" => manifest["created_at"]
+    )
+  end
 
   def with_store
     Dir.mktmpdir("hive-plan-review-store") do |task_folder|

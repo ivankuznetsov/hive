@@ -487,10 +487,9 @@ module Hive
         state = terminal_safe(review["state"] || "unknown")
         coverage = review.fetch("coverage_counts", {})
         findings = review.fetch("finding_counts", {})
-        open = findings.fetch("open_gated", 0).to_i + findings.fetch("open_manual", 0).to_i
         completed = coverage.fetch("completed", 0).to_i
         total = coverage.values.sum { |value| value.to_i }
-        " · review #{level}/#{state} coverage=#{completed}/#{total} open=#{open}"
+        " · review #{level}/#{state} coverage=#{completed}/#{total} #{Hive::StatusProjection.plan_review_finding_counts(findings)}"
       end
 
       def terminal_safe(value)
@@ -1400,8 +1399,8 @@ module Hive
         coverage = review.fetch("coverage_counts", {})
         findings = review.fetch("finding_counts", {})
         total = coverage.values.sum { |value| value.to_i }
-        open = findings.fetch("open_gated", 0).to_i + findings.fetch("open_manual", 0).to_i
-        "review=#{level}/#{review['state']} cov=#{coverage.fetch('completed', 0)}/#{total} open=#{open}"
+        "review=#{level}/#{review['state']} cov=#{coverage.fetch('completed', 0)}/#{total} " \
+          "#{Hive::StatusProjection.plan_review_finding_counts(findings)}"
       end
 
       def archive_rows(rows)

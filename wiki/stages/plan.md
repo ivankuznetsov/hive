@@ -3,7 +3,7 @@ title: 3-plan stage
 type: stage
 source: lib/hive/stages/plan.rb, lib/hive/plan_dependency_adoption.rb, templates/plan_prompt.md.erb
 created: 2026-04-25
-updated: 2026-12-05
+updated: 2026-12-24
 tags: [stage, plan, llm-wiki, ce-plan, critique, dependencies, verify]
 ---
 
@@ -152,8 +152,17 @@ atomically rewrites that current marker to `<!-- WAITING -->`; direct
 After clearance, daemon plan approval owns the guarded `WAITING` to `COMPLETE`
 transition immediately before develop dispatch. Use `hive plan-review-run
 TARGET` for non-authority progress and the freshness-bound `hive plan-review
-TARGET ACTION ...` surface for explicit approvals, answers, waivers, raises,
+TARGET ACTION ...` surface for explicit approvals, declines, answers, waivers, raises,
 retries, or downgrades.
+
+An operator can decline an open gated finding with a reason and optional
+alternative. Each later revision carries that decision. The verifier compares
+the revised candidate against the original plan before promotion. An
+incompatible alternative parks the review and identifies the conflicting
+requirement. Add `Replace DECISION_ID: replacement text` as inline feedback
+in `plan.md`, then run the linked-plan command shown under **Required action**.
+The stage stays WAITING until it receives that decision-specific replacement.
+See [[modules/plan_review]] for the command and receipt format.
 
 ## Marker → commit action mapping (`Stages::Plan.action_for`)
 

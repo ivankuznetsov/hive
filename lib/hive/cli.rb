@@ -1198,10 +1198,14 @@ module Hive
       are rejected without mutation. Each successful action returns the next
       observation digest.
 
-      Actions: show (read-only), approve-finding, answer-finding, waive-coverage,
+      Actions: show (read-only), approve-finding, decline-finding, answer-finding, waive-coverage,
       downgrade-level, raise-level, retry, request-review, restart. `restart`
       applies only to a stale review (its task generation, plan, or policy
       changed) and starts a linked review for the current generation.
+
+      For an open gated finding, use decline-finding --reason TEXT and
+      optionally --alternative TEXT. Without an alternative the planner
+      preserves the existing approach.
     DESC
     option :review_id, type: :string, desc: "current logical review id"
     option :task_generation, type: :string, desc: "current task/plan generation"
@@ -1211,10 +1215,11 @@ module Hive
     option :target_fingerprint, type: :string,
                                 desc: "exact finding or coverage fingerprint"
     option :answer, type: :string, desc: "answer for a manual finding, or the chosen alternative for a gated one"
+    option :alternative, type: :string, desc: "optional replacement approach for a declined gated finding"
     option :coverage, type: :string, desc: "named coverage item being waived"
     option :level, type: :string, enum: Hive::PlanReview::LEVELS,
                    desc: "new level for raise or audited downgrade"
-    option :reason, type: :string, desc: "required reason for waiver or downgrade"
+    option :reason, type: :string, desc: "required reason for decline, waiver, or downgrade"
     option :project, type: :string, desc: "scope slug lookup to one registered project"
     def plan_review(target, action)
       if action.to_s == "show"
@@ -1230,7 +1235,7 @@ module Hive
         task_generation: options[:task_generation],
         policy_fingerprint: options[:policy_fingerprint],
         expected_artifact_digest: options[:expected_artifact_digest],
-        target_fingerprint: options[:target_fingerprint], answer: options[:answer],
+        target_fingerprint: options[:target_fingerprint], answer: options[:answer], alternative: options[:alternative],
         coverage: options[:coverage], level: options[:level], reason: options[:reason],
         project: options[:project], json: options[:json]
       ).call

@@ -48,6 +48,16 @@ class PlanReviewIdentityTest < Minitest::Test
                  Hive::PlanReview::Identity.task_generation(other)
   end
 
+  def test_reason_is_part_of_semantic_identity_only_for_declines
+    identity = Hive::PlanReview::Identity
+    historical = { review_id: "pr-#{'a' * 64}", target_fingerprint: "test", action: "answer_finding", value: { "answer" => "yes" } }
+    expected = identity.stable_id("prd", historical)
+    assert_equal expected, identity.decision(**historical, reason: "additional detail")
+    decline = historical.merge(action: "decline_finding", value: {})
+    assert_equal identity.decision(**decline, reason: " keep "), identity.decision(**decline, reason: "keep")
+    refute_equal identity.decision(**decline, reason: "keep"), identity.decision(**decline, reason: "wait")
+  end
+
   MetaTask = Data.define(:slug, :meta_yml_path)
 
   def with_meta(content)

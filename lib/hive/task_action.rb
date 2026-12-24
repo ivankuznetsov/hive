@@ -753,6 +753,7 @@ module Hive
     def plan_review_action
       return nil if @config.dig("plan_review", "enabled") == false
       return nil unless plan_review
+      return ACTIONS.fetch(:plan_review_blocked) if Hive::PlanReview::DeclineRecovery.conflict(plan_review)
 
       freshness = plan_review.dig("freshness", "status")
       return ACTIONS.fetch(:plan_reviewing) if freshness == "stale"
@@ -972,7 +973,7 @@ module Hive
         task:, projection:, config: @config
       )
       summary = projection.summary.merge("freshness" => freshness)
-      return summary if freshness.fetch("status") == "current"
+      return summary if freshness.fetch("status") == "current" || Hive::PlanReview::DeclineRecovery.conflict(summary)
 
       summary.merge(
         "blocker_owner" => "hive", "blocker_reason" => freshness.fetch("reason"),
@@ -1042,13 +1043,17 @@ module Hive
       record = Hive::PlanReview::Store.new(task_folder: task.folder).current_validated
       return true unless Hive::PlanReview::DecisionTriage.pending(record).empty?
 
-      findings = Array(record["findings"])
-      accepted = findings.any? do |entry|
-        entry["classification"] == "safe_auto" && entry["lifecycle"] == "open" ||
-          %w[approved answered].include?(entry["lifecycle"])
+      findings = Array(record["findings"]).map { |entry| Hive::PlanReview::Finding.new(entry) }
+      accepted = findings.any? do |finding|
+        finding.classification == "safe_auto" && finding.lifecycle == "open" ||
+          %w[approved answered].include?(finding.lifecycle) ||
+          finding.declined? && !finding["incorporated_at"]
       end
-      incorporated = findings.any? { |entry| entry["lifecycle"] == "incorporated" }
-      pending = findings.map { |entry| Hive::PlanReview::Finding.new(entry) }.select(&:blocking?)
+      incorporated = findings.any? do |finding|
+        finding.lifecycle == "incorporated" ||
+          finding.declined? && finding["incorporated_at"] && !finding.verified_on?(record["candidate_plan_digest"])
+      end
+      pending = findings.select(&:blocking?)
       return accepted || incorporated if pending.empty?
       return true if incorporated && !accepted
 

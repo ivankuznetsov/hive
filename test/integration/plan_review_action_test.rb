@@ -2,9 +2,13 @@ require "test_helper"
 require "digest"
 require "json"
 require "json_schemer"
+require "hive/cli"
 require "hive/commands/init"
 require "hive/commands/new"
 require "hive/commands/plan_review"
+require "hive/commands/plan_review_show"
+require "hive/commands/plan_review_run"
+require "hive/commands/approve"
 require "hive/plan_review/orchestrator"
 
 class PlanReviewActionIntegrationTest < Minitest::Test
@@ -107,6 +111,53 @@ class PlanReviewActionIntegrationTest < Minitest::Test
       assert schema.valid?(payload), schema.validate(payload).to_a.inspect
       assert_equal "stale_decision", payload.fetch("error_kind")
       assert_empty store.current["decisions"]
+    end
+  end
+
+  def test_decline_returns_a_redacted_receipt_with_the_same_reload_and_replay
+    with_current_review do |task, store, current|
+      args = command_arguments(current)
+      before = File.binread(store.current_path)
+      [ [ { reason: " " }, "invalid_action" ],
+        [ { reason: "test", expected_artifact_digest: "0" * 64 }, "stale_decision" ] ].each do |fields, kind|
+        out, _, status = with_captured_exit { command(task, store, action: "decline-finding", **args.merge(fields)).call }
+        refute_equal 0, status
+        assert_equal kind, JSON.parse(out).fetch("error_kind")
+        assert schema.valid?(JSON.parse(out))
+        assert_equal before, File.binread(store.current_path)
+      end
+
+      reason = "Readers could hold quiesce indefinitely."
+      secret = "sk-#{'x' * 30}"
+      decline = -> { command(task, store, action: "decline-finding", **args, reason:, alternative: "checkpoint #{secret}").call }
+      out, = capture_io { decline.call }
+      payload = JSON.parse(out)
+      assert schema.valid?(payload), schema.validate(payload).to_a.inspect
+      decision = payload.fetch("decision")
+      assert_equal store.current_validated["decisions"].first, decision
+      assert_equal reason, decision.fetch("reason")
+      assert_equal "checkpoint [REDACTED:openai_api_key]", decision.dig("value", "alternative")
+      refute_includes out, secret
+      replay, = capture_io { decline.call }
+      assert_equal decision, JSON.parse(replay).fetch("decision")
+      assert JSON.parse(replay).fetch("noop")
+      show = ->(json) do
+        Hive::Commands::PlanReviewShow.new(task.folder, json:, resolver: -> { task },
+          freshness: ->(*) { { "status" => "current", "reason" => nil } }).call
+      end
+      read_back = JSON.parse(capture_io { show.call(true) }.first)
+      assert schema("hive-plan-review-show").valid?(read_back), schema("hive-plan-review-show").validate(read_back).to_a.inspect
+      assert_equal [ decision ], read_back.fetch("decisions")
+      text = capture_io { show.call(false) }.first
+      assert_includes text, decision.fetch("decision_id")
+      assert_includes text, reason
+      assert_includes text, decision.dig("value", "alternative")
+
+      saved = File.binread(store.current_path)
+      out, _, status = with_captured_exit { command(task, store, action: "approve-finding", **args).call }
+      refute_equal 0, status
+      assert_equal "conflicting_decision", JSON.parse(out).fetch("error_kind")
+      assert_equal saved, File.binread(store.current_path)
     end
   end
 
@@ -286,11 +337,99 @@ class PlanReviewActionIntegrationTest < Minitest::Test
     end
   end
 
+  def test_conflicting_decline_keeps_automation_forward_approval_and_reviewer_recovery_parked
+    with_tmp_global_config do
+      with_tmp_git_repo do |dir|
+        capture_io do
+          Hive::Commands::Init.new(dir).call
+          Hive::Commands::New.new(File.basename(dir), "decline sidecar requirement").call
+        end
+        inbox = Dir[File.join(dir, ".hive-state", "stages", "1-inbox", "*")].first
+        folder = File.join(dir, ".hive-state", "stages", "3-plan", File.basename(inbox))
+        FileUtils.mkdir_p(File.dirname(folder))
+        FileUtils.mv(inbox, folder)
+        task = Hive::Task.new(folder)
+        requirement = "Existing read-only clients must remain connected."
+        original = lifecycle_plan.sub("# Plan", "# Plan\n#{requirement}")
+        File.write(task.state_file, original)
+        adapter = LifecycleAdapter.new(lifecycle_finding)
+        planner_calls = []
+        revision = lambda do |findings:, planner_identity:, **|
+          id = findings.first.fetch("fingerprint")
+          planner_calls << id
+          Hive::PlanReview::PlannerRevision::Result.new(
+            outcome: "decline_alternative_conflict", candidate_bytes: nil, candidate_digest: nil,
+            route_receipt: planner_identity, diagnostic: "", conflict: {
+              "finding_fingerprint" => id, "requirement" => requirement,
+              "explanation" => "Disconnecting every reader violates this requirement."
+            }
+          )
+        end
+        route_resolver = method(:lifecycle_route)
+        orchestrate = lambda do |task:, cfg:, planner_identity:, **|
+          Hive::PlanReview::Orchestrator.new(task:, cfg:, planner_identity:, adapter:,
+            planner_revision: revision, route_resolver:).advance!
+        end
+        current = orchestrate.call(task:, cfg: Hive::Config.load(dir), planner_identity: planner_identity).record
+        with_replaced_singleton_method(Hive::PlanReview::Orchestrator, :run!, orchestrate) do
+          flags = command_arguments(current).flat_map { |key, value| [ "--#{key.to_s.tr('_', '-')}", value ] }
+          out, = capture_io do
+            Hive::CLI.start([ "plan-review", folder, "decline-finding", *flags, "--reason", "Keep the database online",
+              "--alternative", "Disconnect all readers", "--json" ])
+          end
+          payload = JSON.parse(out)
+          assert schema.valid?(payload), schema.validate(payload).to_a.inspect
+          decision = Hive::PlanReview::Decision.new(payload.fetch("decision"))
+          assert_equal "blocked", payload.fetch("state")
+          assert_equal "Disconnect all readers", decision.value.fetch("alternative")
+          show = capture_io { Hive::CLI.start([ "plan-review", folder, "show" ]) }.first
+          assert_includes show, requirement
+          assert_includes show, "Disconnecting every reader violates this requirement."
+          assert_includes show, "Replace #{decision.decision_id}"
+          run = -> { capture_io { Hive::Commands::PlanReviewRun.new(folder).call } }
+          run.call
+          store = Hive::PlanReview::Store.new(task_folder: folder)
+          blocked = store.current_validated
+          assert_equal "blocked", blocked.state
+          assert_match requirement, blocked.decline_conflict.fetch("diagnostic")
+          assert_includes blocked.required_action, decision.decision_id
+          assert_equal [ decision.target_fingerprint ], planner_calls
+          detail = JSON.parse(capture_io { Hive::CLI.start([ "plan-review", folder, "show", "--json" ]) }.first)
+          assert_equal "stale", detail.dig("freshness", "status")
+          assert_nil detail.fetch("next_action")
+          assert_equal blocked.required_action, detail.fetch("required_action")
+          before = File.binread(store.current_path)
+          2.times do
+            run.call
+            assert_equal before, File.binread(store.current_path)
+          end
+          out, _, status = with_captured_exit { Hive::Commands::Approve.new(folder, force: true, json: true).call }
+          refute_equal 0, status
+          assert_equal "plan_review_blocked", JSON.parse(out).fetch("error_kind")
+          assert_equal before, File.binread(store.current_path)
+
+          args = {
+            review_id: blocked.review_id, task_generation: blocked.task_generation,
+            policy_fingerprint: blocked.policy_fingerprint,
+            expected_artifact_digest: Hive::PlanReview::Projection.new(blocked).observation_digest
+          }
+          out, _, status = with_captured_exit { Hive::Commands::PlanReview.new(folder, "request-review", **args, json: true).call }
+          assert_equal Hive::ExitCodes::USAGE, status
+          assert_equal blocked.required_action, JSON.parse(out).fetch("message")
+          assert_equal before, File.binread(store.current_path)
+          assert_equal [ decision.target_fingerprint ], planner_calls
+          assert_empty adapter.calls.select { |request| request.kind == "verification" }
+          assert_equal original.sub("<!-- COMPLETE -->", "<!-- WAITING -->"), File.read(task.state_file)
+        end
+      end
+    end
+  end
+
   private
 
-  def command(task, store, **arguments)
+  def command(task, store, action: "approve-finding", **arguments)
     Hive::Commands::PlanReview.new(
-      task.folder, "approve-finding", **arguments, json: true,
+      task.folder, action, **arguments, json: true,
       resolver: -> { task },
       service_factory: lambda do |resolved|
         Hive::PlanReview::DecisionService.new(
@@ -357,10 +496,14 @@ class PlanReviewActionIntegrationTest < Minitest::Test
     end
   end
 
-  def schema
-    @schema ||= JSONSchemer.schema(
-      JSON.parse(File.read(Hive::Schemas.schema_path("hive-plan-review-action")))
-    )
+  def schema(name = "hive-plan-review-action")
+    @schemas ||= {}
+    @schemas[name] ||= begin
+      review = JSON.parse(File.read(Hive::Schemas.schema_path("hive-plan-review")))
+      documents = { review.fetch("$id") => review }
+      JSONSchemer.schema(JSON.parse(File.read(Hive::Schemas.schema_path(name))),
+        ref_resolver: ->(uri) { documents.fetch(uri.to_s) })
+    end
   end
 
   def lifecycle_plan

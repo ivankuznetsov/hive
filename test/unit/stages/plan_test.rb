@@ -358,6 +358,7 @@ class HiveStagesPlanTest < Minitest::Test
   def with_review_record(state:, findings:, decisions:)
     record = Object.new
     record.define_singleton_method(:state) { state }
+    record.define_singleton_method(:decline_conflict) { nil }
     data = { "findings" => findings, "decisions" => decisions }
     record.define_singleton_method(:[]) { |key| data.fetch(key) }
     projection = Struct.new(:record).new(record)
@@ -391,6 +392,26 @@ class HiveStagesPlanTest < Minitest::Test
       assert_includes text, "Operator decision: approved; apply the reviewer's recommendation."
       assert_includes text, "Operator answer (follow exactly): Use the SQLite control plane."
       refute_includes text, "Still open"
+    end
+  end
+
+  def test_linked_plan_preserves_reason_only_declines_and_full_operator_alternatives
+    findings = [
+      review_finding("prf-a", "Read-only reader", 1, lifecycle: "declined"),
+      review_finding("prf-b", "Bound checkpoints", 2, lifecycle: "declined")
+    ]
+    alternative = "Record the checkpoint state. " * 200 + "Retain the final sidecar sizes."
+    decisions = [
+      { "action" => "decline_finding", "target_fingerprint" => "prf-a", "decision_id" => "prd-a",
+        "reason" => "The reader must remain online.", "value" => {} },
+      { "action" => "decline_finding", "target_fingerprint" => "prf-b", "decision_id" => "prd-b",
+        "reason" => "Quiesce must be bounded.", "value" => { "alternative" => alternative } }
+    ]
+    with_review_record(state: "blocked", findings:, decisions:) do |task|
+      text = Hive::Stages::Plan.carried_decisions_text(task)
+      assert_includes text, "Operator declined (prd-a). Reason: The reader must remain online."
+      assert_includes text, "Preserve the prior approach."
+      assert_includes text, "Operator alternative (follow exactly): #{alternative}"
     end
   end
 

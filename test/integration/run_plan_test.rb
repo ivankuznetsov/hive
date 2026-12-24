@@ -311,7 +311,98 @@ class RunPlanTest < Minitest::Test
     end
   end
 
+  def test_conflicted_plan_waits_for_identified_feedback_then_carries_its_provenance
+    with_tmp_dir do |dir|
+      task = make_plan_task(dir)
+      prepare_test_task_lease_repository(task.folder)
+      original = "# Plan\nKeep the existing reader online.\n<!-- COMPLETE -->\n"
+      File.write(task.state_file, original)
+      store, decision = seed_decline_conflict(task)
+      projection_bytes = File.binread(store.current_path)
+      decision_id = decision.decision_id
+      receipt_ref = store.current["artifacts"].fetch("decision_#{decision_id}")
+      receipt_bytes = store.read_reference(receipt_ref)
+      config = Marshal.load(Marshal.dump(Hive::Config::DEFAULTS))
+      planner = Hive::Stages::Plan
+      with_replaced_singleton_method(planner, :spawn_plan_agent, ->(*) { raise "missing feedback launched planner" }) do
+        result = nil
+        _, err = capture_io { result = planner.run_with_source!(task, config, dir, observation: nil) }
+        assert_equal :waiting, result.fetch(:status)
+        assert_includes err, decision_id
+        assert_equal Hive::Markers.without_markers(original).strip,
+                     Hive::Markers.without_markers(File.read(task.state_file)).strip
+        assert_equal projection_bytes, File.binread(store.current_path)
+      end
+
+      replacement = "Record sidecar sizes after a nonblocking checkpoint."
+      feedback = "# Plan\nKeep the existing reader online.\n- Replace #{decision_id}: #{replacement}\n<!-- WAITING -->\n"
+      File.write(task.state_file, feedback)
+      revised = low_risk_plan("COMPLETE").sub("stub", replacement)
+      captured_prompt = nil
+      spawn = lambda do |_task, _cfg, prompt, _profile, **|
+        captured_prompt = prompt
+        File.write(task.state_file, revised)
+        {}
+      end
+      with_replaced_singleton_method(planner, :spawn_plan_agent, spawn) do
+        Hive::TaskMeta.with_observation(task.folder) do |observation|
+          planner.run_with_source!(task, config, dir, observation:)
+        end
+      end
+      linked = store.current_validated
+      assert_equal decision["review_id"], linked.prior_review_id
+      refute_equal decision["review_id"], linked.review_id
+      captured = JSON.parse(store.read_reference(linked["artifacts"].fetch("decline_replacement")))
+      assert_includes captured_prompt, decision["reason"]
+      assert_includes captured_prompt, decision.value.fetch("alternative")
+      assert_includes captured_prompt, "Keep the reader online at all times"
+      assert_includes captured_prompt, "incompatible"
+      assert_includes captured_prompt, replacement
+      assert_equal replacement, captured.fetch("replacement")
+      assert_equal decision_id, captured.fetch("decision_id")
+      assert_equal decision["review_id"], captured.fetch("prior_review_id")
+      assert_equal Digest::SHA256.hexdigest(feedback), captured.fetch("feedback_plan_digest")
+      assert_equal "plan.md", captured.fetch("source")
+      assert_equal receipt_bytes, store.read_reference(receipt_ref)
+      assert_empty linked["decisions"]
+      assert_includes File.read(task.state_file), replacement
+    end
+  end
+
   private
+
+  def seed_decline_conflict(task)
+    store = Hive::PlanReview::Store.new(task_folder: task.folder)
+    manifest = store.create_review!(
+      "schema" => "hive-plan-review", "schema_version" => 1, "kind" => "manifest",
+      "task_id" => "42", "task_generation" => "generation", "review_id" => "pr-#{'a' * 64}",
+      "prior_review_id" => nil, "plan_digest" => Digest::SHA256.file(task.state_file).hexdigest,
+      "policy_fingerprint" => "b" * 64, "computed_level" => "standard", "effective_level" => "standard",
+      "created_at" => "2026-08-12T12:00:00Z"
+    )
+    finding = Hive::PlanReview::Finding.new(review_finding.to_h.except("fingerprint").merge("classification" => "gated_auto"))
+    decision = Hive::PlanReview::Decision.new(
+      "schema" => "hive-plan-review-decision", "schema_version" => 1, "review_id" => manifest.review_id,
+      "task_generation" => manifest.task_generation, "policy_fingerprint" => manifest.policy_fingerprint,
+      "target_fingerprint" => finding.fingerprint, "expected_artifact_digest" => "d" * 64,
+      "action" => "decline_finding", "value" => { "alternative" => "Close every reader." },
+      "reason" => "Bound quiesce time.", "origin" => "cli", "operator" => "alice", "decided_at" => manifest["created_at"]
+    )
+    reference = store.write_decision!(
+      review_id: manifest.review_id, target_fingerprint: finding.fingerprint, decision_id: decision.decision_id, data: decision.to_h
+    )
+    store.publish_current!(manifest.to_h.merge(
+      "kind" => "projection", "version" => 1, "candidate_plan_digest" => nil, "state" => "blocked", "outcome" => "blocked",
+      "attempt_ids" => [], "current_attempt_id" => nil, "coverage" => [], "routes" => [],
+      "findings" => [ finding.to_h.merge("lifecycle" => "declined", "decision_id" => decision.decision_id) ],
+      "decisions" => [ decision.to_h ], "artifacts" => { "decision_#{decision.decision_id}" => reference },
+      "blockers" => [ { "owner" => "operator", "reason" => "decline_alternative_conflict", "finding_fingerprint" => finding.fingerprint,
+                        "diagnostic" => "Keep the reader online at all times — closing every reader interrupts access." } ],
+      "required_action" => "Supply a replacement for #{decision.decision_id} in plan.md.",
+      "degradation_reason" => nil, "execution_allowed" => false, "updated_at" => manifest["created_at"]
+    ), expected_version: nil)
+    [ store, decision ]
+  end
 
   def make_plan_task(dir)
     folder = File.join(

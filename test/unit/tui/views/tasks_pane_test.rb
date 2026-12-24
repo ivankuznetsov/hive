@@ -331,13 +331,14 @@ class HiveTuiViewsTasksPaneTest < Minitest::Test
       "plan_review" => {
         "effective_level" => "mandatory", "state" => "awaiting_decision",
         "coverage_counts" => { "completed" => 2, "failed" => 0 },
-        "finding_counts" => { "open_gated" => 1, "open_manual" => 0 },
+        "finding_counts" => { "open_gated" => 1, "open_manual" => 0, "declined" => 2 },
         "required_action" => "approve gated plan finding prf-abc"
       }
     )
     row = make_snapshot([ { "name" => "hive", "tasks" => [ task ] } ]).projects.first.rows.first
 
     label = Hive::Tui::Views::TasksPane.status_label(row)
+    assert_includes label, "open=1 declined=2"
     assert_includes label, "next=approve gated plan finding prf-abc"
   end
 

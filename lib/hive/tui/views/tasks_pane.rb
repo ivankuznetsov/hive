@@ -3,6 +3,7 @@ require "hive/agent_limit"
 require "hive/commands/status"
 require "hive/dependencies"
 require "hive/pr"
+require "hive/status_projection"
 require "hive/tui/styles"
 require "hive/tui/text"
 require "hive/tui/views/format"
@@ -268,9 +269,8 @@ module Hive
           coverage = review.fetch("coverage_counts", {})
           findings = review.fetch("finding_counts", {})
           total = coverage.values.sum { |value| value.to_i }
-          open = findings.fetch("open_gated", 0).to_i + findings.fetch("open_manual", 0).to_i
           label = "#{row.action_label} [#{level}/#{review['state']} " \
-            "cov=#{coverage.fetch('completed', 0)}/#{total} open=#{open}]"
+            "cov=#{coverage.fetch('completed', 0)}/#{total} #{Hive::StatusProjection.plan_review_finding_counts(findings)}]"
           required = Hive::Tui::Text.sanitize(review["required_action"])
           required.empty? ? label : "#{label} next=#{required}"
         end

@@ -1,5 +1,7 @@
 require "test_helper"
 require "json"
+require "json_schemer"
+require "hive/cli"
 require "hive/commands/approve"
 require "hive/commands/init"
 require "hive/commands/new"
@@ -83,9 +85,12 @@ class PlanReviewLifecycleIntegrationTest < Minitest::Test
         result.with(decision_assessments: assessments)
       when "verification"
         evidence = request.verification_findings.map do |row|
-          reason = row.fetch("decision").fetch("reason")
-          { "finding_fingerprint" => row.fetch("fingerprint"), "status" => "verified",
-            "evidence" => plan.lines.find { |line| line.include?(reason) }.to_s.strip }
+          decision = row.fetch("decision")
+          note = plan.lines.find { |line| line.include?(decision.fetch("reason")) }.to_s.strip
+          alternative = decision.dig("value", "alternative")
+          followed = !note.empty? && (!alternative || plan.lines(chomp: true).include?(alternative))
+          { "finding_fingerprint" => row.fetch("fingerprint"), "status" => followed ? "verified" : "not_followed",
+            "evidence" => followed ? [ note, alternative ].compact.join(" ") : "The decision or required checkpoint step is missing." }
         end
         result.with(residual_evidence: evidence)
       else result
@@ -384,6 +389,109 @@ class PlanReviewLifecycleIntegrationTest < Minitest::Test
     refute outcomes.fetch("blocked").fetch("execution_allowed")
     assert_equal "still_denied", outcomes.dig("blocked", "transition", "after_resolution")
     assert_equal "review_unavailable", outcomes.dig("degraded_cleared", "degradation_reason")
+  end
+
+  def test_public_sqlite_decline_revises_verifies_and_reloads_with_and_without_an_alternative
+    reason = "A long-lived read-only connection could block quiesce indefinitely."
+    checkpoint = "Run a TRUNCATE checkpoint and record the resulting WAL and SHM sidecar state."
+    previous_step = "Stop new writes, record the snapshot, then resume writes."
+    proposal = "## Reviewer proposal\n#{SQLiteReviewer::RECOMMENDATION}"
+    original = standard_plan.sub("## Test scenarios", "## Quiesce\n#{previous_step}\n#{proposal}\n## Test scenarios")
+    [ checkpoint, nil ].each do |alternative|
+      with_plan_task(original) do |_dir, task|
+        reviewer = SQLiteReviewer.new
+        plan_runner = lambda do |prompt:, workspace:, output_path:, planner_identity:, **|
+          serialized = prompt[/content_type="standing_plan_declines_json">\n(.*?)\n<\/user_supplied_/m, 1]
+          constraint = JSON.parse(serialized).fetch(0)
+          decision = constraint.fetch("decision")
+          assert_equal reason, decision.fetch("reason")
+          assert_equal original, constraint.dig("baseline", "text")
+          assert_equal original, File.read(File.join(workspace, "input-plan.md"))
+          assert_includes constraint.fetch("receipt").fetch("path"), decision.fetch("decision_id")
+          if alternative
+            assert_equal alternative, decision.dig("value", "alternative")
+          else
+            assert_empty decision.fetch("value")
+          end
+          chosen_step = decision.dig("value", "alternative") || previous_step
+          note = "## Operator decision\nDeclined #{decision.fetch('decision_id')}: #{decision.fetch('reason')}"
+          note += "\nAlternative: #{chosen_step}" if decision.dig("value", "alternative")
+          candidate = original.sub(previous_step, chosen_step).sub(proposal, note)
+          File.write(output_path, candidate)
+          { "status" => "success", "actual_route" => planner_identity }
+        end
+        planner = Hive::PlanReview::PlannerRevision.new(task:, cfg: Hive::Config.load(task.project_root), runner: plan_runner)
+        runner = orchestrator(task, reviewer, planner_revision: planner)
+        gate = runner.advance!
+        assert_equal "awaiting_decision", gate.record.state
+        cli = [ "plan-review", task.folder ]
+        before = JSON.parse(capture_io { Hive::CLI.start([ *cli, "show", "--json" ]) }.first)
+        target = before.fetch("open_findings").fetch(0).fetch("fingerprint")
+        args = [ *cli, "decline-finding", "--review-id", before.fetch("review_id"),
+                 "--task-generation", before.fetch("task_generation"), "--policy-fingerprint", before.fetch("policy_fingerprint"),
+                 "--expected-artifact-digest", before.fetch("observation_digest"), "--target-fingerprint", target,
+                 "--reason", reason, "--json" ]
+        args.concat([ "--alternative", alternative ]) if alternative
+        live_resume = lambda do |**|
+          saved = Hive::PlanReview::Projection.load(task_folder: task.folder)
+          raise "premature execution clearance" if saved.record.execution_allowed?
+          raise "canonical plan changed before revision" unless File.read(task.state_file) == original
+          runner.advance!
+        end
+        output = with_replaced_singleton_method(Hive::PlanReview::Orchestrator, :run!, live_resume) do
+          capture_io { Hive::CLI.start(args) }.first
+        end
+        action = JSON.parse(output)
+        assert action.fetch("applied")
+        assert_equal "cleared", action.fetch("state")
+        assert action.fetch("execution_allowed")
+        decision = action.fetch("decision")
+        assert_equal "cli", decision.fetch("origin")
+        assert_equal "decline_finding", decision.fetch("action")
+        assert_equal reason, decision.fetch("reason")
+        assert_equal(alternative ? { "alternative" => alternative } : {}, decision.fetch("value"))
+        assert_equal target, decision.fetch("target_fingerprint")
+        after = JSON.parse(capture_io { Hive::CLI.start([ *cli, "show", "--json" ]) }.first)
+        assert_equal [ decision ], after.fetch("decisions")
+        assert_empty after.fetch("open_findings")
+
+        current = Hive::PlanReview::Projection.load(task_folder: task.folder)
+        review_schema = JSONSchemer.schema(Pathname.new(File.expand_path("../../schemas/hive-plan-review.v1.json", __dir__)))
+        assert_empty review_schema.validate(current.record.to_h).map { |error| error.fetch("error") }
+        row = current.record["findings"].find { |finding| finding["decision_id"] == decision.fetch("decision_id") }
+        assert_equal "declined", row.fetch("lifecycle")
+        assert_equal Digest::SHA256.file(task.state_file).hexdigest, row.fetch("verified_candidate_digest")
+        assert_equal 1, current.summary.dig("finding_counts", "declined")
+        assert_equal 0, current.summary.dig("finding_counts", "approved")
+        %w[hive-status.v9 hive-operational-status.v5].each do |name|
+          document = JSON.parse(File.read(File.expand_path("../../schemas/#{name}.json", __dir__)))
+          schema = JSONSchemer.schema({ "$defs" => document.fetch("$defs"), "$ref" => "#/$defs/PlanReviewSummary" })
+          errors = schema.validate(current.summary).map { |error| error.fetch("error") }
+          assert_empty errors, "#{name} plan review summary"
+        end
+        receipt = current.record["artifacts"].fetch("decision_#{decision.fetch('decision_id')}")
+        store = Hive::PlanReview::Store.new(task_folder: task.folder)
+        assert_equal decision, JSON.parse(store.read_reference(receipt))
+        assert_equal current.record.to_h, runner.advance!.record.to_h
+        readback = File.read(task.state_file)
+        assert_includes readback, "Declined #{decision.fetch('decision_id')}: #{reason}"
+        assert_includes readback, "## Quiesce\n#{alternative || previous_step}\n"
+        refute_includes readback, SQLiteReviewer::RECOMMENDATION
+        if alternative
+          assert_includes readback, "Alternative: #{alternative}"
+        else
+          refute_includes readback, checkpoint
+        end
+        evidence = reviewer.calls.find { |request| request.kind == "verification" }.verification_findings.first
+        assert_equal original, evidence.dig("baseline", "text")
+        assert_equal decision, evidence.fetch("decision")
+
+        execute = File.join(task.hive_state_path, "stages", "4-execute", task.slug)
+        FileUtils.mkdir_p(File.dirname(execute))
+        FileUtils.mv(task.folder, execute)
+        assert Hive::PlanReview::TransitionGuard.validate_execute_entry!(task: Hive::Task.new(execute))
+      end
+    end
   end
 
   def test_linked_reviews_keep_the_original_decline_baseline_and_admit_only_distinct_evidence

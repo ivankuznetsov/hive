@@ -4,6 +4,7 @@ require "hive/runtime_control_plane/installation"
 require "hive/stages"
 require "hive/task_meta"
 require "hive/task_journal"
+require_relative "plan_review_fixture"
 
 class HiveVerification
   class Fixture
@@ -18,7 +19,7 @@ class HiveVerification
 
     def environment
       { "HIVE_HOME" => @hive_home, "HIVE_VERIFY_PROJECT" => PROJECT, "HIVE_VERIFY_TASK_SLUG" => SLUG,
-        "HIVE_VERIFY_FIXTURE_REPO" => @repo }
+        "HIVE_VERIFY_PLAN_SLUG" => PlanReviewFixture::SLUG, "HIVE_VERIFY_FIXTURE_REPO" => @repo }
     end
 
     def writable_paths = [ @hive_home, @repo ]
@@ -78,11 +79,12 @@ class HiveVerification
         event_type: "legacy_baseline", task: { id: 1, slug: SLUG }, workflow: "coding", stage: "2-brainstorm",
         attempt_id: "legacy", task_generation: 0, reason: "Seed the waiting verification task", payload: {}
       )
-      git.call("-C", state, "add", "config.yml", "stages")
-      git.call("-C", state, "commit", "-qm", "Seed the waiting brainstorm")
       Hive::Config.register_project(name: PROJECT, path: @repo, repository_identity: nil)
       Hive::RuntimeControlPlane::Installation.setup(state_home: @hive_home)
       Hive::Config.sync_runtime_projects!
+      PlanReviewFixture.new.seed!(state, @repo)
+      git.call("-C", state, "add", "config.yml", "stages")
+      git.call("-C", state, "commit", "-qm", "Seed the brainstorm and plan review journeys")
     end
   end
 end

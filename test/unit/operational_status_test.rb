@@ -940,9 +940,9 @@ class OperationalStatusTest < Minitest::Test
         "unsupported" => 1, "waived" => 0
       },
       "finding_counts" => {
-        "open" => 1, "approved" => 0, "answered" => 0,
+        "open" => 1, "approved" => 0, "answered" => 0, "declined" => 2,
         "incorporated" => 0, "verified" => 0, "resolved" => 0,
-        "waived" => 0, "total" => 1, "open_gated" => 1,
+        "waived" => 0, "total" => 3, "open_gated" => 1,
         "open_manual" => 0, "fyi" => 0
       },
       "blockers" => [ {

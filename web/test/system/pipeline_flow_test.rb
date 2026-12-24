@@ -845,7 +845,7 @@ class PipelineFlowTest < ApplicationSystemTestCase
         "unsupported" => 0, "waived" => 0
       },
       "finding_counts" => {
-        "open" => 1, "approved" => 0, "answered" => 0, "incorporated" => 0,
+        "open" => 1, "approved" => 0, "answered" => 0, "declined" => 0, "incorporated" => 0,
         "verified" => 0, "resolved" => 0, "waived" => 0, "total" => 1,
         "open_gated" => 0, "open_manual" => 1, "fyi" => 0
       },

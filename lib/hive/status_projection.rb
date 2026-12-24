@@ -69,5 +69,11 @@ module Hive
     def self.label_position(label)
       ACTION_LABEL_ORDER.index(label) || ACTION_LABEL_ORDER.length
     end
+
+    def self.plan_review_finding_counts(counts)
+      open = counts.fetch("open_gated", 0).to_i + counts.fetch("open_manual", 0).to_i
+      declined = counts.fetch("declined", 0).to_i
+      declined.positive? ? "open=#{open} declined=#{declined}" : "open=#{open}"
+    end
   end
 end

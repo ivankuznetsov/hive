@@ -1,11 +1,13 @@
 ---
 name: hive-project-verification
-description: Verify a waiting Hive brainstorm and its durable answer through the shipped CLI and Hive Web.
+description: Verify durable operator answers and plan-review declines through the shipped CLI and Hive Web.
 ---
 
 # Verify Hive
 
-Use the [brainstorm lifecycle journey](features/task-status-and-brainstorm-lifecycle.md) to drive the seeded project. The controller starts Hive Web and supplies the browser origin. The fixture uses a disposable `HIVE_HOME`, a local Git project named `fixture-repo`, and an isolated service manager. Its daemon stays stopped. The journey makes zero GitHub API calls.
+For a gated plan recommendation, use the [plan-review decline journey](features/decline-a-gated-plan-finding.md). For a brainstorm question, use the [brainstorm lifecycle journey](features/task-status-and-brainstorm-lifecycle.md). The controller starts Hive Web and supplies the browser origin. The fixture uses a disposable `HIVE_HOME`, a local Git project named `fixture-repo`, and an isolated service manager. Its daemon stays stopped. The journey makes zero GitHub API calls.
+
+## Brainstorm lifecycle
 
 Run captured commands from the checked-out Hive source. The terminal tool accepts an argv array. Use the exact project and slug below so the CLI reads the fixture.
 

@@ -3,7 +3,7 @@ title: Plan review
 type: module
 source: lib/hive/plan_review.rb, lib/hive/plan_review/, lib/hive/commands/plan_review.rb, schemas/hive-plan-review.v1.json
 created: 2026-08-12
-updated: 2026-11-22
+updated: 2026-12-24
 tags: [plan, review, policy, findings, coverage, execution, audit]
 ---
 
@@ -367,7 +367,7 @@ any `gated_auto` or `manual` finding is still open, the orchestrator launches no
 revision, even when other findings are already accepted. It parks in
 `awaiting_decision` with the next open finding as `required_action`. Once the
 last decision lands, one revision integrates every accepted finding together:
-operator approvals and answers, auto-accepted `safe_auto` fixes, and
+operator approvals, declines and answers, auto-accepted `safe_auto` fixes, and
 policy-approved gates. Previously each decision started its own round. Two
 gates open at once could then spend the operator-decision round on the first
 approval and block the second with `revision_round_limit`, even though the
@@ -446,8 +446,8 @@ permits at most three successful planner-revision rounds; the cap is enforced
 again at every orchestration entry, so an external `advance!` call cannot
 restart a capped verification loop. A repeatedly unresolved defect then blocks
 instead of looping forever. One extra round (`OPERATOR_DECISION_ROUNDS`) is available only
-when the accepted findings include an operator decision (an approved
-`gated_auto` or answered `manual` finding). Safe fixes can spend the three
+when the accepted findings include an operator decision (an approved or declined
+`gated_auto` finding or an answered gated or manual finding). Safe fixes can spend the three
 rounds before the operator decides, and without this round every late decision
 forced a new linked plan whose fresh review restarted the cycle. The ceiling
 stays fixed at four, and safe-only residue still blocks at three. Open gated
@@ -591,7 +591,7 @@ required review that has not completed cannot leave the plan artifact claiming
 terminal completion, including on legacy capability-recovery re-entry.
 
 When a review ends `blocked` and a new linked plan runs, the planner receives
-every operator approval and answer from that review as a `plan_review_decisions`
+every operator approval, answer and decline from that review as a `plan_review_decisions`
 data block, so accepted decisions that only reached unpromoted candidate plans are
 not lost and are not re-asked. For `revision_round_limit` the blocked
 `required_action` names that run: `hive run <slug> --project <project>`.
@@ -610,7 +610,7 @@ hive plan-review TARGET ACTION \
   --policy-fingerprint SHA256 \
   --expected-artifact-digest SHA256 \
   [--target-fingerprint FINGERPRINT] [--answer TEXT] \
-  [--coverage NAME] [--level LEVEL] [--reason TEXT]
+  [--coverage NAME] [--level LEVEL] [--reason TEXT] [--alternative TEXT]
 ```
 
 Read the current identities first with the lock-free, read-only
@@ -624,9 +624,10 @@ chained without re-reading.
 
 `show` also returns `current_task_generation` (the live task's generation,
 which differs from `task_generation` when the review is stale), the review's
-`blockers`, and `next_action` (`restart` for a stale review, else null).
+`blockers`, and `next_action` (`restart` for a stale review eligible for restart, otherwise null). A decline
+conflict keeps its linked-plan instruction when inline feedback changes the plan.
 
-Actions are `approve-finding`, `answer-finding`, `waive-coverage`,
+Actions are `approve-finding`, `decline-finding`, `answer-finding`, `waive-coverage`,
 `downgrade-level`, `raise-level`, `retry`, `request-review`, and `restart`.
 `restart` is the only action a stale review accepts (and it is refused on a
 current one): it records the operator's decision on the stale review with the
@@ -647,14 +648,83 @@ required route from the sanctioned recovery action. Its semantic target binds
 the current terminal attempt IDs, so a later failed attempt can receive a new
 recovery decision while an exact replay remains a no-op.
 
-`approve-finding` accepts an open gated finding with the reviewer's
-recommended change. `answer-finding` answers an open manual finding, or an open
-gated one with the operator's chosen alternative, including declining the
-recommendation. Decision triage lists alternatives for every gated finding;
-before this, approval was the only action that could clear one, so an operator
-who chose another alternative had no sanctioned path. An answered finding keeps
-`answered` when verification reopens it, and the planner revision prompt
-follows its `answer` exactly.
+### Declining a gated recommendation
+
+Use **Decline** beside **Approve** in Hive Web, or read the current observation
+with `hive plan-review TARGET show --json` and submit it from the CLI.
+
+```sh
+hive plan-review "$task" decline-finding \
+  --review-id "$review_id" --task-generation "$task_generation" \
+  --policy-fingerprint "$policy_fingerprint" \
+  --expected-artifact-digest "$observation_digest" --target-fingerprint "$finding" \
+  --reason 'A long-lived read-only connection could block quiesce indefinitely.' \
+  --alternative 'Run a TRUNCATE checkpoint and record the sidecar state.' --json
+```
+
+Only an open `gated_auto` finding accepts a decline. A reason is required.
+Omit `--alternative` to keep the existing approach. Approval accepts the
+recommendation. An answer supplies a choice for a manual or gated question.
+A waiver excuses named coverage. Historical answers retain their original
+meaning and receipts. Approval policies can only approve a gate.
+
+The action response includes the sanitized `decision`, its ID, reason and
+`value.alternative` when supplied. The same receipt is available in the
+`decisions` array on a fresh `show --json` and on the task page. Repeating
+the same choice returns a no-op. Changing its reason or alternative conflicts
+with the immutable receipt.
+
+The planner records the reason in the candidate and follows any supplied
+alternative. With a reason alone it preserves the existing approach. A trivial
+clarification must be recorded in the plan. The finding stays `declined`
+through revision and verification and has its own status count. The verifier
+compares the candidate against the original plan and the decision. A missing
+note or an unauthorized change requires a corrective revision. Every changed
+candidate requires fresh attestation. Rewording or moving the same
+recommendation leaves the choice closed. New anchored evidence can create a
+separate finding.
+
+If an alternative conflicts with an explicit requirement, **Required action**
+identifies the decision and the blocker describes the conflict. Add a line
+`Replace DECISION_ID: replacement text` to `plan.md`, using the exact decision
+ID. Run the displayed `hive run` command to start a linked plan. The linked
+review keeps the replacement with its source and the input digest. Until a
+replacement is supplied the plan stays WAITING. The original receipt remains
+available in the prior review.
+
+### Inventory before a downgrade
+
+Older Hive builds reject stored declines. Before downgrading, run this inventory
+with every project state directory as an argument. It checks current projections
+and historical immutable decision receipts and prints the affected task IDs and
+paths. An unreadable store needs inspection before proceeding.
+
+```sh
+ruby -rjson - .hive-state <<'RUBY'
+ARGV.each do |state|
+  Dir.glob(File.join(state, "**", "plan-review")).sort.each do |store|
+    next unless File.directory?(store)
+    task = File.dirname(store)
+    begin
+      pointer = File.join(store, "current.json")
+      current = File.file?(pointer) ? JSON.parse(File.read(pointer)) : {}
+      affected = Array(current["findings"]).any? { |f| f["lifecycle"] == "declined" } ||
+        Array(current["decisions"]).any? { |d| d["action"] == "decline_finding" } ||
+        Dir.glob(File.join(store, "reviews/*/decisions/*/*.json")).any? do |path|
+          JSON.parse(File.read(path))["action"] == "decline_finding"
+        end
+      puts "#{current.fetch('task_id', 'unknown')}  #{task}" if affected
+    rescue JSON::ParserError, IOError, SystemCallError
+      abort "Cannot inspect #{task}"
+    end
+  end
+end
+RUBY
+```
+
+Reinstall a decline-capable Hive version to recover an affected store. Never
+rewrite an immutable decision or its projection to make it readable by an older
+build.
 
 The reviewer firewall excludes the controller-owned
 `task-projection.checkpoint.json` file. Historical checkpoint diagnostics are
